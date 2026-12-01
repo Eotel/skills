@@ -47,11 +47,15 @@ class HourlyShellsTests(unittest.TestCase):
             output = io.StringIO()
             with (patch.object(hourly_shells.hourly_runtime, "orca_result", return_value={
                       "terminals": [{"recordedPaneKey": "old-pane", "handle": "term_hourly"}]}),
-                  patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE),
+                  patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE) as table,
                   patch.object(hourly_shells.rm_check, "process_handles", return_value={}),
                   redirect_stdout(output)):
-                result = precheck.main(["--workspace", WORKSPACE, "--ps-json", str(ps_file), "--runs-json", str(runs)])
+                invocation = ["--workspace", WORKSPACE, "--ps-json", str(ps_file), "--runs-json", str(runs)]
+                result = precheck.main(invocation)
+                table.return_value = {912: TABLE[912]}
+                recovered = precheck.main(invocation)
             self.assertEqual(result, 1)
+            self.assertEqual(recovered, 0)
             self.assertIn("skip: a scheduled turn", output.getvalue())
             self.assertIn(f"PID 62441 {COMMAND}", output.getvalue())
 

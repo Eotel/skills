@@ -48,7 +48,7 @@ def runs_page(orca: str, workspace: str, runs_json: str | Path | None) -> list[d
 
 def scheduled_turn_working(agent: dict, status_by_pane: dict[str | None, str | None]) -> bool:
     status = status_by_pane.get(agent.get("paneKey")) or status_by_pane.get(agent.get("parentPaneKey"))
-    return status == "dispatched" or (status in ("completed", "dispatch_failed") and
+    return status == "dispatched" or (status == "completed" and
                                       (agent.get("mainAgent") or {}).get("state") == "done")
 
 
@@ -98,14 +98,14 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError) as error:
             print(f"skip: could not read scheduled turns: {error}")
             return 2
-        blocked = [agent for agent in active if scheduled_turn_working(agent, scheduled_panes)]
-        if blocked:
+        background_panes = {pane for agent in active if (agent.get("mainAgent") or {}).get("state") == "done"
+                            and (pane := agent.get("parentPaneKey") or agent.get("paneKey")) in scheduled_panes}
+        background = {pane: (run.get("usage") or {}).get("providerSessionId") for run in runs
+                      if isinstance(pane := run.get("terminalPaneKey"), str) and pane in background_panes}
+        reason = hourly_shells.precheck_reason(args.orca, args.workspace, background) if background else None
+        if reason or any(scheduled_turn_working(agent, scheduled_panes) for agent in active):
             print(f"skip: a scheduled turn in {args.workspace} is working")
-            completed_panes = {pane for agent in blocked if (agent.get("mainAgent") or {}).get("state") == "done"
-                               and (pane := agent.get("parentPaneKey") or agent.get("paneKey"))}
-            background = {pane: (run.get("usage") or {}).get("providerSessionId") for run in runs
-                          if isinstance(pane := run.get("terminalPaneKey"), str) and pane in completed_panes}
-            if background and (reason := hourly_shells.precheck_reason(args.orca, args.workspace, background)):
+            if reason:
                 print(reason)
             return 1
     print(f"run: start a fresh session in {args.workspace}")
