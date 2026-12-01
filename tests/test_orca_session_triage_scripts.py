@@ -9481,7 +9481,7 @@ class HourlyStateTests(unittest.TestCase):
         write_jsonl(answers, [{"id": str(index), "decision": key, "answer": "Start",
                                "decided_at": (at + timedelta(seconds=index == 1)).isoformat()}
                               for index, key in enumerate(keys)])
-        lead = handoff.lead_decisions
+        lead = hourly_state.lead_decisions
         pr_states = {4: lead.PrState("OPEN", None, type="issue", closing_prs=frozenset({5}))}
         with patch.object(hourly_state, "datetime", wraps=datetime) as clock, \
                 patch.object(lead, "github_item_states", return_value=pr_states):
