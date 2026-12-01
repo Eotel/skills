@@ -864,7 +864,7 @@ def checked_claims(claims: dict[str, Claim], now: datetime, orca: str, projects:
     import handoff
     import scan_sessions
     try:
-        rows = scan_sessions.orca_payload(orca, ["worktree", "ps"])["worktrees"]
+        rows = hourly_runtime.worktree_page(orca, timeout=scan_sessions.ORCA_TIMEOUT)["worktrees"]
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return claims
     inactive: dict[str, int] = {}

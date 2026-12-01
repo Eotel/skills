@@ -13,6 +13,7 @@ import filecmp
 from functools import partial
 from hashlib import file_digest, sha256
 import json
+from math import isfinite
 import os
 from pathlib import Path, PurePosixPath
 from tempfile import mkdtemp, TemporaryFile
@@ -2364,13 +2365,8 @@ def listed_in_orca(orca: str, worktree: Path) -> bool | None:
     """Whether a row of this Mac's `orca worktree ps` has `worktree` as its path; None when Orca cannot be read or
     cut the list short. Only the path counts: a row's preview of its tabs' output may name a removed worktree."""
     try:
-        done = subprocess.run([orca, "worktree", "ps", "--json"], capture_output=True, text=True, timeout=30,
-                              check=True)
-        payload = json.loads(done.stdout)
-        result = payload.get("result", payload)
-        if any(Path(row["path"]).resolve() == worktree for row in result["worktrees"] if row.get("path")):
-            return True
-        return None if result.get("truncated") else False
+        page = hourly_runtime.worktree_page(orca)
+        return any(Path(row["path"]).resolve() == worktree for row in page["worktrees"] if row.get("path"))
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
         return None
 
@@ -2575,11 +2571,13 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--summary", action="store_true",
                         help="print one line with ok, reasons, notes, and Compose status instead of JSON")
-    output.add_argument("--confirm-gone", type=float, nargs="?", const=GONE_WAIT_SECONDS, metavar="SECONDS",
+    output.add_argument("--confirm-gone", action="store_true",
                         help="instead of checking, confirm after `orca worktree rm` that no row of this Mac's "
-                             "`orca worktree ps` has the path and the disk lacks it, reading again for up to SECONDS "
-                             "(default: %(const)s); print {worktree, gone, in_orca (null when Orca could not be "
+                             "`orca worktree ps` has the path and the disk lacks it; "
+                             "print {worktree, gone, in_orca (null when Orca could not be "
                              "read or cut its list short), on_disk, waited_seconds} and exit 1 while it stays")
+    parser.add_argument("--wait", type=float, metavar="SECONDS",
+                        help="seconds to retry with --confirm-gone (default: %d)" % GONE_WAIT_SECONDS)
     parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"),
                         help="Orca CLI executable for --confirm-gone (default: $ORCA_CLI_COMMAND or orca)")
     args = parser.parse_args(argv)
@@ -2587,8 +2585,11 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
         parser.error("PATH and --worktree name different worktrees")
     if not (args.path or args.worktree):
         parser.error("give the worktree as PATH or --worktree")
-    if args.confirm_gone is not None:
-        gone = confirm_gone(Path(args.worktree or args.path).resolve(), args.orca, args.confirm_gone)
+    if args.wait is not None and (not args.confirm_gone or not isfinite(args.wait) or args.wait < 0):
+        parser.error("--wait needs --confirm-gone and a finite, non-negative number of seconds")
+    if args.confirm_gone:
+        wait = GONE_WAIT_SECONDS if args.wait is None else args.wait
+        gone = confirm_gone(Path(args.worktree or args.path).resolve(), args.orca, wait)
         json.dump(gone, sys.stdout, ensure_ascii=False, indent=2)
         print()
         return 0 if gone["gone"] else 1

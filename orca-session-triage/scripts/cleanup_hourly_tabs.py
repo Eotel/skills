@@ -268,10 +268,10 @@ def no_pending_questions(state_file: Path, pane: str) -> bool:
 
 def worktree_page(orca: str) -> dict:
     try:
-        return hourly_runtime.orca_result(orca, "worktree", "ps")
+        return hourly_runtime.worktree_page(orca)
     except (OSError, ValueError, subprocess.SubprocessError):
         time.sleep(2)
-        return hourly_runtime.orca_result(orca, "worktree", "ps")
+        return hourly_runtime.worktree_page(orca)
 
 
 def settled_selector(state_file: Path, pane: str, transcript: Path, screen: dict) -> bool:

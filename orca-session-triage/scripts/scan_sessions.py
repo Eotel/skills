@@ -43,6 +43,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import hourly_runtime
 import inbox_read
 from commitment_store import hold_rows, read_document, read_lines
+import lead_decisions
 import retro_ledger
 import rm_check
 from worktree_notes import keep_note
@@ -3065,17 +3066,23 @@ def not_before_label(item: Mapping) -> str:
 
 
 HOLD_FIELDS = ("class", "closable", "meaningful_tabs", "open_pr_cleanup", "verdict")
+QUESTION_FIELDS = ("class", "closable", "open_pr_cleanup", "verdict", "reasons")
 KEEP_DECISION = re.compile(r"残す|残し|残して|保持(?!しない)|保留|削除(?:しない|せず|するな|禁止)|"
                            r"消さ(?:ない|ず)|\b(?:keep|retain|do not remove|don't remove)\b", re.IGNORECASE)
 
 
-def restore_held_row(row: dict) -> dict:
+def restore_cleanup_row(row: dict) -> dict:
     before = row.pop("cleanup_before_hold", None)
     if before is not None:
         for field in HOLD_FIELDS:
             row.pop(field, None)
         row.update(before)
         row["reasons"] = [reason for reason in row.get("reasons", []) if not reason.startswith("保留中: ")]
+    before = row.pop("cleanup_before_questions", None)
+    if before is not None:
+        for field in QUESTION_FIELDS:
+            row.pop(field, None)
+        row.update(before)
     return row
 
 
@@ -3099,9 +3106,33 @@ def non_worktree_blocker(directory: Path) -> str | None:
     return None
 
 
+def protect_pending_questions(row: dict, reasons: list[str]) -> None:
+    row["cleanup_before_questions"] = {field: row[field] for field in QUESTION_FIELDS if field in row}
+    row.update(closable=[], open_pr_cleanup=False,
+               reasons=list(dict.fromkeys([*(row.get("reasons") or []), *reasons])))
+    verdict = row.get("verdict") or {}
+    if row["class"] == "finished" or verdict.get("class") == "finished":
+        row["class"] = "waiting"
+    if verdict.get("class") == "finished":
+        row.pop("verdict", None)
+
+
+def presented_for_row(key: str, owner: str | None, names: set[str], row: dict) -> bool:
+    target = key.partition(":")[2]
+    if owner in names or key in names or any(target == name or target.startswith(name + "::") for name in names):
+        return True
+    pr = row.get("pr") or row.get("linked_pr") or {}
+    ref = PR_URL.search(pr.get("url") or "")
+    slug = ref[1] if ref else (row.get("git") or {}).get("github")
+    number = pr.get("number") or (int(ref[2]) if ref else None)
+    return bool(slug and number and any(
+        found.repo.casefold() == slug.casefold() and found.number == number
+        for found in lead_decisions.pull_requests(key)))
+
+
 def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file: Path,
                              now: datetime | None = None, *,
-                             open_asks: Sequence[inbox_read.OpenAsk] = (),
+                             entries: list[dict] | None = None, answers_file: Path | None = None,
                              known_tabs: Collection[tuple[str | None, str]] = ()) -> list[dict]:
     """Keep the tabs and checkout of rows that a block, an undelivered promise, or a removal answer holds.
 
@@ -3113,12 +3144,22 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     `after`, `discard`, and `compose_down`; a condition's PR is read from GitHub now, its state (or null when it
     cannot be read) in `after_state`.
     """
-    import lead_decisions
+    import hourly_state
     records = list(lead_decisions.records(decisions_file))
     decisions = lead_decisions.latest(records)
     recorded_ids = {record.id for record in records}
     now = now or datetime.now(timezone.utc)
     state = json.loads(read_document(state_file) or "{}")
+    entries = entries or []
+    answered = inbox_read.answered_ids(answers_file) if answers_file else frozenset()
+    open_asks = inbox_read.open_asks(entries, answered | frozenset(inbox_read.withdrawal_times(entries)))
+    presented_answers = {}
+    if state.get("presented") and answers_file:
+        handoff_asks = {item.decision: item.ask_id for item in
+                        lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id}
+        presented_answers = hourly_state.presented_answer_times(state, entries, answers_file, handoff_asks)
+    presented = {key: item.get("owner") for key, item in state.get("presented", {}).items()
+                 if hourly_state.presented_state(state, key, item, decisions, presented_answers.get(key)) != "settled"}
     lead = (state.get("lead") or {}).get("worktree")
     requests = [(key, request.get("owner")) for key, request in state.get("requests", {}).items()
                 if request.get("closed_at") is None]
@@ -3136,7 +3177,7 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
         return lead_decisions.moment(at) or EPOCH
 
     for row in rows:
-        restore_held_row(row)
+        restore_cleanup_row(row)
         environment = row.get("environment")
         if environment:
             names = {row_identity(row), row_name(row), f"{environment}::{row.get('repo')}/{Path(row['path']).name}"}
@@ -3157,6 +3198,8 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
         row_hosts = {hostname(value) for value in
                      (environment or local_hostname, row.get("host_id"), *([socket.gethostname()] if not environment else []))
                      if value}
+        question_blockers = [f"提示済み・未回答 {key}" for key, owner in presented.items()
+                             if presented_for_row(key, owner, names, row)]
         for ask in open_asks:
             report = ask.report
             host_matches = not report.get("host") or hostname(report["host"]) in row_hosts
@@ -3168,7 +3211,10 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
                 matches = (host_matches and report.get("worktree") == Path(row["path"]).name
                            and (report.get("repo") or "") in row_repos(row))
             if matches:
-                blockers.append(f"開いた ask {report['id']}")
+                question_blockers.append(f"開いた ask {report['id']}")
+        if question_blockers:
+            blockers.extend(question_blockers)
+            protect_pending_questions(row, question_blockers)
         holds = [current_holds[(environment, tab)] for tab in sorted(tabs) if (environment, tab) in current_holds]
         if holds:
             row["cleanup_before_hold"] = {field: row[field] for field in HOLD_FIELDS if field in row}
@@ -3530,10 +3576,10 @@ def with_verdicts(rows: list[dict], verdicts: dict[str, dict], *,
                   reload_holds: bool = False) -> list[dict]:
     """Rows a careful reader classed carry that verdict while what it read still holds."""
     def marked(row: dict) -> dict:
-        if row.get("cleanup_before_hold") is not None:
+        if row.get("cleanup_before_hold") is not None or row.get("cleanup_before_questions") is not None:
             if not reload_holds:
                 return row
-            row = restore_held_row(dict(row))
+            row = restore_cleanup_row(dict(row))
         original = row.get("scan_tab_counts") or {}
         row = {**row, **original}
         interrupted = (row.get("stop") or {}).get("kind") == "interrupted"
@@ -3643,7 +3689,7 @@ def collect_worktrees_and_terminals(orca: str, ps_json: str | None = None, termi
     `remote_timeout` caps each read of a paired server (default ORCA_TIMEOUT), so one that
     does not answer is skipped with its warning sooner.
     """
-    local = orca_payload(orca, ["worktree", "ps"], ps_json)
+    local = hourly_runtime.worktree_page(orca, json_file=ps_json, timeout=ORCA_TIMEOUT)
     worktrees = list(local["worktrees"])
     terminals = orca_result(orca, ["terminal", "list"], "terminals", terminals_json)
     if ps_json:
@@ -3670,7 +3716,7 @@ def collect_worktrees_and_terminals(orca: str, ps_json: str | None = None, termi
             continue
         environment = parts[1]
         try:
-            remote = orca_payload(orca, ["worktree", "ps", "--environment", environment], timeout=remote_timeout)
+            remote = hourly_runtime.worktree_page(orca, environment=environment, timeout=remote_timeout or ORCA_TIMEOUT)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
             detail = endpoint_diagnostic(environment, environments)
             print(f"cannot scan Orca environment {environment}: {error}; {detail}; local rows remain available",
@@ -3862,8 +3908,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     views.add_argument("--recheck", metavar="NAME",
                        help="with --from, reread just this worktree's live Orca state, screens and local transcripts as JSON")
     parser.add_argument("--transcripts", action="store_true",
-                        help="with --row, print the row's transcript paths instead of JSON, one per line as "
+                        help="with --row, print the row's transcript paths, one per line as "
                              "`claude <path>` or `codex <path>`")
+    parser.add_argument("--json", action="store_true",
+                        help="with --transcripts, print Claude and Codex entries as JSON with their path and mtime "
+                             "(UTC ISO 8601, or null if the modification time is unavailable)")
     parser.add_argument("--from", dest="from_file", metavar="SCAN_JSON",
                         help="read the rows a previous scan printed as JSON instead of scanning again")
     parser.add_argument("--inbox", default=os.environ.get("TRIAGE_INBOX") or INBOX_FILE,
@@ -3901,6 +3950,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--transcripts needs --row without --rm-specs or --cards")
     if args.transcripts and not args.row:
         parser.error("--transcripts needs --row")
+    if args.json and not args.transcripts:
+        parser.error("--json needs --transcripts")
     return args
 
 
@@ -4186,6 +4237,14 @@ def missing_transcripts(row: dict) -> str:
             f"message shown was read from {said}")
 
 
+def transcript_entry(path: str) -> dict[str, str | None]:
+    try:
+        mtime = datetime.fromtimestamp(Path(path).stat().st_mtime, tz=timezone.utc).isoformat()
+    except OSError:
+        mtime = None
+    return {"path": path, "mtime": mtime}
+
+
 def row_view(row: dict, entries: Sequence[dict] = ()) -> dict:
     """One row with fixed keys and no null strings, so a reader never has to know the scan's raw shapes."""
     verdict = row.get("verdict") or {}
@@ -4411,7 +4470,8 @@ def read_live_row(args: argparse.Namespace, path: str, environment: str | None, 
                   inactive_main_only: bool = False) -> dict:
     where = ["--environment", environment] if environment else []
     worktrees = [{**item, "_environment": environment}
-                 for item in orca_result(args.orca, ["worktree", "ps", *where], "worktrees", None)
+                 for item in hourly_runtime.worktree_page(args.orca, environment=environment,
+                                                         timeout=ORCA_TIMEOUT)["worktrees"]
                  if item.get("path") == path]
     if not worktrees or (inactive_main_only and not all(item.get("isMainWorktree") and not item.get("agents")
                                                        for item in worktrees)):
@@ -4458,9 +4518,13 @@ def print_row(args: argparse.Namespace, rows: list[dict], key: str) -> int:
         entries = []
     view = row_view(row, entries)
     if args.transcripts:
-        for agent, paths in view["transcripts"].items():
-            for path in paths:
-                print(f"{agent} {path}")
+        if args.json:
+            print(json.dumps({agent: [transcript_entry(path) for path in paths]
+                              for agent, paths in view["transcripts"].items()}, ensure_ascii=False, indent=2))
+        else:
+            for agent, paths in view["transcripts"].items():
+                for path in paths:
+                    print(f"{agent} {path}")
         if not any(view["transcripts"].values()):
             print(missing_transcripts(row), file=sys.stderr)
         return 0
@@ -4472,8 +4536,6 @@ def print_row(args: argparse.Namespace, rows: list[dict], key: str) -> int:
 
 
 def recorded_restore_checkouts(decisions_file: Path) -> dict[Path, list[int | str] | Literal["absent"] | None]:
-    import lead_decisions
-
     decisions = lead_decisions.latest(lead_decisions.records(decisions_file))
     observed: dict[Path, list[int | str] | Literal["absent"] | None] = {}
     for key, decision in decisions.items():
@@ -4502,9 +4564,8 @@ def main(argv: list[str] | None = None) -> int:
             entries = inbox_read.inbox_entries(inbox)
         except FileNotFoundError:
             entries = []
-        asks = inbox_read.open_asks(entries, inbox_read.answered_ids(answers))
         rows = with_cleanup_constraints(rows, args.state_file.expanduser(), args.decisions_file.expanduser(),
-                                        open_asks=asks, known_tabs=known_tabs)
+                                        entries=entries, answers_file=answers, known_tabs=known_tabs)
         if args.from_file:
             try:
                 drift = rm_check.scan_topic_blockers(Path(args.from_file))
@@ -4546,7 +4607,11 @@ def main(argv: list[str] | None = None) -> int:
     scan_started = datetime.now(timezone.utc)
     scanned_at = scan_started.isoformat(timespec="seconds")
     original_checkouts = recorded_restore_checkouts(args.decisions_file.expanduser())
-    worktrees, terminals = collect_worktrees_and_terminals(args.orca, args.ps_json, args.terminals_json)
+    try:
+        worktrees, terminals = collect_worktrees_and_terminals(args.orca, args.ps_json, args.terminals_json)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        print(f"cannot scan Orca worktrees and terminals: {error}", file=sys.stderr)
+        return 1
     known_tabs = {(term.get("_environment"), term["handle"]) for term in terminals
                   if term.get("handle") and (term.get("connected") or not term.get("orphaned"))}
     if args.only:

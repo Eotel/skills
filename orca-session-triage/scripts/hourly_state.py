@@ -393,7 +393,7 @@ def presented_state(data: dict, key: str, item: dict, decisions: Mapping[str, le
     after the item's first listing; "asked" while an open question (ask_state.active) asks KEY; else "open"."""
     listed = scan_sessions.parse_time(item["presented_at"])
     settled_at = [scan_sessions.parse_time(at) for at in (
-        *(question.get("answered_at") for question in data["questions"].values()
+        *(question.get("answered_at") for question in data.get("questions", {}).values()
           if not question.get("withdrawn_at") and (key == question["decision"] or key in question.get("covers", ()))),
         getattr(decisions.get(key), "decided_at", None)) if at]
     if item["closed_at"] is not None or listed is None or any(at and at >= listed for at in [*settled_at, answer_at]):
@@ -401,6 +401,23 @@ def presented_state(data: dict, key: str, item: dict, decisions: Mapping[str, le
     if any(key in question["keys"] for question in ask_state.active(data, decisions)):
         return "asked"
     return "open"
+
+
+def presented_answer_times(data: dict, entries: list[dict], answers_log: Path,
+                           handoff_asks: Mapping[str, str]) -> dict[str, datetime]:
+    if not data.get("presented"):
+        return {}
+    known = {row["id"]: row for row in entries if row.get("kind") == "ask" and row.get("id")}
+    asks = list(known.values())
+    answers = lead_decisions.ask_answers(answers_log)
+    resolved = {}
+    for key in data["presented"]:
+        ref = ask_state.handoff_ref(handoff_asks.get(key), key, asks, data.get("questions", {}).values())
+        if ref and (proof := lead_decisions.ask_answer_for_handoff(ref, answers, known)):
+            stamps = [at for part in proof.get("answers", [proof]) if (at := scan_sessions.parse_time(part.get("ts")))]
+            if stamps:
+                resolved[key] = max(stamps)
+    return resolved
 
 
 def owner_reports(owner: str, since: datetime | None, entries: list[dict]) -> list[dict]:
@@ -2305,16 +2322,9 @@ def main(argv: list[str] | None = None) -> int:
             for key in decided.keys() & latest_handoffs.keys():
                 if lead_decisions.decision_for_handoff(decided[key][-1].view(), True) is None:
                     del decided[key]
-            known = {row["id"]: row for row in entries if row.get("kind") == "ask" and row.get("id")}
-            evidence = lead_decisions.ask_answers(answers_log) if data["presented"] or history else {}
-            presented_answers = {}
-            for key in data["presented"]:
-                ask_id = latest_handoffs[key].ask_id if key in latest_handoffs else None
-                ref = ask_state.handoff_ref(ask_id, key, list(known.values()), data["questions"].values())
-                if ref and (proof := lead_decisions.ask_answer_for_handoff(ref, evidence, known)):
-                    stamps = [at for part in proof.get("answers", [proof]) if (at := scan_sessions.parse_time(part.get("ts")))]
-                    if stamps:
-                        presented_answers[key] = max(stamps)
+            evidence = lead_decisions.ask_answers(answers_log) if history else {}
+            presented_answers = presented_answer_times(data, entries, answers_log, {
+                key: item.ask_id for key, item in latest_handoffs.items() if item.ask_id})
             handed = [item for key, item in latest_handoffs.items() if key not in decided]
             since = handoff.last_sent_at(args.handoffs_dir.expanduser())
             rejected = [{**item, "worktree": worktree.name} for worktree in answer_evidence.asking_worktrees(args)
