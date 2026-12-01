@@ -10697,27 +10697,40 @@ class HourlyStateTests(unittest.TestCase):
                           for request in report["needs_owner"]], ["/w/done", "mbp16::/w/shell", url + "2"])
 
     def test_intake_marks_a_later_issue_for_lead_triage_when_it_has_no_owner_or_pr(self) -> None:
-        (self.root / "issue-repos.json").write_text(json.dumps({"repos": ["acme/app"]}))
+        (self.root / "issue-repos.json").write_text(json.dumps({"repos": ["Acme/app"]}))
         url = "https://github.com/acme/app/issues/"
         owned = {**gh_issue(url, 375), "labels": [{"name": "ready-for-agent"}]}
         with_pr = {**gh_issue(url, 377), "labels": [{"name": "ready-for-agent"}],
-                   "closedByPullRequestsReferences": [{"number": 383}]}
+                   "closedByPullRequestsReferences": []}
         later = {**gh_issue(url, 382), "labels": [{"name": "needs-triage"}]}
+        ready = {**gh_issue(url, 383), "labels": [{"name": "ready-for-agent"}]}
         scan_json = self.root / "scan.json"
         scan_json.write_text(json.dumps([
             {"path": "/w/issue-375", "repo": "app", "class": "working", "linked_issue": 375,
+             "git": {"github": "acme/app"},
              "terminals": [{"agent": "codex", "handle": "term-375"}]},
+            {"path": "/w/other-382", "environment": "other-mac", "repo": "app", "class": "working",
+             "linked_items": [{"provider": "github", "type": "issue", "number": 382,
+                               "url": "https://github.com/other/app/issues/382"}],
+             "terminals": [{"agent": "codex", "handle": "term-other-382"}]},
         ]))
-        with patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr]):
+        timeline_pr = {"url": "https://github.com/acme/app/pull/385", "state": "OPEN"}
+        graph = {f"i{number}": {"url": url + str(number), "state": "OPEN",
+                               "timelineItems": {"nodes": [{"source": timeline_pr}] if number == 377 else []}}
+                 for number in (375, 377, 382, 383)}
+        with (patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr]),
+              patch.object(scan, "graphql_repository", return_value=graph)):
             self.call("requests-needing-owner", "--from", str(scan_json))
-        with patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr, later]):
+        with (patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr, later, ready]),
+              patch.object(scan, "graphql_repository", return_value=graph)):
             code, report = self.call("requests-needing-owner", "--from", str(scan_json))
         self.assertEqual(code, 0)
         self.assertEqual([(row["source"]["url"], row["source"]["triage_labels"])
                           for row in report["needs_owner"] if row["source"].get("triage_labels")],
-                         [(url + "382", ["needs-triage"])])
+                         [(url + "382", ["needs-triage"]), (url + "383", ["ready-for-agent"])])
 
-        with patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr, gh_issue(url, 382)]):
+        with (patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr, gh_issue(url, 382)]),
+              patch.object(scan, "graphql_repository", return_value=graph)):
             _, report = self.call("requests-needing-owner", "--from", str(scan_json))
         self.assertFalse(any(row["source"].get("triage_labels") for row in report["needs_owner"]))
 
@@ -11827,7 +11840,9 @@ class HourlyReadTests(unittest.TestCase):
                 elif "stale-asks" in args:
                     result = [{"name": "old-ask", "state": "unasked", "question": "確認事項"}]
                 elif "requests-needing-owner" in args:
-                    result = {"needs_owner": [{"id": "r1"}], "closed_issues": [{"id": "r2"}]}
+                    result = {"needs_owner": [{"id": "r1", "source": {"kind": "github_issue",
+                               "url": "https://github.com/acme/app/issues/382", "triage_labels": ["ready-for-agent"]}}],
+                              "closed_issues": [{"id": "r2"}]}
                 elif command == "project-status":
                     result = {
                         "gaps": [{"key": "backlog:NEW-1", "missing": ["start date"]}],
@@ -11876,6 +11891,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertIn("--from", owners["command"])
             self.assertEqual(owners["changes"], {"new": ["r1"], "closed_issues": ["r2"]})
             self.assertIn("needs_owner 1", out.getvalue())
+            self.assertIn("指揮のトリアージ https://github.com/acme/app/issues/382 (ready-for-agent)", out.getvalue())
             for shown in ("scan: retry", "skills/lane", "a1", "用件 続き", "old-ask | unasked", str(old.resolve())):
                 self.assertIn(shown, out.getvalue())
 

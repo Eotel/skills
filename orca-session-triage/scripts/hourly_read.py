@@ -50,8 +50,6 @@ BACKLOG_CURSOR = Path("~/.cache/orca-briefs/backlog-watch/state.json")
 ASANA_PARTIAL = re.compile(r"^Eotel へのレビュー依頼: 未取得", re.MULTILINE)
 BACKLOG_READ_FAILURE = re.compile(r"backlog API.{0,30}(?:fail|失敗|取得でき|読み込め)|"
                                  r"failed to read.{0,30}backlog", re.IGNORECASE)
-OPEN_PRS = ("fragment Linked on PullRequest { url state isDraft updatedAt headRefName "
-            "headRepository { nameWithOwner } }")
 ISSUE_LINK = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
 
 
@@ -271,8 +269,17 @@ def compare_reads(results: list[dict], history: list[tuple[Path, dict[str, dict]
         changed = (sorted(key for key in current.keys() & previous.keys() if current[key] != previous[key])
                    if name == "asana99-status" else [])
         if name == "requests-needing-owner":
-            closed = json.loads(path.read_text(encoding="utf-8"))["closed_issues"]
-            result["changes"] = {"new": new, "closed_issues": [item["id"] for item in closed]}
+            document = json.loads(path.read_text(encoding="utf-8"))
+            detected_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+            for row in document["needs_owner"]:
+                source = row.get("source") or {}
+                if labels := source.get("triage_labels"):
+                    previous_row = previous.get(row["id"])
+                    earlier = (previous_row.get("source") or {}) if isinstance(previous_row, dict) else {}
+                    same_case = earlier.get("triage_labels") == labels
+                    source["triage_since"] = (earlier.get("triage_since") if same_case else None) or detected_at
+            json_output.emit(document, path)
+            result["changes"] = {"new": new, "closed_issues": [item["id"] for item in document["closed_issues"]]}
         else:
             result["changes"] = {"new": new, "gone": gone, "changed": changed}
         if name == "backlog-watch":
@@ -372,26 +379,9 @@ def linked_open_prs() -> dict[str, dict]:
             repos.setdefault(found[1], set()).add(int(found[2]))
     prs: dict[str, dict] = {}
     for repo, refs in repos.items():
-        owner, name = repo.split("/", 1)
-        numbers = sorted(refs)
-        for start in range(0, len(numbers), scan_sessions.GRAPHQL_CHUNK):
-            part = numbers[start:start + scan_sessions.GRAPHQL_CHUNK]
-            fields = " ".join(f"i{number}: issue(number: {number}) {{ url state "
-                              + hourly_state.LINKED_PRS.format(n=scan_sessions.GRAPHQL_CHUNK) + " }" for number in part)
-            query = f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {fields} }} }} {OPEN_PRS}"
-            document = scan_sessions.graphql_repository(repo, query)
-            if document is None:
-                raise ValueError(f"Could not read linked PRs in {repo}")
-            for number in part:
-                issue = document.get(f"i{number}") or {}
-                if issue.get("state") != "OPEN":
-                    continue
-                closed_by = (issue.get("closedByPullRequestsReferences") or {}).get("nodes") or []
-                mentioned = ((event or {}).get("source")
-                             for event in (issue.get("timelineItems") or {}).get("nodes") or [])
-                for pr in [*closed_by, *mentioned]:
-                    if isinstance(pr, dict) and pr.get("state") == "OPEN" and pr.get("url"):
-                        prs.setdefault(pr["url"], {**pr, "issues": set()})["issues"].add(issue["url"])
+        for url, related in hourly_state.issue_open_prs(repo, sorted(refs)).items():
+            for pr in related:
+                prs.setdefault(pr["url"], {**pr, "issues": set()})["issues"].add(url)
     return prs
 
 
