@@ -8040,7 +8040,9 @@ class RmCheckTests(unittest.TestCase):
         git(copy, "add", rel)
         changed.write_text("unstaged edit\n")
         since = datetime.now(timezone.utc)
-        git(copy, "reset", "--soft", "origin/main")
+        after_scan = int(since.timestamp()) + 1
+        with patch.dict(os.environ, {"GIT_COMMITTER_DATE": f"{after_scan} +0000"}):
+            git(copy, "reset", "--soft", "origin/main")
 
         with patch.object(rmcheck, "processes_in", return_value=[]):
             code, result = self.run_main("--restore-nested", "local-deps/pushed", "--apply-restore-nested",
