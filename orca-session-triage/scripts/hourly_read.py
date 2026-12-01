@@ -280,7 +280,8 @@ def compare_reads(results: list[dict], history: list[tuple[Path, dict[str, dict]
                 source = row.get("source") or {}
                 previous_row = previous.get(row["id"])
                 earlier = (previous_row.get("source") or {}) if isinstance(previous_row, dict) else {}
-                if source.get("triage_prs_unverified") and earlier.get("triage_labels"):
+                if ((source.get("triage_prs_unverified") or source.get("triage_issue_unverified"))
+                        and earlier.get("triage_labels")):
                     source["triage_labels"] = earlier["triage_labels"]
                 if labels := source.get("triage_labels"):
                     same_case = earlier.get("triage_labels") == labels
