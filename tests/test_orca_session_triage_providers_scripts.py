@@ -1,4 +1,5 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import datetime
 import io
 from itertools import product
 import json
@@ -109,6 +110,42 @@ class TriageProviderTests(unittest.TestCase):
             write_lines(path, {"type": "assistant", "timestamp": FINISHED, "message": {"role": "assistant",
                          "content": [{"type": "text", "text": final}]}})
         return path
+
+    def test_hourly_runs_uses_the_original_pane_after_the_automation_provider_changes(self) -> None:
+        workspace = f"repo::{self.hourly}"
+        pane = "run:leaf"
+        path = self.codex_path("old-codex-session")
+        write_lines(path, rollout("session_meta", ISSUED, cwd=str(self.hourly), id="old-codex-session"),
+                    rollout("event_msg", CLAIMED, type="user_message", message="orca-session-triage hourly"),
+                    rollout("response_item", FINISHED, type="message", role="assistant",
+                            content=[{"type": "output_text", "text": "Codex run finished"}]))
+        with closing(sqlite3.connect(self.status)) as db, db:
+            db.execute("CREATE TABLE rows(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute("INSERT INTO rows VALUES (?, ?)", (f"entry\0{pane}", json.dumps({
+                "worktreeId": workspace, "payload": {"agentType": "codex"},
+                "providerSession": {"id": "old-codex-session", "transcriptPath": str(path)},
+            })))
+        started = int(datetime.fromisoformat(CLAIMED).timestamp() * 1000)
+        self.pages = {
+            ("automations", "list"): {"automations": [
+                {"id": "hourly", "workspaceId": workspace, "agentId": "claude",
+                 "prompt": "/orca-session-triage hourly"},
+            ]},
+            ("automations", "runs", "--id", "hourly"): {"runs": [
+                {"trigger": "scheduled", "status": "completed", "workspaceId": workspace,
+                 "terminalPaneKey": pane, "startedAt": started - 5_000,
+                 "usage": {"provider": "claude", "providerSessionId": None}},
+                {"trigger": "scheduled", "status": "completed", "workspaceId": workspace,
+                 "terminalPaneKey": pane, "startedAt": started - 3_600_000,
+                 "usage": {"provider": "claude", "providerSessionId": None}},
+            ]},
+        }
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(hourly_runs.main(["--workspace", str(self.hourly), "--json", "--tail"]), 0)
+        matched, other = json.loads(out.getvalue())
+        self.assertEqual((matched["provider"], matched["transcript"]), ("codex", str(path)))
+        self.assertEqual(matched["tail"]["text"], "Codex run finished")
+        self.assertEqual((other["transcript"], other["tail"]), ("", None))
 
     def test_existing_entry_points_with_all_four_role_pairs(self) -> None:
         for lead, hourly in product(("claude", "codex"), repeat=2):

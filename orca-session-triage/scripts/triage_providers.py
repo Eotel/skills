@@ -168,9 +168,18 @@ def transcript_paths(provider: Provider, workspace: Path, home: Path) -> list[Pa
     return list({path.resolve(): path for path in [*saved, *provider.paths(workspace, home)]}.values())
 
 
+def matches_run_prompt(provider: Provider, path: Path, started_at: int | float) -> bool:
+    from hourly_runtime import is_hourly_prompt
+
+    text, timestamp = provider.first_prompt(path)
+    at = scan_sessions.parse_time(timestamp)
+    return (at is not None and is_hourly_prompt(text)
+            and -5000 <= at.timestamp() * 1000 - started_at <= 300000)
+
+
 def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = None,
                       recorded: tuple[Path, ...] = ()) -> Session | None:
-    from hourly_runtime import is_hourly_prompt, workspace_path
+    from hourly_runtime import workspace_path
 
     if run.get("status") == "skipped_precheck":
         return None
@@ -181,8 +190,12 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
     if pane and identifier and pane.id == identifier and agent_id in (None, pane.provider.agent_id):
         return pane
     workspace = workspace_path(run.get("workspaceId"))
-    if not identifier and (not workspace or not isinstance(run.get("startedAt"), (int, float))):
-        return None
+    if not identifier:
+        started_at = run.get("startedAt")
+        if not workspace or not isinstance(started_at, (int, float)):
+            return None
+        if pane and matches_run_prompt(pane.provider, pane.path, started_at):
+            return pane
     choices: dict[Path, Session] = {}
     for provider in PROVIDERS.values():
         if agent_id and provider.agent_id != agent_id:
@@ -196,10 +209,7 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
             if identifier:
                 matches = provider.session_id(path) == identifier
             else:
-                text, timestamp = provider.first_prompt(path)
-                at = scan_sessions.parse_time(timestamp)
-                matches = (at is not None and is_hourly_prompt(text)
-                           and -5000 <= at.timestamp() * 1000 - run["startedAt"] <= 300000)
+                matches = matches_run_prompt(provider, path, run["startedAt"])
             if matches:
                 choices[path.resolve()] = Session(provider, provider.session_id(path), path)
     return next(iter(choices.values())) if len(choices) == 1 else None
