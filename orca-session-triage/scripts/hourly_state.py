@@ -97,6 +97,7 @@ class Issue:
     url: str
     closing_prs: frozenset[int]
     assignees: tuple[str, ...]
+    labels: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -106,10 +107,16 @@ class Checkout:
     repo: str  # owner/name, or the host's repository name when the owner is unknown
     issues: frozenset[int]
     prs: frozenset[int]
+    issue_urls: frozenset[str] = frozenset()
 
     def works_on(self, issue: Issue) -> bool:
-        same_repo = self.repo == issue.repo or ("/" not in self.repo and self.repo == issue.repo.split("/")[1])
-        return same_repo and (issue.number in self.issues or bool(self.prs & issue.closing_prs))
+        if issue.url.casefold() in self.issue_urls:
+            return True
+        explicit = any(url.endswith(f"/issues/{issue.number}") for url in self.issue_urls)
+        repo = self.repo.casefold()
+        target = issue.repo.casefold()
+        same_repo = repo == target or ("/" not in repo and repo == target.split("/")[1])
+        return same_repo and ((not explicit and issue.number in self.issues) or bool(self.prs & issue.closing_prs))
 
 
 class WorktreeHost(Protocol):
@@ -156,6 +163,7 @@ class Intake:
     issues: tuple[Issue, ...]
     complete: frozenset[str]  # lowercased owner/name of each repository whose whole open list gh returned
     checkouts: tuple[Checkout, ...]
+    without_open_pr: frozenset[str] = frozenset()
 
     @cached_property
     def open_urls(self) -> frozenset[str]:
@@ -183,7 +191,7 @@ def issue_repos(path: Path) -> list[str]:
 
 def gh_open_issues(repo: str) -> list[dict]:
     out = subprocess.run(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", str(ISSUE_LIMIT),
-                          "--json", "number,title,url,assignees,closedByPullRequestsReferences"],
+                          "--json", "number,title,url,assignees,labels,closedByPullRequestsReferences"],
                          capture_output=True, text=True, check=True, timeout=GH_TIMEOUT).stdout
     return json.loads(out)
 
@@ -191,7 +199,8 @@ def gh_open_issues(repo: str) -> list[dict]:
 def listed_issues(repo: str) -> list[Issue]:
     return [Issue(repo=repo, number=item["number"], title=item["title"], url=item["url"],
                   closing_prs=frozenset(pr["number"] for pr in item.get("closedByPullRequestsReferences") or []),
-                  assignees=tuple(person["login"] for person in item.get("assignees") or []))
+                  assignees=tuple(person["login"] for person in item.get("assignees") or []),
+                  labels=frozenset(label["name"] for label in item.get("labels") or []))
             for item in gh_open_issues(repo)]
 
 
@@ -242,7 +251,9 @@ def checkout_of(row: dict) -> Checkout:
         issues=frozenset([*([row["linked_issue"]] if row.get("linked_issue") else []),
                           *(item.get("number") for item in items if item.get("type") == "issue")]),
         prs=frozenset([*(pr["number"] for pr in (linked, row.get("pr") or {}) if pr.get("number")),
-                       *(item.get("number") for item in items if item.get("type") == "pr")]))
+                       *(item.get("number") for item in items if item.get("type") == "pr")]),
+        issue_urls=frozenset(url.casefold() for item in items if item.get("type") == "issue"
+                             and isinstance(url := item.get("url"), str) and ISSUE_URL.fullmatch(url)))
 
 
 def issue_intake(state: Path, host: WorktreeHost) -> Intake | None:
@@ -260,9 +271,16 @@ def issue_intake(state: Path, host: WorktreeHost) -> Intake | None:
         return None
     read = {repo: open_issues(repo) for repo in repos}
     listed = {repo: issues for repo, issues in read.items() if issues is not None}
+    without_open_pr = set()
+    for repo, issues in listed.items():
+        candidates = [issue.number for issue in issues if issue.labels & {"needs-triage", "ready-for-agent"}]
+        try:
+            without_open_pr.update(url.casefold() for url, prs in issue_open_prs(repo, candidates).items() if not prs)
+        except ValueError as error:
+            print(f"hourly state: {error}", file=sys.stderr)
     return Intake(issues=tuple(issue for issues in listed.values() for issue in issues),
                   complete=frozenset(repo.lower() for repo, issues in listed.items() if len(issues) < ISSUE_LIMIT),
-                  checkouts=checkouts)
+                  checkouts=checkouts, without_open_pr=frozenset(without_open_pr))
 
 
 def import_issues(data: dict, intake: Intake) -> None:
@@ -285,9 +303,22 @@ def owner_report(data: dict, live: frozenset[str], intake: Intake | None) -> dic
     """Open requests without a live owner; apart from them, those whose GitHub issue is no longer open."""
     open_requests = [(key, request, intake.no_longer_open(request) if intake else None)
                      for key, request in data["requests"].items() if request["closed_at"] is None]
+    needs_owner = [{"id": key, **request} for key, request, gone in open_requests
+                   if gone is None and request["owner"] not in live]
+    if intake:
+        live_checkouts = [checkout for checkout in intake.checkouts if checkout.identity in live]
+        triage_labels = {
+            issue.url: sorted(labels) for issue in intake.issues
+            if (labels := issue.labels & {"needs-triage", "ready-for-agent"})
+            and issue.url.casefold() in intake.without_open_pr
+            and not any(checkout.works_on(issue) for checkout in live_checkouts)
+        }
+        for request in needs_owner:
+            source = request.get("source") or {}
+            if labels := triage_labels.get(source.get("url")):
+                request["source"] = {**source, "triage_labels": labels}
     return {
-        "needs_owner": [{"id": key, **request} for key, request, gone in open_requests
-                        if gone is None and request["owner"] not in live],
+        "needs_owner": needs_owner,
         "closed_issues": [{"id": key, **request,
                            "decided_by": f"gh issue list -R {gone} --state open in this run does not list it"}
                           for key, request, gone in open_requests if gone is not None],
@@ -1345,6 +1376,31 @@ LINKED_PRS = ("closedByPullRequestsReferences(first: {n}, includeClosedPrs: true
               "timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 50) {{ nodes {{ "
               "... on CrossReferencedEvent {{ source {{ ... on PullRequest {{ ...Linked }} }} }} }} }}")
 LINKED = "fragment Linked on PullRequest { number title url mergedAt repository { nameWithOwner } }"
+OPEN_PRS = ("fragment Linked on PullRequest { url state isDraft updatedAt headRefName "
+            "headRepository { nameWithOwner } }")
+
+
+def issue_open_prs(repo: str, numbers: list[int]) -> dict[str, list[dict]]:
+    owner, name = repo.split("/", 1)
+    references = {}
+    for start in range(0, len(numbers), scan_sessions.GRAPHQL_CHUNK):
+        part = numbers[start:start + scan_sessions.GRAPHQL_CHUNK]
+        fields = " ".join(f"i{number}: issue(number: {number}) {{ url state "
+                          + LINKED_PRS.format(n=scan_sessions.GRAPHQL_CHUNK) + " }" for number in part)
+        query = f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {fields} }} }} {OPEN_PRS}"
+        document = scan_sessions.graphql_repository(repo, query)
+        if document is None:
+            raise ValueError(f"Could not read linked PRs in {repo}")
+        for number in part:
+            issue = document.get(f"i{number}") or {}
+            if issue.get("state") != "OPEN" or not issue.get("url"):
+                continue
+            closed_by = (issue.get("closedByPullRequestsReferences") or {}).get("nodes") or []
+            mentioned = ((event or {}).get("source")
+                         for event in (issue.get("timelineItems") or {}).get("nodes") or [])
+            references[issue["url"]] = [pr for pr in [*closed_by, *mentioned]
+                                        if isinstance(pr, dict) and pr.get("state") == "OPEN" and pr.get("url")]
+    return references
 
 
 def merged_prs(repo: str, numbers: list[int]) -> dict[int, list[dict]]:
