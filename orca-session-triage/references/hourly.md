@@ -148,6 +148,13 @@ An ask the triage workspace sent from this Mac (the run's own handoff) does not
 count.
 When an improvement has both evidence references, submit it during the run
 as `references/retro.md` describes.
+For a retrospective on completed Codex hourly or lead turns, use the
+completion sources in `references/retro.md`.
+A shell in this scheduled tab that waits on its own `pgrep -f` match keeps
+the turn open. Send the PID and command to the lead. Verify the process
+belongs to this run before addressing the wait. When a previous turn ended
+and Orca still counts its shell as working, precheck includes the same
+diagnostic.
 The chezmoi-managed Claude Code settings register `scripts/stop_check.py` as
 an AskUserQuestion PreToolUse hook. It applies in the hourly workspace and the
 appointed lead's workspace even when this skill is not active. It matches inbox

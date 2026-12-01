@@ -13,8 +13,8 @@ is named when the triage automation is installed. A repeated stop
 trap the session. An unread ask blocks only the latest scheduled tab until its
 inbox cursor is acked; an ask the tab's own workspace sent from this Mac (its
 handoff) does not count.
-After the checks pass, an hourly transcript path is queued for the external
-retrospective worker.
+A scheduled turn with a verified self-matching shell wait stays open until
+the shell ends.
 Before AskUserQuestion in the hourly workspace, the PreToolUse hook checks for
 kana or kanji in the questions, options and descriptions, and a handoff sent during this run.
 After AskUserQuestion, the PostToolUse hook tells Claude to check, in one question, how to read
@@ -48,6 +48,7 @@ import handoff
 import hourly_state
 import inbox_read
 import hourly_runtime
+import hourly_shells
 import lane_input
 import lead_decisions
 import retro
@@ -631,7 +632,8 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
     if not hook_input.get("session_id"):
         return None
     notices: list[str] = []
-    pending_asks = unread_ask_reason(hook_input.get("cwd"), orca, notices)
+    pending = [reason for reason in (unread_ask_reason(hook_input.get("cwd"), orca, notices),
+                                    hourly_shells.stop_reason(orca)) if reason]
     message = {"systemMessage": "\n".join(notices)} if notices else {}
     if hook_input.get("stop_hook_active"):
         try:
@@ -640,10 +642,10 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
                 ["Stop", "stop_hook_active=true"])
         except Exception:
             pass
-        return {"decision": "block", "reason": pending_asks, **message} if pending_asks else message or None
+        return {"decision": "block", "reason": "\n".join(pending), **message} if pending else message or None
     session = Path(state_dir) / hook_input["session_id"]
     # Review and live-watch notices block once; unread asks remain a gate until acked.
-    reasons = [pending_asks, watched(session, hook_input.get("transcript_path"))]
+    reasons = [*pending, watched(session, hook_input.get("transcript_path"))]
     queue = read_json(session / "review-queue.json")
     if isinstance(queue, dict):
         reasons += [unclassed(session, queue), missing_inbox_watch(hook_input.get("cwd"), orca)]

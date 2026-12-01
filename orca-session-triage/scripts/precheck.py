@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 import hourly_runtime
+import hourly_shells
 import triage_roles
 
 
@@ -47,7 +48,7 @@ def runs_page(orca: str, workspace: str, runs_json: str | Path | None) -> list[d
 
 def scheduled_turn_working(agent: dict, status_by_pane: dict[str | None, str | None]) -> bool:
     status = status_by_pane.get(agent.get("paneKey")) or status_by_pane.get(agent.get("parentPaneKey"))
-    return status == "dispatched" or (status == "completed" and
+    return status == "dispatched" or (status in ("completed", "dispatch_failed") and
                                       (agent.get("mainAgent") or {}).get("state") == "done")
 
 
@@ -90,15 +91,20 @@ def main(argv: list[str] | None = None) -> int:
                 print("skip: could not identify the scheduled runs")
                 return 2
             scheduled_panes = {run.get("terminalPaneKey"): run.get("status") for run in runs
-                               if run.get("status") in ("dispatched", "completed") and
+                               if run.get("status") in ("dispatched", "completed", "dispatch_failed") and
                                run.get("trigger") == "scheduled" and
                                hourly_runtime.workspace_path(run.get("workspaceId")) ==
                                os.path.realpath(args.workspace) and run.get("terminalPaneKey")}
         except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError) as error:
             print(f"skip: could not read scheduled turns: {error}")
             return 2
-        if any(scheduled_turn_working(agent, scheduled_panes) for agent in active):
+        blocked = [agent for agent in active if scheduled_turn_working(agent, scheduled_panes)]
+        if blocked:
             print(f"skip: a scheduled turn in {args.workspace} is working")
+            background = {pane for agent in blocked if (agent.get("mainAgent") or {}).get("state") == "done"
+                          and (pane := agent.get("parentPaneKey") or agent.get("paneKey"))}
+            if background and (reason := hourly_shells.precheck_reason(args.orca, args.workspace, background)):
+                print(reason)
             return 1
     print(f"run: start a fresh session in {args.workspace}")
     return 0

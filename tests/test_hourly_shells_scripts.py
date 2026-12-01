@@ -1,0 +1,64 @@
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orca-session-triage/scripts"))
+
+import hourly_shells
+import precheck
+import stop_check
+
+WORKSPACE = "/w/triage-hourly"
+COMMAND = """ /bin/zsh -c eval 'until [ "$(pgrep -f '"'"'asana_pr.py ensure'"'"' | wc -l)" -eq 0 ]; do sleep 3; done'""".strip()
+TABLE = {62441: (200, COMMAND), 62442: (62441, "sleep 3"), 912: (1, "/usr/bin/python3 monitor.py")}
+
+
+class HourlyShellsTests(unittest.TestCase):
+    def test_running_job_not_its_waiter_matches_when_the_target_is_alive(self) -> None:
+        self.assertEqual(hourly_shells.self_waits(TABLE, {62441}), [(62441, COMMAND)])
+        self.assertEqual(hourly_shells.self_waits({**TABLE, 62337: (200, "python3 asana_pr.py ensure")}, {62441}), [])
+        self.assertEqual(hourly_shells.self_waits(TABLE, {912}), [])
+
+    def test_precheck_reports_the_completed_turns_self_matching_shell(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent = {"state": "working", "mainAgent": {"state": "done"}, "paneKey": "old-pane"}
+            ps_file = root / "ps.json"
+            ps_file.write_text(json.dumps({"worktrees": [{"path": WORKSPACE, "agents": [agent]}]}))
+            runs = root / "runs.json"
+            runs.write_text(json.dumps({"runs": [{"status": "dispatch_failed", "trigger": "scheduled",
+                                                 "terminalPaneKey": "old-pane", "workspaceId": f"r::{WORKSPACE}"}]}))
+            output = io.StringIO()
+            with (patch.object(hourly_shells.hourly_runtime, "orca_result", return_value={
+                      "terminals": [{"recordedPaneKey": "old-pane", "handle": "term_hourly"}]}),
+                  patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE),
+                  patch.object(hourly_shells.rm_check, "process_handles", return_value={62441: "term_hourly"}),
+                  redirect_stdout(output)):
+                result = precheck.main(["--workspace", WORKSPACE, "--ps-json", str(ps_file), "--runs-json", str(runs)])
+            self.assertEqual(result, 1)
+            self.assertIn("skip: a scheduled turn", output.getvalue())
+            self.assertIn(f"PID 62441 {COMMAND}", output.getvalue())
+
+    def test_stop_keeps_the_same_turn_open_until_own_shell_disappears(self) -> None:
+        with (TemporaryDirectory() as tmp,
+              patch.dict("os.environ", {"ORCA_TERMINAL_HANDLE": "term_hourly", "ORCA_PANE_KEY": "old-pane"}),
+              patch.object(hourly_shells.hourly_runtime, "own_run", return_value={"id": "fixture"}),
+              patch.object(stop_check, "unread_ask_reason", return_value=None),
+              patch.object(stop_check.runpy, "run_path", return_value={}),
+              patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE),
+              patch.object(hourly_shells.rm_check, "process_handles", return_value={62441: "term_hourly"}) as handles):
+            stop = {"session_id": "hourly-fixture", "stop_hook_active": True}
+            decision = stop_check.decide(stop, tmp)
+            self.assertIsNotNone(decision)
+            assert decision is not None
+            self.assertEqual(decision["decision"], "block")
+            self.assertIn("PID 62441", decision["reason"])
+            handles.return_value = {62441: "term_other"}
+            self.assertIsNone(stop_check.decide(stop, tmp))
