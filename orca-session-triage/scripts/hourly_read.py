@@ -288,6 +288,10 @@ def print_read(result: dict, now: datetime) -> None:
         if name == "requests-needing-owner":
             requests = json.loads(Path(result["result"]).read_text(encoding="utf-8"))
             print(f"{name}: needs_owner {len(requests['needs_owner'])} | closed_issues {len(requests['closed_issues'])}")
+            for request in requests["needs_owner"]:
+                source = request.get("source") or {}
+                if labels := source.get("triage_labels"):
+                    print(f"  指揮のトリアージ {source['url']} ({', '.join(labels)})")
         print(f"{name}: compared to {result.get('compared_to') or '前回の成功記録なし'}")
         for kind, rows in changes.items():
             if rows:

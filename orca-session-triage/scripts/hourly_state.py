@@ -97,6 +97,7 @@ class Issue:
     url: str
     closing_prs: frozenset[int]
     assignees: tuple[str, ...]
+    labels: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -183,7 +184,7 @@ def issue_repos(path: Path) -> list[str]:
 
 def gh_open_issues(repo: str) -> list[dict]:
     out = subprocess.run(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", str(ISSUE_LIMIT),
-                          "--json", "number,title,url,assignees,closedByPullRequestsReferences"],
+                          "--json", "number,title,url,assignees,labels,closedByPullRequestsReferences"],
                          capture_output=True, text=True, check=True, timeout=GH_TIMEOUT).stdout
     return json.loads(out)
 
@@ -191,7 +192,8 @@ def gh_open_issues(repo: str) -> list[dict]:
 def listed_issues(repo: str) -> list[Issue]:
     return [Issue(repo=repo, number=item["number"], title=item["title"], url=item["url"],
                   closing_prs=frozenset(pr["number"] for pr in item.get("closedByPullRequestsReferences") or []),
-                  assignees=tuple(person["login"] for person in item.get("assignees") or []))
+                  assignees=tuple(person["login"] for person in item.get("assignees") or []),
+                  labels=frozenset(label["name"] for label in item.get("labels") or []))
             for item in gh_open_issues(repo)]
 
 
@@ -283,9 +285,21 @@ def owner_report(data: dict, live: frozenset[str], intake: Intake | None) -> dic
     """Open requests without a live owner; apart from them, those whose GitHub issue is no longer open."""
     open_requests = [(key, request, intake.no_longer_open(request) if intake else None)
                      for key, request in data["requests"].items() if request["closed_at"] is None]
+    needs_owner = [{"id": key, **request} for key, request, gone in open_requests
+                   if gone is None and request["owner"] not in live]
+    if intake:
+        live_checkouts = [checkout for checkout in intake.checkouts if checkout.identity in live]
+        triage_labels = {
+            issue.url: sorted(labels) for issue in intake.issues
+            if (labels := issue.labels & {"needs-triage", "ready-for-agent"})
+            and not issue.closing_prs and not any(checkout.works_on(issue) for checkout in live_checkouts)
+        }
+        for request in needs_owner:
+            source = request.get("source") or {}
+            if labels := triage_labels.get(source.get("url")):
+                request["source"] = {**source, "triage_labels": labels}
     return {
-        "needs_owner": [{"id": key, **request} for key, request, gone in open_requests
-                        if gone is None and request["owner"] not in live],
+        "needs_owner": needs_owner,
         "closed_issues": [{"id": key, **request,
                            "decided_by": f"gh issue list -R {gone} --state open in this run does not list it"}
                           for key, request, gone in open_requests if gone is not None],

@@ -10696,6 +10696,31 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual([request["source"]["url"] if request.get("source") else request["owner"]
                           for request in report["needs_owner"]], ["/w/done", "mbp16::/w/shell", url + "2"])
 
+    def test_intake_marks_a_later_issue_for_lead_triage_when_it_has_no_owner_or_pr(self) -> None:
+        (self.root / "issue-repos.json").write_text(json.dumps({"repos": ["acme/app"]}))
+        url = "https://github.com/acme/app/issues/"
+        owned = {**gh_issue(url, 375), "labels": [{"name": "ready-for-agent"}]}
+        with_pr = {**gh_issue(url, 377), "labels": [{"name": "ready-for-agent"}],
+                   "closedByPullRequestsReferences": [{"number": 383}]}
+        later = {**gh_issue(url, 382), "labels": [{"name": "needs-triage"}]}
+        scan_json = self.root / "scan.json"
+        scan_json.write_text(json.dumps([
+            {"path": "/w/issue-375", "repo": "app", "class": "working", "linked_issue": 375,
+             "terminals": [{"agent": "codex", "handle": "term-375"}]},
+        ]))
+        with patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr]):
+            self.call("requests-needing-owner", "--from", str(scan_json))
+        with patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr, later]):
+            code, report = self.call("requests-needing-owner", "--from", str(scan_json))
+        self.assertEqual(code, 0)
+        self.assertEqual([(row["source"]["url"], row["source"]["triage_labels"])
+                          for row in report["needs_owner"] if row["source"].get("triage_labels")],
+                         [(url + "382", ["needs-triage"])])
+
+        with patch.object(hourly_state, "gh_open_issues", return_value=[owned, with_pr, gh_issue(url, 382)]):
+            _, report = self.call("requests-needing-owner", "--from", str(scan_json))
+        self.assertFalse(any(row["source"].get("triage_labels") for row in report["needs_owner"]))
+
     def test_stale_asks_names_waiting_rows_whose_question_is_unasked_unanswered_or_answered_and_left(self) -> None:
         # 2026-10-29: a choice sent as info waited 14 hours, and an ask marked answered without an answer 25 hours.
         def waiting(name: str, asked_at: str, said_at: str) -> dict:
