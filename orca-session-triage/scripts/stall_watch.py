@@ -31,6 +31,9 @@ Signals:
                        the scan reaches, or a forge `git ls-remote` reaches
   api_error_turn       the lane ended in an API error other than a usage limit or has a Codex interruption,
                        fifteen minutes or more ago
+  work_report_missing  a local Codex terminal finished a turn with tracked edits or a commit from that turn,
+                       and there is no completion report, an explicitly requested PR is unconfirmed, or
+                       the lane has no documented wait for the outstanding work
   idle_after_report    the lane's last report is an info or an answered ask, its agent has done nothing for two
                        hours, and no open question, active hold, live background job, or Orca automation explains it
   busy_without_progress  the lane's agent has called tools without a break of 30 minutes, at 30 calls an hour or more,
@@ -99,6 +102,7 @@ SIGNALS = {
     "promise_unscheduled": "時刻の約束が置き場に無い",
     "wait_resolved": "外の待ち先が解けた",
     "api_error_turn": "エラーで終わった turn",
+    "work_report_missing": "作業結果の報告が未確認",
     "idle_after_report": "報告の後の放置",
     "busy_without_progress": "動き続けて進まない",
 }
@@ -116,7 +120,7 @@ PROBE_TIMEOUT = 15
 DELIVERED = ("send", "send --decision")
 WITHDRAWN = "triage-notify --withdraws"
 STOP_KINDS = ("connection", "context_limit", "other", "login", "interrupted")
-RECOVERED = ("api_error_turn", "idle_after_report", "busy_without_progress")
+RECOVERED = ("api_error_turn", "work_report_missing", "idle_after_report", "busy_without_progress")
 MAX_RECOVERIES = 2
 STEPS = {"connection": "通信断。同じ続きを送る（止まったところから続ける 1 行）",
          "interrupted": "中断。元の指示で再開してよいか確認する",
@@ -131,6 +135,9 @@ MORNING, AFTERNOON, EVENING, NIGHT = 9, 13, 17, 21
 
 PR_REF = re.compile(r"gh\s+pr\s+(?:checks|view|status|merge)\s+(\d+)|/pull/(\d+)")
 REPO_FLAG = re.compile(r"(?:-R|--repo)[ =]([\w.-]+/[\w.-]+)|github\.com/([\w.-]+/[\w.-]+)/pull/")
+PR_WORD = r"(?:(?<![A-Za-z0-9_])PR(?![A-Za-z0-9_])|プルリクエスト)"
+PR_REQUEST = re.compile(rf"{PR_WORD}\s*(?:を\s*)?(?:作成して|出して|提出して|まで)", re.I)
+PR_EXCLUDED = re.compile(rf"{PR_WORD}\s*(?:は|を)?\s*(?:不要|なし|作成しない)", re.I)
 SENTENCE = re.compile(r"[^。\n]+[。]?")
 OPTION_LINE = re.compile(r"^\s*-\s*選択肢\s*[:：]\s*(.*)")
 QUOTED = re.compile(r"「[^」]*」|『[^』]*』|`[^`]*`")
@@ -630,6 +637,63 @@ def waits_explained(row: Mapping, verdict: Mapping | None, records: Records, now
     return bool(asking or live_job or kept_elsewhere(row, records))
 
 
+def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records, now: datetime,
+                        live: bool) -> list[Signal]:
+    if row.get("environment") or row.get("main") or row.get("queued_input") or row.get("stop"):
+        return []
+    if any(agent.get("state") in ("working", "waiting") for agent in row.get("agents") or []):
+        return []
+    latest = max((session for session in row.get("codex") or [] if session.get("interactive_tui")),
+                 key=lambda session: session.get("turn_started_at") or "", default={})
+    turn = latest.get("completed_turn") or {}
+    started, ended = parse(turn.get("started_at")), parse(turn.get("completed_at"))
+    if not started or not ended or not GRACE <= now - ended <= CODEX_SINCE:
+        return []
+    if any((at := parse(value)) and at > ended for value in (
+            latest.get("last_user_at"), latest.get("interrupted_at"), (row.get("claude") or {}).get("final_at"))):
+        return []
+    if waits_explained(row, verdict, records, now.timestamp()):
+        return []
+
+    repo = (row.get("repo") or "").rsplit("/", 1)[-1].casefold()
+    local = socket.gethostname().casefold().removesuffix(".local")
+    tabs = handles(row)
+    done = []
+    for report in lane_reports(row, records):
+        if (report.at < started.replace(microsecond=0) or report.repo.rsplit("/", 1)[-1].casefold() != repo
+                or (report.host and report.host.casefold().removesuffix(".local") != local and report.handle not in tabs)):
+            continue
+        if report.kind == "ask" and report.questions and not covering_answers(report, records):
+            return []
+        if report.kind == "done":
+            done.append(report)
+
+    pr = (row.get("pr") or row.get("linked_pr") or {}).get("url")
+    request = latest.get("last_user") or ""
+    if done and (pr or not PR_REQUEST.search(request) or PR_EXCLUDED.search(request)):
+        return []
+
+    git = scan.git_state(row["path"]) if live else row.get("git")
+    if not git or not git.get("github") or git.get("branch") in (None, "main", "master"):
+        return []
+    committed = parse(git.get("head_at"))
+    if not git.get("tracked_dirty") and not (committed and started <= committed <= ended):
+        return []
+    if done and any(slug.casefold() == git["github"].casefold()
+                    for report in done for slug, _ in scan.PR_URL.findall(report.text)):
+        return []
+    problem = ("完了報告はありますが、依頼された PR を確認できません。" if done else
+               "この作業に対応する完了報告・確認待ちの記録がありません。")
+    pr_note = f"記録済みの PR {pr}。" if pr else ""
+    return [base_signal(
+        row, Activity(ended, "rollout"), records, "work_report_missing", str(turn["turn_id"]),
+        f"Codex が {short(ended)} に通常終了し、作業差分または当該ターンのコミットがあります。"
+        + problem + pr_note
+        + recovery(row, records, now, "元の担当が差分と PR の要否を照合し、進められる作業を続行する。"
+                   "完了時は PR と検証結果を報告し、人の判断が必要なら根拠と選択肢を示す"),
+    )]
+
+
 def idle_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: Records,
                  now: datetime) -> list[Signal]:
     reports = lane_reports(row, records)
@@ -790,9 +854,10 @@ def judge(row: Mapping, verdict: Mapping | None, records: Records, now: datetime
     if records.lead_path and row["path"] == records.lead_path:
         return []
     act = activity(row, records, live)
+    work_report = missing_work_report(row, verdict, records, now, live)
     return [*watcher_signals(row, act, records, now, probe), *answer_signals(row, act, records, now),
             *promise_signals(row, act, records, now), *wait_signals(row, verdict, act, records, now, probe),
-            *error_signals(row, act, records, now), *idle_signals(row, verdict, act, records, now),
+            *error_signals(row, act, records, now), *(work_report or idle_signals(row, verdict, act, records, now)),
             *busy_signals(row, act, records, now)]
 
 
