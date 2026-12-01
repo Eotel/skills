@@ -126,6 +126,8 @@ class TriageProviderTests(unittest.TestCase):
                 "providerSession": {"id": "old-codex-session", "transcriptPath": str(path)},
             })))
         started = int(datetime.fromisoformat(CLAIMED).timestamp() * 1000)
+        written = datetime.fromisoformat(FINISHED).timestamp()
+        os.utime(path, (written, written))
         self.pages = {
             ("automations", "list"): {"automations": [
                 {"id": "hourly", "workspaceId": workspace, "agentId": "claude",
@@ -136,15 +138,19 @@ class TriageProviderTests(unittest.TestCase):
                  "terminalPaneKey": pane, "startedAt": started - 5_000,
                  "usage": {"provider": "claude", "providerSessionId": None}},
                 {"trigger": "scheduled", "status": "completed", "workspaceId": workspace,
+                 "startedAt": started - 5_000,
+                 "usage": {"provider": "claude", "providerSessionId": None}},
+                {"trigger": "scheduled", "status": "completed", "workspaceId": workspace,
                  "terminalPaneKey": pane, "startedAt": started - 3_600_000,
                  "usage": {"provider": "claude", "providerSessionId": None}},
             ]},
         }
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(hourly_runs.main(["--workspace", str(self.hourly), "--json", "--tail"]), 0)
-        matched, other = json.loads(out.getvalue())
+        matched, archived, other = json.loads(out.getvalue())
         self.assertEqual((matched["provider"], matched["transcript"]), ("codex", str(path)))
         self.assertEqual(matched["tail"]["text"], "Codex run finished")
+        self.assertEqual((archived["provider"], archived["transcript"]), ("codex", str(path)))
         self.assertEqual((other["transcript"], other["tail"]), ("", None))
 
     def test_existing_entry_points_with_all_four_role_pairs(self) -> None:

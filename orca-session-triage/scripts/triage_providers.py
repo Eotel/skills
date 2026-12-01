@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ import scan_sessions
 @dataclass(frozen=True)
 class Provider:
     agent_id: str
-    paths: Callable[[Path, Path], Iterator[Path]]
+    paths: Callable[[Path, Path, float | None], Iterator[Path]]
     id_paths: Callable[[str, Path], Iterator[Path]]
     session_id: Callable[[Path], str]
     model_args: Callable[[str], tuple[str, ...]]
@@ -26,10 +26,23 @@ class Provider:
     slash_command: bool = False
 
 
-def claude_paths(workspace: Path, home: Path) -> Iterator[Path]:
+def recent_transcripts(paths: Iterable[Path], since: float | None) -> Iterator[Path]:
+    if since is None:
+        yield from paths
+        return
+    for path in paths:
+        try:
+            if path.stat().st_mtime >= since:
+                yield path
+        except FileNotFoundError:
+            continue
+
+
+def claude_paths(workspace: Path, home: Path, since: float | None) -> Iterator[Path]:
     for root in scan_sessions.CLAUDE_PROJECT_DIRS:
         for projects in home.glob(root):
-            yield from scan_sessions.find_claude_dir(projects, str(workspace)).glob("*.jsonl")
+            paths = scan_sessions.find_claude_dir(projects, str(workspace)).glob("*.jsonl")
+            yield from recent_transcripts(paths, since)
 
 
 def claude_id(path: Path) -> str:
@@ -66,9 +79,9 @@ def codex_roots(home: Path) -> Iterator[Path]:
     yield from dict.fromkeys(path.resolve() for path in sessions)
 
 
-def codex_paths(workspace: Path, home: Path) -> Iterator[Path]:
+def codex_paths(workspace: Path, home: Path, since: float | None) -> Iterator[Path]:
     for directory in codex_roots(home):
-        for path in directory.rglob("rollout-*.jsonl"):
+        for path in recent_transcripts(directory.rglob("rollout-*.jsonl"), since):
             if isinstance(cwd := codex_meta(path).get("cwd"), str) and Path(cwd).resolve() == workspace:
                 yield path
 
@@ -165,7 +178,7 @@ def agent_sessions(workspace: Path, status_file: Path | None = None) -> dict[str
 
 def transcript_paths(provider: Provider, workspace: Path, home: Path) -> list[Path]:
     saved = [session.path for session in agent_sessions(workspace).values() if session.provider == provider]
-    return list({path.resolve(): path for path in [*saved, *provider.paths(workspace, home)]}.values())
+    return list({path.resolve(): path for path in [*saved, *provider.paths(workspace, home, None)]}.values())
 
 
 def matches_run_prompt(provider: Provider, path: Path, started_at: int | float) -> bool:
@@ -190,17 +203,20 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
     if pane and identifier and pane.id == identifier and agent_id in (None, pane.provider.agent_id):
         return pane
     workspace = workspace_path(run.get("workspaceId"))
+    since = None
     if not identifier:
         started_at = run.get("startedAt")
         if not workspace or not isinstance(started_at, (int, float)):
             return None
         if pane and matches_run_prompt(pane.provider, pane.path, started_at):
             return pane
+        since = started_at / 1000 - 5
     choices: dict[Path, Session] = {}
     for provider in PROVIDERS.values():
-        if agent_id and provider.agent_id != agent_id:
+        if identifier and agent_id and provider.agent_id != agent_id:
             continue
-        paths = list(provider.id_paths(identifier, home) if identifier else provider.paths(Path(workspace or ""), home))
+        paths = list(provider.id_paths(identifier, home) if identifier else
+                     provider.paths(Path(workspace or ""), home, since))
         paths.extend(path for path in recorded if path.is_file()
                      and path.name.startswith("rollout-") == bool(provider.input_history))
         if pane and pane.provider == provider:
