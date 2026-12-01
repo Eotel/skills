@@ -107,6 +107,7 @@ class CompletedCodexWorkTests(unittest.TestCase):
             rollout.write_text("".join(json.dumps(event) + "\n" for event in events))
             _, summary = stall.scan.summarize_rollout(rollout)
             lane = row("lane", codex=[summary], agents=[{"type": "codex", "state": "done"}],
+                       terminals=[{"handle": "term_lane"}],
                        git={"branch": "fix", "github": "org/app", "tracked_dirty": 2})
             previous = report("spec", "done", "2026-11-16T09:25:00+09:00")
             info_only = report("info", "info", "2026-11-16T10:18:30+09:00")
@@ -116,6 +117,8 @@ class CompletedCodexWorkTests(unittest.TestCase):
             self.assertEqual(signal.signal, "work_report_missing")
             self.assertIn("implementation", signal.fingerprint)
             self.assertIn("PR", signal.reason)
+            on_hold = replace(records, held_handles=frozenset({"term_lane"}))
+            self.assertEqual(stall.judge(lane, None, on_hold, NOW, FakeProbe(), live=False), [])
             done = stall.Report("implementation", "done", at(ended), "実装と確認が完了", "", repo="app")
             recorded = replace(records, reports_by_worktree={"lane": (previous, info_only, done)})
             self.assertEqual(stall.judge(lane, None, recorded, NOW, FakeProbe(), live=False), [])

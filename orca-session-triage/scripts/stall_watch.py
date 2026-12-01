@@ -32,8 +32,7 @@ Signals:
   api_error_turn       the lane ended in an API error other than a usage limit or has a Codex interruption,
                        fifteen minutes or more ago
   work_report_missing  a local Codex terminal finished a turn with tracked edits or a commit from that turn,
-                       and there is no completion report, an explicitly requested PR is unconfirmed, or
-                       the lane has no documented wait for the outstanding work
+                       and a completion report or an explicitly requested PR is missing without a documented wait
   idle_after_report    the lane's last report is an info or an answered ask, its agent has done nothing for two
                        hours, and no open question, active hold, live background job, or Orca automation explains it
   busy_without_progress  the lane's agent has called tools without a break of 30 minutes, at 30 calls an hour or more,
@@ -682,15 +681,15 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
     if done and any(slug.casefold() == git["github"].casefold()
                     for report in done for slug, _ in scan.PR_URL.findall(report.text)):
         return []
-    problem = ("完了報告はありますが、依頼された PR を確認できません。" if done else
-               "この作業に対応する完了報告・確認待ちの記録がありません。")
-    pr_note = f"記録済みの PR {pr}。" if pr else ""
+    problem = ("完了報告はありますが、依頼された PR を確認できません" if done else
+               "この作業に対応する完了報告・確認待ちの記録がありません")
+    pr_note = f"。記録済みの PR {pr}" if pr else ""
     return [base_signal(
         row, Activity(ended, "rollout"), records, "work_report_missing", str(turn["turn_id"]),
         f"Codex が {short(ended)} に通常終了し、作業差分または当該ターンのコミットがあります。"
         + problem + pr_note
         + recovery(row, records, now, "元の担当が差分と PR の要否を照合し、進められる作業を続行する。"
-                   "完了時は PR と検証結果を報告し、人の判断が必要なら根拠と選択肢を示す"),
+                   "完了時は依頼された成果物と検証結果を報告し、人の判断が必要なら根拠と選択肢を示す"),
     )]
 
 
