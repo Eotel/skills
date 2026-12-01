@@ -288,6 +288,27 @@ class TriageProviderTests(unittest.TestCase):
         self.assertEqual({question["question"] for question in json.loads(out.getvalue())["unrecorded_questions"]},
                          {self.lead.name, self.hourly.name})
 
+    def test_hourly_inherits_codex_for_its_run_line_and_handoff_signature(self) -> None:
+        workspace = f"repo::{self.hourly}"
+        pane = "own:leaf"
+        self.roles.write_text(json.dumps({"hourly": {"workspace": workspace}}))
+        self.enterContext(patch.dict(os.environ, {"ORCA_WORKTREE_ID": workspace, "ORCA_PANE_KEY": pane,
+                                                  "CLAUDE_CONFIG_DIR": str(self.home / "empty-claude")}))
+        start = datetime.fromisoformat(ISSUED)
+        self.pages = {
+            ("automations", "list"): {"automations": [
+                {"id": "hourly", "workspaceId": workspace, "agentId": "codex",
+                 "prompt": "orca-session-triage hourly"},
+            ]},
+            ("automations", "runs", "--id", "hourly"): {"runs": [
+                {"trigger": "scheduled", "workspaceId": workspace, "terminalPaneKey": pane,
+                 "startedAt": int(start.timestamp() * 1000), "status": "dispatched", "title": "定時トリアージ"},
+            ]},
+        }
+        label = f"{start.astimezone():%H:%M} の定時"
+        self.assertEqual(hourly_state.run_line("確認完了"), (f"{label}: 確認完了", None))
+        self.assertEqual(handoff.session_signature(), f"定時トリアージ（{label}）")
+
     def test_hourly_inherits_the_saved_codex_provider_for_answer_evidence(self) -> None:
         self.roles.write_text(json.dumps({"hourly": {"workspace": f"repo::{self.hourly}"}}))
         self.pages = {

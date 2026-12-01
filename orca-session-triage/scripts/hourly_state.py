@@ -705,10 +705,14 @@ def run_line(result: str) -> tuple[str, str | None]:
 
 def role_run() -> dict | None:
     role = triage_roles.role_for("hourly", worktree())
-    if not role or role.agent_id in (None, "claude"):
+    if role is None or not os.environ.get("ORCA_PANE_KEY"):
         return None
+    orca = os.environ.get("ORCA_CLI_COMMAND", "orca")
     try:
-        return hourly_runtime.own_run(os.environ.get("ORCA_CLI_COMMAND", "orca"))
+        provider = triage_providers.provider_for_role("hourly", role, orca)
+        if provider is None or provider.agent_id == "claude":
+            return None
+        return hourly_runtime.own_run(orca)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         return None
 
