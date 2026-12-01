@@ -6,32 +6,33 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 import hourly_runtime
 import rm_check
+from scan_sessions import ancestry
 
 
-SELF_WAIT = re.compile(r"""\b(?:until|while)\b.+?\bpgrep\s+-f\s+(['"])([A-Za-z0-9_./ -]+)\1.+?\bsleep\s+\d+""", re.S)
+SELF_WAIT = re.compile(r"""\b(?:until|while)\b.+?\bpgrep\s+((?:-[af]+\s+)+)(['"])([A-Za-z0-9_./ -]+)\2.+?\bsleep\s+\d+""", re.S)
 SHELL = re.compile(r"^(?:\S*/)?(?:zsh|bash|sh)\s+-[a-z]*c\s+")
 
 
-def wait_pattern(command: str) -> str | None:
+def wait_pattern(command: str) -> tuple[str, bool] | None:
     if not SHELL.match(command):
         return None
     match = SELF_WAIT.search(command.replace("'\"'\"'", "'"))
-    return match[2] if match else None
+    return (match[3], "a" in match[1]) if match and "f" in match[1] else None
 
 
 def self_waits(table: dict[int, tuple[int, str]], pids: set[int]) -> list[tuple[int, str]]:
     found = []
-    for pid in sorted(pids & table.keys()):
+    waiters = {pid: wait for pid in pids & table.keys() if (wait := wait_pattern(table[pid][1]))}
+    for pid, (expression, include_ancestors) in sorted(waiters.items()):
         command = table[pid][1]
-        expression = wait_pattern(command)
-        if expression is None or not re.search(expression, command):
-            continue
+        excluded = set(ancestry(pid, table)) if sys.platform == "darwin" and not include_ancestors else set()
         matches = {other for other, (_, args) in table.items() if re.search(expression, args)
-                   and Path(args.split(None, 1)[0]).name != "pgrep"}
-        if matches == {pid}:
+                   and other not in excluded and Path(args.split(None, 1)[0]).name != "pgrep"}
+        if matches and all(other in waiters and waiters[other][0] == expression for other in matches):
             found.append((pid, command))
     return found
 
@@ -47,7 +48,7 @@ def describe(jobs: list[tuple[int, str]]) -> str | None:
     if not jobs:
         return None
     lines = [f"PID {pid} {' '.join(command.split())}" for pid, command in jobs]
-    return "\n".join(["定時の shell が自分の命令行だけに一致する pgrep を待っています。",
+    return "\n".join(["定時の pgrep が同じタブの待機用 shell にだけ一致しています。",
                       *lines, "指揮へ PID と命令行を送り、この定時が起動した shell を確認してください。"])
 
 

@@ -17,14 +17,21 @@ import stop_check
 
 WORKSPACE = "/w/triage-hourly"
 COMMAND = """ /bin/zsh -c eval 'until [ "$(pgrep -f '"'"'asana_pr.py ensure'"'"' | wc -l)" -eq 0 ]; do sleep 3; done'""".strip()
-TABLE = {62441: (200, COMMAND), 62442: (62441, "sleep 3"), 912: (1, "/usr/bin/python3 monitor.py")}
+TABLE = {1592: (200, COMMAND), 62441: (200, COMMAND), 62442: (62441, "sleep 3"),
+         912: (1, "/usr/bin/python3 monitor.py")}
+OWNED = {1592, 62441}
 
 
 class HourlyShellsTests(unittest.TestCase):
     def test_running_job_not_its_waiter_matches_when_the_target_is_alive(self) -> None:
-        self.assertEqual(hourly_shells.self_waits(TABLE, {62441}), [(62441, COMMAND)])
-        self.assertEqual(hourly_shells.self_waits({**TABLE, 62337: (200, "python3 asana_pr.py ensure")}, {62441}), [])
+        self.assertEqual(hourly_shells.self_waits(TABLE, OWNED), [(1592, COMMAND), (62441, COMMAND)])
+        self.assertEqual(hourly_shells.self_waits({**TABLE, 62337: (200, "python3 asana_pr.py ensure")}, OWNED), [])
         self.assertEqual(hourly_shells.self_waits(TABLE, {912}), [])
+        with patch.object(hourly_shells.sys, "platform", "darwin"):
+            self.assertEqual(hourly_shells.self_waits({62441: TABLE[62441]}, {62441}), [])
+            match_ancestor = COMMAND.replace("pgrep -f", "pgrep -af")
+            self.assertEqual(hourly_shells.self_waits({62441: (200, match_ancestor)}, {62441}),
+                             [(62441, match_ancestor)])
 
     def test_precheck_reports_the_completed_turns_self_matching_shell(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -39,7 +46,8 @@ class HourlyShellsTests(unittest.TestCase):
             with (patch.object(hourly_shells.hourly_runtime, "orca_result", return_value={
                       "terminals": [{"recordedPaneKey": "old-pane", "handle": "term_hourly"}]}),
                   patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE),
-                  patch.object(hourly_shells.rm_check, "process_handles", return_value={62441: "term_hourly"}),
+                  patch.object(hourly_shells.rm_check, "process_handles",
+                               return_value=dict.fromkeys(OWNED, "term_hourly")),
                   redirect_stdout(output)):
                 result = precheck.main(["--workspace", WORKSPACE, "--ps-json", str(ps_file), "--runs-json", str(runs)])
             self.assertEqual(result, 1)
@@ -53,12 +61,13 @@ class HourlyShellsTests(unittest.TestCase):
               patch.object(stop_check, "unread_ask_reason", return_value=None),
               patch.object(stop_check.runpy, "run_path", return_value={}),
               patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE),
-              patch.object(hourly_shells.rm_check, "process_handles", return_value={62441: "term_hourly"}) as handles):
+              patch.object(hourly_shells.rm_check, "process_handles",
+                           return_value=dict.fromkeys(OWNED, "term_hourly")) as handles):
             stop = {"session_id": "hourly-fixture", "stop_hook_active": True}
             decision = stop_check.decide(stop, tmp)
             self.assertIsNotNone(decision)
             assert decision is not None
             self.assertEqual(decision["decision"], "block")
             self.assertIn("PID 62441", decision["reason"])
-            handles.return_value = {62441: "term_other"}
+            handles.return_value = dict.fromkeys(OWNED, "term_other")
             self.assertIsNone(stop_check.decide(stop, tmp))
