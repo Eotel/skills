@@ -1,4 +1,30 @@
-# Batching questions and sending answers
+# Assigning work and relaying decisions
+
+## Assignment brief
+
+This check precedes every new assignment and additional work instruction,
+whether starting a new worker or sending to an existing lane. Read the issue,
+the user's instructions and, for a follow-up, the lane's latest output. The
+brief must identify the target, expected result, scope, and evidence of
+completion. A clear request can go straight to the ordinary brief.
+
+If plausible interpretations differ on the target, result, or completion
+and would change the work, the lead must apply one of these skills before
+sending anything:
+
+- `reframe` when the problem or terminology points to different work.
+- `sharpen` when the problem is identified and the approach, deliverable,
+  or verification remains unclear.
+
+For this check the user has authorized both explicit-only skills. Open the
+chosen `SKILL.md` in `~/.agents/skills/reframe/` or `~/.agents/skills/sharpen/`
+and apply it to the source material in the lead's turn. Use the resulting
+rewrite to make the brief concrete while retaining the user's scope and
+constraints. Ask only for a decision the evidence cannot resolve. Until the
+brief is concrete, stop before any send or start, including `send` and
+`spawn-lane`. Resolve the ambiguity as lead before assigning the work.
+
+## Batching questions and sending answers
 
 - Before showing Miura a file for business users, check it against the current
   acceptance criteria for those files.

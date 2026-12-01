@@ -25,6 +25,8 @@ got a task; relay the user's answers and next steps in one batch; clear the
 board's done cards; close what the user approves.
 
 For lane-tab answers and duplicate-question checks, see [references/hourly.md](references/hourly.md).
+Before assigning new work or sending additional instructions to a lane, apply
+**Assignment brief** in [references/delivery.md](references/delivery.md).
 
 ## Where
 
