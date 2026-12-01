@@ -264,9 +264,11 @@ Run these per worktree, in order.
    checked-out local branch when it can prove it merged; a detached HEAD leaves
    the branch, so name it in the report.
 4. `scripts/rm_check.py --worktree <path> --confirm-gone` confirms the path
-   is gone from `orca worktree ps --json` and from disk, reading again for up
-   to a minute: the removal answers `removing: true` and finishes in the
-   background. Exit 1 (`gone: false`) is a stuck removal to report. Do not
+   is gone from Orca's worktree list and from disk. It checks for up to one
+   minute by default (`--wait SECONDS`), since the removal answers
+   `removing: true` and finishes in the background. A truncated list leaves
+   presence unknown (`in_orca: null`). Exit 1 (`gone: false`) means removal
+   could not be confirmed. Do not
    search the JSON for the name: a row's `preview` holds its tabs' output,
    which may still name a removed worktree (2026-10-29).
    `orca terminal show` keeps answering for the removed terminals with

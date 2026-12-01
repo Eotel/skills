@@ -43,6 +43,7 @@ import subprocess
 import sys
 from typing import Protocol
 
+import hourly_runtime
 import rm_check
 import scan_sessions
 
@@ -82,7 +83,8 @@ class OrcaTabs:
     def agent_changes(self, environment: str | None, path: str) -> list[AgentChange]:
         # Read for each tab: a worktree may start working while the tabs before it close. Orca moves
         # updatedAt without any work (a working agent's own polling), so only state changes count.
-        agents = [agent for worktree in self.run(environment, "worktree", "ps")["worktrees"]
+        page = hourly_runtime.worktree_page(self.orca, environment=environment, timeout=scan_sessions.ORCA_TIMEOUT)
+        agents = [agent for worktree in page["worktrees"]
                   if worktree.get("path") == path for agent in worktree.get("agents") or []]
         return [AgentChange(agent.get("paneKey"), datetime.fromtimestamp(stamp / 1000, tz=timezone.utc))
                 for agent in agents

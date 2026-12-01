@@ -124,14 +124,19 @@ Before assigning new work or sending additional instructions to a lane, apply
   verdict's class over the scan's, GitHub repo and PR, tab count, newest final
   message time, its question, `waits_on`, `next_step`, or message start,
   `reasons`, `git.dirty`, and `git.unpushed`); `--class CLASS` keeps one class.
+  An open inbox ask or an unanswered hourly presentation keeps a row out
+  of removal candidates and changes a finished row to waiting. The row lists
+  the ask ID or decision key in its reasons, and removal views print it on stderr.
   `--row NAME` prints one row as JSON with the fixed keys its `--help` lists: no null strings, the
   newest final message of Claude, Codex, or Orca in `final` (a done card Orca
   recorded after it with other text takes its place as `source` `card`, and the
   row's final time in `--rows` and `--sort final` follows it), its `done_cards`
   with whole `prompt` and `last_message`, `github` as
   owner/repo from origin for `gh -R`, the agents' `transcripts` (`--transcripts`
-  prints them as `claude <path>` or `codex <path>` lines instead, or on stderr
-  what the scan looked for when there are none), `question_sources` (the
+  prints them as `claude <path>` or `codex <path>` lines. Add `--json` for
+  Claude and Codex arrays of objects with `path` and `mtime`, a UTC ISO 8601
+  timestamp or null when the file is unavailable. With no transcripts, stderr
+  describes where the scan looked), `question_sources` (the
   lane's ask and info behind a question known only from its Orca comment's
   summary, as in `references/hourly-state.md`), and the PR's
   completed independent review (`review`: head, verdict, path, and whether it

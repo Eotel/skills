@@ -12,6 +12,7 @@ from typing import Any
 import codex_inputs
 import orca_agent_status
 import scan_sessions
+from hourly_runtime import worktree_page
 import triage_roles
 
 
@@ -133,7 +134,7 @@ def adapter(agent_id: str) -> Provider:
 
 
 def lead_source(orca: str, workspace: str, agent_id: str | None) -> tuple[Provider, dict]:
-    page = scan_sessions.orca_payload(orca, ["worktree", "ps"])
+    page = worktree_page(orca, timeout=scan_sessions.ORCA_TIMEOUT)
     row = next((row for row in page["worktrees"] if Path(row["path"]) == Path(workspace)), None)
     if row is None:
         raise LookupError(f"lead worktree is missing from Orca: {workspace}")

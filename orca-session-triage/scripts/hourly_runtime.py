@@ -3,6 +3,7 @@
 from datetime import datetime
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 from typing import Any
@@ -15,11 +16,33 @@ TURN_WORKING = re.compile(r"skip: a scheduled turn in .+ is working")
 STARTED = ("dispatched", "completed")
 
 
-def orca_result(orca: str, *args: str) -> dict[str, Any]:
+def orca_result(orca: str, *args: str, timeout: float = 30) -> dict[str, Any]:
     out = subprocess.run([orca, *args, "--json"], capture_output=True, text=True,
-                         check=True, timeout=30).stdout
+                         check=True, timeout=timeout).stdout
     data = json.loads(out)
+    if not isinstance(data, dict) or data.get("ok") is False:
+        raise ValueError(f"Orca {' '.join(args)} did not return a successful JSON object")
     return data.get("result", data)
+
+
+WORKTREE_LIMIT = 10_000
+
+
+def worktree_page(orca: str, *, environment: str | None = None, json_file: str | Path | None = None,
+                  timeout: float = 30) -> dict[str, Any]:
+    """Read a complete worktree list for the requested Orca server, or raise if it is incomplete."""
+    if json_file:
+        data = json.loads(Path(json_file).read_text())
+        page = data.get("result", data) if isinstance(data, dict) and data.get("ok") is not False else None
+    else:
+        where = ["--environment", environment] if environment else []
+        page = orca_result(orca, "worktree", "ps", *where, "--limit", str(WORKTREE_LIMIT), timeout=timeout)
+    if not isinstance(page, dict) or not isinstance(rows := page.get("worktrees"), list) or any(
+            not isinstance(row, dict) for row in rows):
+        raise ValueError("Orca worktree ps must return an array of worktree objects")
+    if page.get("truncated"):
+        raise ValueError(f"Orca worktree ps: truncated list ({len(rows)} worktrees returned)")
+    return page
 
 
 def workspace_path(workspace_id: str | None) -> str | None:

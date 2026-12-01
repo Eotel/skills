@@ -26,6 +26,7 @@ import scan_sessions  # noqa: E402
 
 
 ASK = "abcdabcd-1234-4321-4321-123456789abc"
+WORKTREE_PS = ("worktree", "ps", "--limit", "10000")
 ISSUED = "2026-11-30T00:00:00Z"
 CLAIMED = "2026-11-30T00:01:00Z"
 QUESTIONED = "2026-11-30T00:02:00Z"
@@ -161,7 +162,7 @@ class TriageProviderTests(unittest.TestCase):
                 lead_path = self.session(self.lead, lead, f"lead-{lead}")
                 hourly_path = self.session(self.hourly, hourly, f"hourly-{hourly}")
                 self.pages = {
-                    ("worktree", "ps"): {"worktrees": [
+                    WORKTREE_PS: {"worktrees": [
                         {"path": str(self.lead), "worktreeId": f"repo::{self.lead}",
                          "agents": [{"agentType": lead, "state": "waiting", "paneKey": "lead:leaf"}]},
                         {"path": str(self.hourly), "worktreeId": f"repo::{self.hourly}",
@@ -220,7 +221,7 @@ class TriageProviderTests(unittest.TestCase):
 
     def test_only_confirmed_codex_questions_close_their_original_number(self) -> None:
         self.configure("codex", "claude")
-        self.pages = {("worktree", "ps"): {"worktrees": []}}
+        self.pages = {WORKTREE_PS: {"worktrees": []}}
         original = {"header": "確認", "question": "どちらですか？", "recommended": "A",
                     "options": [{"label": "A", "description": "第一案"}, {"label": "B", "description": "第二案"}]}
         write_lines(self.inbox, {"kind": "ask", "id": ASK, "ts": ISSUED, "worktree": "lane",
@@ -267,7 +268,7 @@ class TriageProviderTests(unittest.TestCase):
         self.roles.write_text(json.dumps({"lead": {"workspace": str(self.lead)},
                                           "hourly": {"workspace": str(self.hourly)}}))
         self.pages = {
-            ("worktree", "ps"): {"worktrees": [
+            WORKTREE_PS: {"worktrees": [
                 {"path": str(self.lead), "agents": [{"agentType": "codex"}]},
             ]},
             ("automations", "list"): {"automations": [
@@ -318,7 +319,7 @@ class TriageProviderTests(unittest.TestCase):
                 {"id": "hourly", "workspaceId": f"repo::{self.hourly}", "agentId": "codex",
                  "prompt": "orca-session-triage hourly"},
             ]},
-            ("worktree", "ps"): {"worktrees": []},
+            WORKTREE_PS: {"worktrees": []},
         }
         write_lines(self.inbox, {"kind": "ask", "id": ASK, "ts": ISSUED, "worktree": "lane",
                                 "questions": [{"question": "First?"}, {"question": "Second?"}]})
@@ -336,7 +337,7 @@ class TriageProviderTests(unittest.TestCase):
 
     def test_workspace_only_lead_uses_orca_for_handoffs_unseen_asks_and_answers(self) -> None:
         self.roles.write_text(json.dumps({"lead": {"workspace": str(self.lead)}}))
-        self.pages = {("worktree", "ps"): {"worktrees": [
+        self.pages = {WORKTREE_PS: {"worktrees": [
             {"path": str(self.lead), "worktreeId": f"repo::{self.lead}",
              "agents": [{"agentType": "codex", "state": "done", "paneKey": "lead:leaf"}]},
         ]}, ("terminal", "list"): {"terminals": []}}
@@ -384,7 +385,7 @@ class TriageProviderTests(unittest.TestCase):
             db.execute("CREATE TABLE rows(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         workspace = f"repo::{self.hourly}"
         self.pages = {
-            ("worktree", "ps"): {"worktrees": [
+            WORKTREE_PS: {"worktrees": [
                 {"path": str(self.hourly), "worktreeId": workspace,
                  "agents": [{"agentType": "codex", "state": "done", "paneKey": "old:leaf",
                              "mainAgent": {"state": "done"}}]},
@@ -414,7 +415,7 @@ class TriageProviderTests(unittest.TestCase):
         self.configure("codex", "claude")
         agent = {"agentType": "codex", "state": "working", "paneKey": "lead:leaf",
                  "toolName": "request_user_input_async"}
-        self.pages = {("terminal", "list"): {"terminals": []}, ("worktree", "ps"): {"worktrees": [
+        self.pages = {("terminal", "list"): {"terminals": []}, WORKTREE_PS: {"worktrees": [
             {"path": str(self.lead), "worktreeId": f"repo::{self.lead}", "agents": [agent]},
         ]}}
         transcript = self.codex_path("codex-session")
