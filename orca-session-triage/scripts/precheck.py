@@ -19,16 +19,6 @@ import hourly_shells
 import triage_roles
 
 
-def orca_page(orca: str, ps_json: str | Path | None) -> dict:
-    if ps_json:
-        data = json.loads(Path(ps_json).read_text())
-    else:
-        out = subprocess.run([orca, "worktree", "ps", "--json"], capture_output=True,
-                             text=True, check=True, timeout=30).stdout
-        data = json.loads(out)
-    return data.get("result", data)
-
-
 def workspace_row(page: dict, workspace: str) -> dict | None:
     here = os.path.realpath(workspace)
     return next((w for w in page["worktrees"] if os.path.realpath(w["path"]) == here), None)
@@ -67,15 +57,11 @@ def main(argv: list[str] | None = None) -> int:
             if not (role := triage_roles.load_roles().get("hourly")):
                 parser.error("--workspace or an hourly workspace in ORCA_TRIAGE_ROLES is required")
             args.workspace = str(role.workspace)
-        page = orca_page(args.orca, args.ps_json)
+        page = hourly_runtime.worktree_page(args.orca, json_file=args.ps_json)
         row = workspace_row(page, args.workspace)
     except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError) as error:
         said = isinstance(error, subprocess.CalledProcessError) and (error.stderr or "").strip()
         print(f"skip: could not read Orca worktrees: {said or error}")
-        return 2
-    if row is None and page.get("truncated"):
-        print(f"skip: {args.workspace} is not among the {len(page['worktrees'])} worktrees Orca listed "
-              "before cutting the list short")
         return 2
     if row is None:
         print(f"skip: {args.workspace} is not an Orca worktree")
