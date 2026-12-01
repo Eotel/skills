@@ -76,6 +76,7 @@ WATCHED_KINDS = frozenset(("ask", "done"))
 ANSWERS = Path.home() / ".cache/orca-briefs/ask-answers.jsonl"
 CLAIMS = Path.home() / ".cache/orca-briefs/ask-claims.jsonl"
 REMIND_AFTER_MINUTES = 15
+LEAD_WATCH_CURSOR = Path("~/.cache/orca-session-triage/lead-watch.offset")
 WAKING_HOLD_SECONDS = 600
 # send's hold records and its send records (orca-board's event log), for the info this tab waits on.
 HOLDS = Path.home() / ".cache/orca-briefs/holds.sqlite"
@@ -118,6 +119,7 @@ class Claim:
     by: str
     at: str
     inactive_minutes: int | None = None
+    lead_takeover: str | None = None
 
     def view(self) -> dict:
         return {"by": self.by, "at": self.at,
@@ -245,7 +247,9 @@ def parsed_claims(text: str) -> dict[str, Claim]:
         except ValueError:
             continue
         if isinstance(record, dict) and all(isinstance(record.get(key), str) for key in ("id", "by", "ts")):
-            found[record["id"]] = Claim(record["id"], record["by"], record["ts"])
+            lead = record.get("lead_takeover")
+            found[record["id"]] = Claim(record["id"], record["by"], record["ts"],
+                                        lead_takeover=lead if isinstance(lead, str) else None)
     return found
 
 
@@ -779,14 +783,16 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
                 os.fsync(stream.fileno())
 
 
-def overlapping_claims(claims: dict[str, Claim], claimed: str, open_keys: frozenset[str]) -> list[Claim]:
-    """The claims on the open ask or questions that `claimed` (`<id>` or `<id>:<n>`) also covers; a question's
-    own claim stands before the ask's, as question_claim reads them."""
+def covering_claims(claims: dict[str, Claim], claimed: str, open_keys: frozenset[str]) -> list[Claim | None]:
     ask_id = claimed.split(":", 1)[0]
     covered = ([key for key in open_keys if key.startswith(f"{ask_id}:")] or [ask_id]) if claimed == ask_id \
         else [claimed]
     keys = dict.fromkeys(key if key in claims else ask_id for key in covered)
-    return [claims[key] for key in keys if key in claims and key in open_keys]
+    return [claims.get(key) if key in open_keys else None for key in keys]
+
+
+def overlapping_claims(claims: dict[str, Claim], claimed: str, open_keys: frozenset[str]) -> list[Claim]:
+    return [claim for claim in covering_claims(claims, claimed, open_keys) if claim is not None]
 
 
 def open_claim_keys(asks: Iterable[OpenAsk]) -> frozenset[str]:
@@ -801,20 +807,76 @@ def claim_conflicts(claims: dict[str, Claim], ids: Iterable[str], by: str, open_
                  if not ask_state.same_workspace(claim.by, by)}.values())
 
 
-def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: str | None = None, *,
-                    state_file: Path | None = None, orca: str | None = None) -> None:
-    import handoff
+@dataclass(frozen=True)
+class ClaimPermission:
+    allowed: bool
+    reason: str
+    previous: tuple[Claim, ...] | None = None
 
-    ask_ids = {key.partition(":")[0] for key in ids}
-    sources = {str(report[field]) for report in entries if report.get("id") in ask_ids
-               for field in ("handle", "worktree") if report.get(field)}
-    if sources and (why := handoff.require_lead_stopped(sources, since, allow_lead=by, state_file=state_file, orca=orca)):
-        raise ValueError(f"{why}。指揮が伺うため、この回では重ねて伺わないでください")
+
+def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: str | None = None, *,
+                      state_file: Path | None = None, orca: str | None = None,
+                      claims: dict[str, Claim] | None = None, open_keys: frozenset[str] = frozenset(),
+                      take_over: bool = False,
+                      now: datetime | None = None) -> dict[str, ClaimPermission]:
+    import ask_state
+    import handoff
+    import scan_sessions
+
+    keys = list(ids)
+    reports = {report.get("id"): report for report in entries if report.get("kind") == "ask"}
+    gate = None
+    permissions = {}
+    for key in keys:
+        ask_id = key.partition(":")[0]
+        report = reports.get(ask_id, {})
+        sources = {str(report[field]) for field in ("handle", "worktree") if report.get(field)}
+        if not sources:
+            permissions[key] = ClaimPermission(True, "送り元の作業場・端末の記録なし")
+            continue
+        if gate is None:
+            gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca)
+        if reason := gate.recent_send(sources):
+            permissions[key] = ClaimPermission(False, reason)
+        elif gate.stopped_watch and ask_id in gate.unseen:
+            permissions[key] = ClaimPermission(True, gate.stopped_watch)
+        elif not gate.refusal:
+            permissions[key] = ClaimPermission(True, gate.stopped_reason)
+        else:
+            covered = covering_claims(claims or {}, key, open_keys)
+            held = [claim for claim in covered if claim is not None]
+            full_claim = len(covered) == len(held)
+            if (gate.lead and full_claim and all(ask_state.same_workspace(claim.by, by)
+                                           and claim.lead_takeover
+                                           and ask_state.same_workspace(claim.lead_takeover, str(gate.lead))
+                                           for claim in held)):
+                permissions[key] = ClaimPermission(True, "同じ作業場が指揮の claim を引き取り済み")
+                continue
+            taken = [claim for claim in held if not ask_state.same_workspace(claim.by, by)]
+            ages = [minutes_since(scan_sessions.parse_time(claim.at), now) for claim in taken] if take_over and now else []
+            if (gate.lead and full_claim and ask_id in gate.unseen and ages
+                    and all(ask_state.same_workspace(claim.by, str(gate.lead)) for claim in taken)
+                    and all(age is not None and age >= REMIND_AFTER_MINUTES for age in ages)):
+                minutes = min(age for age in ages if age is not None)
+                permissions[key] = ClaimPermission(True, f"指揮が未読、指揮の claim から {minutes} 分経過", tuple(taken))
+            else:
+                permissions[key] = ClaimPermission(False, gate.refusal)
+    return permissions
+
+
+def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: str | None = None, *,
+                    state_file: Path | None = None, orca: str | None = None,
+                    claims: dict[str, Claim] | None = None, open_keys: frozenset[str] = frozenset()) -> None:
+    refused = [f"{key}: {item.reason}" for key, item in claim_permissions(
+        sorted(ids), entries, by, since, state_file=state_file, orca=orca,
+        claims=claims, open_keys=open_keys).items() if not item.allowed]
+    if refused:
+        raise ValueError("\n".join([*refused, "指揮が伺うため、この回では重ねて伺わないでください"]))
 
 
 
 def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str],
-                  take_over: bool = False) -> list[Claim]:
+                  take_over: bool = False, *, expected: tuple[Claim, ...] | None = None) -> list[Claim]:
     """Append one claim line per id under a lock, unless another worktree already claims an open ask or
     question they cover: then return those claims and write nothing, so two tabs never both go on to ask."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -827,13 +889,21 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
             fcntl.flock(stream, fcntl.LOCK_EX)
         held = read_claims(path)
         taken = claim_conflicts(held, ids, by, open_keys)
+        if expected is not None and set(taken) != set(expected):
+            raise ValueError(f"{', '.join(ids)}: claim が更新されています。再確認してください")
         if taken and not take_over:
             return taken
         # Taking over an ask also takes its questions another worktree claimed one by one.
         written = dict.fromkeys([*ids, *(claim.id for claim in taken
                                          if any(claim.id.startswith(f"{claimed}:") for claimed in ids))])
-        lines = [json.dumps({"id": claimed, "by": by, "ts": stamp}, ensure_ascii=False) + "\n"
-                 for claimed in written]
+        lines = []
+        for claimed in written:
+            previous = held.get(claimed) or held.get(claimed.partition(":")[0])
+            lead = expected[0].by if expected else previous.lead_takeover if previous and previous.by == by else None
+            record = {"id": claimed, "by": by, "ts": stamp}
+            if lead:
+                record["lead_takeover"] = lead
+            lines.append(json.dumps(record, ensure_ascii=False) + "\n")
         with writing(path, lines=lines) as write_file:
             if write_file:
                 if stream is None:
@@ -1087,20 +1157,36 @@ def watch_state(cursor: Path) -> Path:
     return cursor.with_name(cursor.name + ".watch.json")
 
 
-def load_watch_state(cursor: Path) -> tuple[set[str], set[tuple[str, str, str]]]:
+def watch_status(cursor: Path) -> dict[str, bool | str | None]:
+    cursor = cursor.expanduser()
+    try:
+        with cursor.with_name(cursor.name + ".lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        active = False
+    except BlockingIOError:
+        active = True
+    else:
+        active = False
+    _, _, last_exit = load_watch_state(cursor)
+    return {"active": active, "last_exit_at": last_exit}
+
+
+def load_watch_state(cursor: Path) -> tuple[set[str], set[tuple[str, str, str]], str | None]:
     """The asks already reminded of and the claims already shown, so a restarted watch does not repeat them."""
     try:
         state = json.loads(watch_state(cursor).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return set(), set()
-    return set(state["reminded"]), {tuple(key) for key in state["announced"]}
+        return set(), set(), None
+    return set(state["reminded"]), {tuple(key) for key in state["announced"]}, state.get("last_exit_at")
 
 
 def save_watch_state(cursor: Path, reminded: set[str], announced: set[tuple[str, str, str]],
-                     open_ids: set[str]) -> None:
+                     open_ids: set[str], last_exit_at: str | None) -> None:
     temporary = watch_state(cursor).with_name(watch_state(cursor).name + ".tmp")
     temporary.write_text(json.dumps({"reminded": sorted(reminded & open_ids),
-                                     "announced": sorted(key for key in announced if key[0] in open_ids)},
+                                     "announced": sorted(key for key in announced if key[0] in open_ids),
+                                     "last_exit_at": last_exit_at},
                                     ensure_ascii=False), encoding="utf-8")
     temporary.replace(watch_state(cursor))
 
@@ -1124,7 +1210,7 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> No
         if not me:
             print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・done だけを出す）",
                   file=sys.stderr)
-        reminded, announced = load_watch_state(cursor)
+        reminded, announced, last_exit = load_watch_state(cursor)
         position = saved = int(cursor.read_text().strip())
         batch: list[str] = []
         urgent = False
@@ -1159,7 +1245,9 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> No
                     print(batch_line(batch), flush=True)
                 if batch or position != saved:
                     save(cursor, position)
-                    save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks})
+                    if batch and options.exit_on_event:
+                        last_exit = now.isoformat(timespec="seconds")
+                    save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks}, last_exit)
                     saved = position
                 if options.once or batch and options.exit_on_event:
                     return
@@ -1342,14 +1430,30 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.by.strip():
                     raise ValueError("--by names the worktree asking")
                 ids = checked_answer_ids(args.ids, entries)
-                check_claim_lead(ids, entries, args.by.strip(), args.since)
-                taken = record_claims(claims_path(), ids, args.by.strip(), open_keys, args.take_over)
-                for claim in taken:
-                    print(f"inbox-read: {claim.id} は {claim_label(claim)}。重ねて伺わない"
-                          "（伺っていないと分かったときだけ --take-over）", file=sys.stderr)
-                if taken:
-                    return 1
-                print(f"claimed: {len(ids)} by {args.by.strip()}")
+                by = args.by.strip()
+                permissions = claim_permissions(ids, entries, by, args.since, now=now, claims=claims,
+                                                open_keys=open_keys, take_over=args.take_over)
+                claimed = 0
+                for ident, permission in permissions.items():
+                    if not permission.allowed:
+                        print(f"inbox-read: claim 拒否 {ident} | {permission.reason}。重ねて伺わないでください",
+                              file=sys.stderr)
+                        continue
+                    try:
+                        taken = record_claims(claims_path(), [ident], by, open_keys, args.take_over,
+                                              expected=permission.previous)
+                    except ValueError as error:
+                        print(f"inbox-read: claim 拒否 {ident} | {error}", file=sys.stderr)
+                        continue
+                    if taken:
+                        holds = "、".join(f"{claim.id} は {claim_label(claim)}" for claim in taken)
+                        print(f"inbox-read: claim 拒否 {ident} | {holds}。重ねて伺わない"
+                              "（伺っていないと分かったときだけ --take-over）", file=sys.stderr)
+                        continue
+                    print(f"claim 記録 {ident} | {permission.reason}")
+                    claimed += 1
+                print(f"claimed: {claimed} by {by}")
+                return 0 if claimed == len(permissions) else 2 if claimed else 1
             elif args.action == "answered":
                 if args.ids is not None:
                     ids = checked_answer_ids(args.ids, entries)

@@ -264,7 +264,11 @@ that record when no answer will come (its session ended). An
 unanswered one lists the answers to the same question found in the
 recorded worktrees' transcripts as `unrecorded_answers`. `pending --summary` and
 `stale-asks --summary` print one line per item: name, state, since,
-age_minutes, the ask id (or the entry's id), and the question's start; a
+age_minutes, the ask id (or the entry's id), and the question's start.
+Use `pending --summary --kind question --open-only` to list unanswered
+questions. The summary omits withdrawn questions. Use `presented-many --file`
+to record a whole JSON Lines batch and confirm its IDs and save destination.
+`stale-asks` shows answered `spawn:` keys with no linked worktree after two hours. A
 `stale-asks` item whose ask is one of the appointed lead's `unseen_asks`
 (`handoff.py lead-state`) carries `lead_unseen` and adds 指揮が未読. A
 presented `user:` item (the user's own action) with an owner lists, in

@@ -121,11 +121,17 @@ class TriageProviderTests(unittest.TestCase):
                     rollout("event_msg", CLAIMED, type="user_message", message="orca-session-triage hourly"),
                     rollout("response_item", FINISHED, type="message", role="assistant",
                             content=[{"type": "output_text", "text": "Codex run finished"}]))
+        broken = self.codex_path("broken-codex-session")
+        broken.write_bytes(b"\xff")
         with closing(sqlite3.connect(self.status)) as db, db:
             db.execute("CREATE TABLE rows(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execute("INSERT INTO rows VALUES (?, ?)", (f"entry\0{pane}", json.dumps({
                 "worktreeId": workspace, "payload": {"agentType": "codex"},
                 "providerSession": {"id": "old-codex-session", "transcriptPath": str(path)},
+            })))
+            db.execute("INSERT INTO rows VALUES (?, ?)", ("entry\0broken:leaf", json.dumps({
+                "worktreeId": workspace, "payload": {"agentType": "codex"},
+                "providerSession": {"id": "broken-codex-session", "transcriptPath": str(broken)},
             })))
         started = int(datetime.fromisoformat(CLAIMED).timestamp() * 1000)
         written = datetime.fromisoformat(FINISHED).timestamp()
@@ -145,15 +151,21 @@ class TriageProviderTests(unittest.TestCase):
                 {"trigger": "scheduled", "status": "completed", "workspaceId": workspace,
                  "terminalPaneKey": pane, "startedAt": started - 3_600_000,
                  "usage": {"provider": "claude", "providerSessionId": None}},
+                {"trigger": "scheduled", "status": "completed", "workspaceId": workspace,
+                 "terminalPaneKey": "broken:leaf", "startedAt": started,
+                 "usage": {"provider": "codex", "providerSessionId": "broken-codex-session"}},
             ]},
         }
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(hourly_runs.main(["--workspace", str(self.hourly), "--json", "--tail"]), 0)
-        matched, archived, other = json.loads(out.getvalue())
+        rows = json.loads(out.getvalue())
+        unreadable = next(row for row in rows if row["pane"] == "broken:leaf")
+        matched, archived, other = [row for row in rows if row is not unreadable]
         self.assertEqual((matched["provider"], matched["transcript"]), ("codex", str(path)))
         self.assertEqual(matched["tail"]["text"], "Codex run finished")
         self.assertEqual((archived["provider"], archived["transcript"]), ("codex", str(path)))
         self.assertEqual((other["transcript"], other["tail"]), ("", None))
+        self.assertIn("could not read a transcript", unreadable["transcript_error"])
 
     def test_existing_entry_points_with_all_four_role_pairs(self) -> None:
         for lead, hourly in product(("claude", "codex"), repeat=2):
@@ -368,6 +380,11 @@ class TriageProviderTests(unittest.TestCase):
         self.assertNotIn("Old Claude", self.sent)
         self.assertEqual([ask["id"] for ask in handoff.lead_unseen_asks(self.projects, str(self.lead))], [unseen_id])
         with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(handoff.main(["lead-state", "--summary", "--state-file", str(self.state),
+                                           "--handoffs-dir", str(self.home / "no-handoffs")]), 0)
+        self.assertIn(f"id=call:{key} | Second? | B", out.getvalue())
+        self.assertIn(f"id={unseen_id} | lane | Unread request", out.getvalue())
+        with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(inbox_read.main(["open-asks", "--json"]), 0)
         self.assertEqual([ask["id"] for ask in json.loads(out.getvalue())], [unseen_id])
         self.assertEqual(inbox_read.answer_records(self.answers)[key]["note"], "B")
@@ -432,6 +449,9 @@ class TriageProviderTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(handoff.main(argv), 0)
         self.assertEqual(json.loads(out.getvalue())["pending_questions"][0]["id"], "call_async")
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(handoff.main([*argv, "--summary"]), 0)
+        self.assertRegex(out.getvalue(), r"未回答 .*id=call_async.*\| Which marker\?")
         command = rollout("response_item", ANSWERED, type="function_call", call_id="call_sleep",
                           name="exec_command", arguments=json.dumps({"cmd": "sleep 30"}))
         agent["toolName"] = "exec_command"

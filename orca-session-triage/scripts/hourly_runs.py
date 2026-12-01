@@ -122,11 +122,13 @@ def local_time(epoch_ms: object) -> str:
     return datetime.fromtimestamp(epoch_ms / 1000).astimezone().isoformat(timespec="seconds")
 
 
-def run_of(record: dict[str, Any], home: Path, sessions: dict[str, triage_providers.Session] | None = None) -> Run:
+def run_of(record: dict[str, Any], home: Path, sessions: dict[str, triage_providers.Session] | None = None, *,
+           resolve_transcript: bool = True) -> Run:
     said = ((record.get("precheckResult") or {}).get("stdout") or "").strip()
     sessions = sessions or {}
-    session = triage_providers.scheduled_session(record, home, sessions.get(record.get("terminalPaneKey") or ""),
-                                                 tuple(item.path for item in sessions.values()))
+    session = (triage_providers.scheduled_session(record, home, sessions.get(record.get("terminalPaneKey") or ""),
+                                                  tuple(item.path for item in sessions.values()))
+               if resolve_transcript else None)
     return Run(scheduled=local_time(record.get("scheduledFor")), status=str(record.get("status") or ""),
                started=local_time(record.get("startedAt")),
                precheck=said.splitlines()[0] if record.get("status") == "skipped_precheck" and said else "",
@@ -279,15 +281,30 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         print(f"hourly runs: could not read Orca's automation runs: {error}", file=sys.stderr)
         return 1
-    try:
-        sessions = triage_providers.agent_sessions(Path(args.workspace).resolve())
-        runs = [run_of(record, Path.home(), sessions) for record in records]
-        conversations = ([conversation(Path(run.transcript), triage_providers.adapter(run.provider or "claude"))
-                          if run.transcript else None for run in runs]
-                         if args.tail or args.questions else [None] * len(runs))
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"hourly runs: could not read a transcript: {error}", file=sys.stderr)
-        return 1
+    sessions = triage_providers.agent_sessions(Path(args.workspace).resolve())
+    runs = []
+    conversations = []
+    errors = []
+    for record in records:
+        found, error = None, None
+        run = None
+        try:
+            run = run_of(record, Path.home(), sessions)
+            if args.tail or args.questions:
+                if run.transcript:
+                    found = conversation(Path(run.transcript), triage_providers.adapter(run.provider or "claude"))
+                elif run.status != "skipped_precheck":
+                    error = "transcript なし"
+        except (OSError, ValueError, KeyError, TypeError) as failure:
+            if not (args.tail or args.questions):
+                print(f"hourly runs: could not read a transcript: {failure}", file=sys.stderr)
+                return 1
+            error = f"could not read a transcript: {failure}"
+            if run is None:
+                run = run_of(record, Path.home(), resolve_transcript=False)
+        runs.append(run)
+        conversations.append(found)
+        errors.append(error)
     if args.questions:
         locate_selectors(args.orca, runs, conversations)
     if args.json:
@@ -295,11 +312,15 @@ def main(argv: list[str] | None = None) -> int:
                                                "ask_user_question_waiting": found.waiting if found else None}
                                               if args.tail else {}),
                            **({"questions": [asdict(question) for question in found.questions] if found else []}
-                              if args.questions else {})}
-                          for run, found in zip(runs, conversations)], ensure_ascii=False, indent=2))
+                              if args.questions else {}), **({"transcript_error": error} if error else {})}
+                          for run, found, error in zip(runs, conversations, errors, strict=True)],
+                         ensure_ascii=False, indent=2))
         return 0
-    for run, found in zip(runs, conversations):
+    for run, found, error in zip(runs, conversations, errors, strict=True):
         print(run.line())
+        if error:
+            print(f"  {error}")
+            continue
         if args.tail:
             tail = found.tail if found else {}
             print(f"  tail {tail.get('at') or '-'} {tail.get('role') or '-'}: {tail.get('text') or '-'}")

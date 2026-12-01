@@ -14,6 +14,7 @@ safety checks.
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import argparse
@@ -41,6 +42,10 @@ RECORD_KEYS = ("name", "command", "exit_code", "stdout", "stderr", "result", "er
                "read_at", "next_offset")
 DEFAULT_READS = Path("~/.cache/orca-session-triage/reads")
 LOAD_TIMEOUT_FACTOR = 2.5
+SUMMARY_BYTES = 20_000
+PREVIEW_ROWS = 10
+PREVIEW_WIDTH = 200
+PREVIEW_BYTES = 5000
 COMPARE = ("tracker-gaps", "asana99-status", "backlog-watch", "requests-needing-owner")
 BACKLOG_ITEM = re.compile(r"^(?:返信|返信不要|担当確認|判定済み) [A-Z][A-Z0-9_]+-\d+\b")
 BACKLOG_ELAPSED = re.compile(r" \| (?:\d+時間)?\d+分 \| ")
@@ -141,7 +146,7 @@ def failed_host(result: dict) -> str | None:
 
 
 def retry_network(tasks: list[ReadTask], finished: dict[str, dict], directory: Path, timeout: float,
-                  backlog_before: bytes | None, reachable: dict[str, bool]) -> None:
+                  backlog_before: bytes | None, reachable: dict[str, bool], emit: Callable[[str], None] = print) -> None:
     for task in tasks:
         first = finished[task.name]
         host = failed_host(first)
@@ -155,12 +160,12 @@ def retry_network(tasks: list[ReadTask], finished: dict[str, dict], directory: P
                 with socket.create_connection((host, 443), timeout=5):
                     reachable[host] = True
             except OSError as error:
-                print(f"network: {host}: {error}", flush=True)
+                emit(f"network: {host}: {error}")
                 reachable[host] = False
         if reachable[host]:
             result = retry_read(task, directory, timeout, first, f"network: {host}")
             finished[task.name] = result
-            print_completion(result)
+            print_completion(result, emit)
 
 
 def earlier_reads(root: Path) -> list[tuple[Path, dict[str, dict]]]:
@@ -286,28 +291,54 @@ def compare_reads(results: list[dict], history: list[tuple[Path, dict[str, dict]
             result["changes"].update(new=[current[key] for key in new], gone=[previous[key] for key in gone])
 
 
-def print_read(result: dict, now: datetime) -> None:
+def print_preview(name: str, lines: list[str], path: Path, emit: Callable[[str], None]) -> None:
+    preview = []
+    size = 0
+    shortened = 0
+    for line in lines[:PREVIEW_ROWS]:
+        shown = line if len(line) <= PREVIEW_WIDTH else line[:PREVIEW_WIDTH - 1] + "…"
+        size += len(shown.encode()) + 1
+        if size > PREVIEW_BYTES:
+            break
+        preview.append(shown)
+        shortened += shown != line
+    counts = []
+    if len(lines) > len(preview):
+        counts.append(f"{len(lines) - len(preview)} 行省略")
+    if shortened:
+        counts.append(f"{shortened} 行を短縮")
+    if counts:
+        emit(f"{name}: {'、'.join(counts)} | 全件 JSON {path}")
+    for line in preview:
+        emit(line)
+
+
+def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print) -> None:
     name = result["name"]
     if retry := result.get("retry"):
-        print(f"{name}: retry exit {retry['first_exit_code']} → {retry['exit_code']}"
-              f" ({retry['reason']}, timeout {retry['timeout']:g}s)")
+        emit(f"{name}: retry exit {retry['first_exit_code']} → {retry['exit_code']}"
+             f" ({retry['reason']}, timeout {retry['timeout']:g}s)")
     if changes := result.get("changes"):
         if name == "requests-needing-owner":
             requests = json.loads(Path(result["result"]).read_text(encoding="utf-8"))
-            print(f"{name}: needs_owner {len(requests['needs_owner'])} | closed_issues {len(requests['closed_issues'])}")
+            emit(f"{name}: needs_owner {len(requests['needs_owner'])} | closed_issues {len(requests['closed_issues'])}")
             for request in requests["needs_owner"]:
                 source = request.get("source") or {}
                 if labels := source.get("triage_labels"):
-                    print(f"  指揮のトリアージ {source['url']} ({', '.join(labels)})")
-        print(f"{name}: compared to {result.get('compared_to') or '前回の成功記録なし'}")
-        for kind, rows in changes.items():
-            if rows:
-                print(f"  {kind} {len(rows)}: " + " | ".join(rows))
+                    emit(f"  指揮のトリアージ {source['url']} ({', '.join(labels)})")
+        emit(f"{name}: compared to {result.get('compared_to') or '前回の成功記録なし'}")
+        if name == "backlog-watch":
+            lines = [f"  {kind}: {row}" for kind, rows in changes.items() for row in rows]
+            print_preview(name, lines, Path(result["stdout"]).with_name("results.json"), emit)
+        else:
+            for kind, rows in changes.items():
+                if rows:
+                    emit(f"  {kind} {len(rows)}: " + " | ".join(rows))
         if name == "tracker-gaps":
             document = json.loads(Path(result["result"]).read_text(encoding="utf-8"))
             for row in document.get("backlog_deadlines", []):
                 for alert in row["alerts"]:
-                    print(f"  {row['key']} {alert}")
+                    emit(f"  {row['key']} {alert}")
     if name == "topic-check":
         display: dict[str, str] = {}
         outputs = {path: path.read_text(encoding="utf-8").splitlines()
@@ -344,27 +375,29 @@ def print_read(result: dict, now: datetime) -> None:
         for worktree, label in structured_paths.items():
             display.setdefault(worktree, label)
         for line in display.values():
-            print(line)
+            emit(line)
     if result["exit_code"] != 0 or name not in ("open-asks", "stale-asks", "pr-followups"):
         return
-    rows = json.loads(Path(result["result"]).read_text(encoding="utf-8"))
+    path = Path(result["result"])
+    rows = json.loads(path.read_text(encoding="utf-8"))
     if name == "stale-asks":
-        if summary := hourly_state.summary(rows, now):
-            print(summary)
+        print_preview(name, hourly_state.summary(rows, now).splitlines(), path, emit)
     elif name == "pr-followups":
-        print(f"{name}: 48時間以上更新なし {sum(row['stale'] for row in rows)}件"
-              f" | 作業場なし {sum(not row['worktrees'] for row in rows)}件")
+        emit(f"{name}: 48時間以上更新なし {sum(row['stale'] for row in rows)}件"
+             f" | 作業場なし {sum(not row['worktrees'] for row in rows)}件")
+        lines = []
         for row in rows:
             status = ["Draft"] if row["draft"] else []
             status.extend(["48時間以上更新なし"] if row["stale"] else [])
             status.extend(["作業場なし"] if not row["worktrees"] else row["worktrees"])
-            print(f"  {row['url']} | {' / '.join(status)} | " + " ".join(row["issues"]))
+            lines.append(f"  {row['url']} | {' / '.join(status)} | " + " ".join(row["issues"]))
+        print_preview(name, lines, path, emit)
     else:
         for row in rows:
             text = " ".join((row.get("text") or "").split())
             status = inbox_read.open_ask_status(row)
-            print(f"{row.get('ts') or '-'} {row.get('source') or '-'} id={row['id']} {text[:160]}"
-                  + ("…" if len(text) > 160 else "") + (f" | {status}" if status else ""))
+            emit(f"{row.get('ts') or '-'} {row.get('source') or '-'} id={row['id']} {text[:160]}"
+                 + ("…" if len(text) > 160 else "") + (f" | {status}" if status else ""))
 
 
 def linked_open_prs() -> dict[str, dict]:
@@ -410,14 +443,14 @@ def pr_followups(rows: list[dict], now: datetime) -> list[dict]:
     return sorted(followups, key=lambda pr: (bool(pr["worktrees"]), pr["updated_at"] or "", pr["url"]))
 
 
-def print_completion(result: dict) -> None:
+def print_completion(result: dict, emit: Callable[[str], None] = print) -> None:
     details = [str(field) for field in (result.get("result") or result.get("stdout"), result.get("error"))
                if field]
     outcome = f"exit {result['exit_code']}" if result["exit_code"] is not None else "skip"
-    print(" | ".join([f"{result['name']}: {outcome}", *details]), flush=True)
+    emit(" | ".join([f"{result['name']}: {outcome}", *details]))
 
 
-def read_inbox(directory: Path, timeout: float) -> dict:
+def read_inbox(directory: Path, timeout: float, emit: Callable[[str], None] = print) -> dict:
     task = ReadTask("inbox", [str(Path(__file__).with_name("inbox_read.py")), "read", "--summary"])
     result = read_task(task, directory, timeout)
     if result["exit_code"] == 0:
@@ -429,10 +462,10 @@ def read_inbox(directory: Path, timeout: float) -> dict:
             json_output.emit({"pane": os.environ.get("ORCA_PANE_KEY") or "",
                               "inbox": str(inbox_read.paths()[0].resolve()), "next_offset": position}, output)
             result.update(next_offset=position, result=str(output))
-            print(f"NEXT_OFFSET={position}", flush=True)
+            emit(f"NEXT_OFFSET={position}")
         else:
             result.update(exit_code=1, error="NEXT_OFFSET is missing from the inbox read")
-    print_completion(result)
+    print_completion(result, emit)
     return result
 
 
@@ -493,13 +526,28 @@ def main(argv: list[str] | None = None) -> int:
         latest = directory / ".current"
         latest.symlink_to(directory, target_is_directory=True)
         latest.replace(root / "current")
-        print(f"run: {directory}", flush=True)
+        results_path = directory / "results.json"
+        footer = f"results: {results_path}（命令ごとの記録の配列。各記録の鍵: {'・'.join(RECORD_KEYS)}）"
+        remaining = SUMMARY_BYTES - len((footer + "\n").encode()) - 128
+        omitted = 0
+
+        def emit(message: str) -> None:
+            nonlocal remaining, omitted
+            for line in message.splitlines():
+                size = len(line.encode()) + 1
+                if size > remaining:
+                    omitted += 1
+                else:
+                    print(line, flush=True)
+                    remaining -= size
+
+        emit(f"run: {directory}")
         try:
             loaded = os.getloadavg()[0] > LOAD_LIMIT
         except OSError:
             loaded = False
         timeout = args.timeout * LOAD_TIMEOUT_FACTOR if loaded else args.timeout
-        inbox = read_inbox(directory, timeout)
+        inbox = read_inbox(directory, timeout, emit)
         tasks = tasks_for(args, directory)
         backlog_before = backlog_cursor()
         reachable: dict[str, bool] = {}
@@ -516,12 +564,12 @@ def main(argv: list[str] | None = None) -> int:
             for _ in tasks:
                 result = completed.get().result()
                 finished[result["name"]] = result
-                print_completion(result)
+                print_completion(result, emit)
                 if result["name"] == "open-asks":
                     for task in tasks:
                         if task.name in reads_answers:
                             submit(task)
-        retry_network(tasks, finished, directory, timeout, backlog_before, reachable)
+        retry_network(tasks, finished, directory, timeout, backlog_before, reachable, emit)
         results = [inbox, *(finished[task.name] for task in tasks)]
         scan = next(item for item in results if item["name"] == "scan")
         dependent = ("stale-asks", "requests-needing-owner", "pr-followups")
@@ -539,24 +587,27 @@ def main(argv: list[str] | None = None) -> int:
                 for future in as_completed(pool.submit(read_with_retry, task, directory, timeout, loaded)
                                            for task in followups):
                     result = future.result()
-                    print_completion(result)
+                    print_completion(result, emit)
                     after_scan[result["name"]] = result
-            retry_network(followups, after_scan, directory, timeout, backlog_before, reachable)
+            retry_network(followups, after_scan, directory, timeout, backlog_before, reachable, emit)
             results.extend(after_scan[task.name] for task in followups)
         else:
             for name in dependent:
                 skipped = {**dict.fromkeys(RECORD_KEYS), "name": name, "error": "skipped: scan failed"}
-                print_completion(skipped)
+                print_completion(skipped, emit)
                 results.append(skipped)
         compare_reads(results, history)
-        json_output.emit(results, directory / "results.json")
-        for result in results:
-            print_read(result, now)
+        json_output.emit(results, results_path)
+        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch"}
+        for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
+            print_read(result, now, emit)
         if scan["exit_code"] == 0:
             queue_path = directory / "review-queue.json"
             queue = json.loads(queue_path.read_text(encoding="utf-8"))
-            print(f"review queue: {queue_path}（{len(queue['rows'])} 行）／分類: orca-row-classify {directory}")
-        print(f"results: {directory / 'results.json'}（命令ごとの記録の配列。各記録の鍵: {'・'.join(RECORD_KEYS)}）")
+            emit(f"review queue: {queue_path}（{len(queue['rows'])} 行）／分類: orca-row-classify {directory}")
+        if omitted:
+            print(f"標準出力の上限により {omitted} 行省略。詳細は results の JSON を参照してください。")
+        print(footer)
         return int(any(result["exit_code"] != 0 for result in results))
     except (OSError, ValueError) as error:
         print(f"hourly read: {error}", file=sys.stderr)

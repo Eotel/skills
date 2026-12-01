@@ -264,15 +264,34 @@ def handed_work(board: list[dict], reports: list[dict], lead: str, since: dateti
             and (event.to in targets or re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(event.to)}(?![A-Za-z0-9_-])", body))]
 
 
-def require_lead_stopped(targets: set[str], since: str | None = None, *, allow_lead: str | None = None,
-                         state_file: Path | None = None, projects: Path | None = None,
-                         orca: str | None = None) -> str | None:
+@dataclass(frozen=True)
+class LeadGate:
+    lead: Path | None
+    refusal: str | None = None
+    unseen: frozenset[str] = frozenset()
+    stopped_reason: str = ""
+    sends: tuple[tuple[datetime, dict, frozenset[str]], ...] = ()
+    stopped_watch: str | None = None
+    unseen_sources: frozenset[str] = frozenset()
+
+    def recent_send(self, targets: set[str]) -> str | None:
+        wanted = targets | {Path(target).name for target in targets}
+        for at, event, names in self.sends:
+            if names & wanted:
+                return f"{at.isoformat()} 指揮 → {event['to']}: {excerpt(event.get('text'))}"
+        return None
+
+
+def lead_gate(since: str | None = None, *, allow_lead: str | None = None,
+              state_file: Path | None = None, projects: Path | None = None,
+              orca: str | None = None) -> LeadGate:
     state = hourly_state.read(state_file or Path(os.environ.get("TRIAGE_HOURLY_STATE") or hourly_state.DEFAULT_STATE).expanduser())
     lead = hourly_state.appointed_lead(state)
     if lead is None:
-        return None if allow_lead else "共有の定時状態に指揮の作業場が登録されていません"
+        reason = "共有の定時状態に指揮の作業場が登録されていません"
+        return LeadGate(None, stopped_reason=reason) if allow_lead else LeadGate(None, refusal=reason)
     if allow_lead and ask_state.same_workspace(allow_lead, str(lead)):
-        return None
+        return LeadGate(lead, stopped_reason="指揮本人の claim")
     folder = Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser() / "projects"
     try:
         cutoff = inbox_read.since_time(since) if since else last_sent_at(HANDOFFS.expanduser())
@@ -280,26 +299,44 @@ def require_lead_stopped(targets: set[str], since: str | None = None, *, allow_l
                                HANDOFFS.expanduser(), state=state)
     except (argparse.ArgumentTypeError, LookupError, subprocess.SubprocessError) as error:
         raise ValueError(str(error)) from error
+    unread = frozenset(str(item["id"]) for item in cast(list[dict], details.get("unseen_asks", [])))
+    stopped_watch = (f"指揮 {lead.name} の inbox watch が停止し、未読の ask が {len(unread)} 件あります"
+                     if unread and cast(dict, details.get("watch", {})).get("active") is False else None)
+    inbox, _ = inbox_read.paths()
+    reports = inbox_read.inbox_entries(inbox) if (cutoff is not None or stopped_watch) and inbox.is_file() else []
+    unseen_sources = frozenset(str(source) for report in reports if report.get("id") in unread
+                               for source in (report.get("handle"), report.get("worktree"), inbox_read.source_of(report))
+                               if source) if stopped_watch else frozenset()
+    sends = []
     if cutoff is not None:
         board = timeline.entries(Path(os.environ.get("ORCA_BOARD_EVENTS") or timeline.BOARD_EVENTS).expanduser())
         sources = {tab["handle"] for tab in cast(list[dict], details["terminals"])}
-        inbox, _ = inbox_read.paths()
-        names = timeline.recorded_names(inbox_read.inbox_entries(inbox) if inbox.is_file() else [], board)
-        wanted = targets | {Path(target).name for target in targets}
-        relevant = [(at, event) for event in board
-                    if event.get("type") == "send" and event.get("source") == "send"
-                    and (event.get("from") in sources or event.get("worktree") == lead.name)
-                    and (event.get("to") in wanted or names.get(str(event.get("to"))) in wanted)
-                    and (at := scan_sessions.parse_time(event.get("ts"))) is not None and at >= cutoff]
-        if relevant:
-            at, event = max(relevant, key=lambda entry: entry[0])
-            return f"{at.isoformat()} 指揮 → {event['to']}: {excerpt(event.get('text'))}"
+        names = timeline.recorded_names(reports, board)
+        sends = [(at, event, frozenset((to, names.get(to, to)))) for event in board
+                 if event.get("type") == "send" and event.get("source") == "send"
+                 and (event.get("from") in sources or event.get("worktree") == lead.name)
+                 and (to := event.get("to"))
+                 and (at := scan_sessions.parse_time(event.get("ts"))) is not None and at >= cutoff]
+        sends.sort(key=lambda item: item[0], reverse=True)
     if (details.get("api_error")
             or any(not question.get("answered_elsewhere") for call in cast(list[dict], details["pending_questions"])
                    for question in call.get("questions") or [])
             or any(not item.get("handled_at") for item in cast(list[dict], details["queued_input"]))):
+        return LeadGate(lead, unseen=unread, sends=tuple(sends), stopped_watch=stopped_watch, unseen_sources=unseen_sources,
+                        stopped_reason=f"指揮 {lead.name} に未回答の質問・未配信の入力・API エラーがあります")
+    return LeadGate(lead, f"指揮 {lead.name} に未回答の質問・未配信の入力・API エラーがありません",
+                    unread, sends=tuple(sends), stopped_watch=stopped_watch, unseen_sources=unseen_sources)
+
+
+def require_lead_stopped(targets: set[str], since: str | None = None, *, allow_lead: str | None = None,
+                         state_file: Path | None = None, projects: Path | None = None,
+                         orca: str | None = None) -> str | None:
+    gate = lead_gate(since, allow_lead=allow_lead, state_file=state_file, projects=projects, orca=orca)
+    if reason := gate.recent_send(targets):
+        return reason
+    if gate.stopped_watch and gate.unseen_sources & (targets | {Path(target).name for target in targets}):
         return None
-    return f"指揮 {lead.name} に未回答の質問・未配信の入力・API エラーがありません"
+    return gate.refusal
 
 
 def search(directory: Path, words: list[str], since: datetime | None) -> int:
@@ -663,9 +700,10 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
                if agent.get("state") in ("done", "waiting") else None,
                "main_agent": agent.get("mainAgent")} for agent in row.get("agents") or []
               if not role or not role.agent_id or agent.get("agentType") == provider.agent_id]
+    watch = inbox_read.watch_status(inbox_read.LEAD_WATCH_CURSOR)
     if provider.input_history:
         result, events = input_lead(provider, row, worktree, handoff_since)
-        result.update(worktree=worktree, agents=agents, terminals=tabs,
+        result.update(worktree=worktree, agents=agents, terminals=tabs, watch=watch,
                       user_messages=[{"at": event["at"], "text": event["text"]} for event in events
                                      if event["kind"] == "user" and (handoff_since is None
                                          or (at := scan_sessions.parse_time(event["at"])) is not None and at >= handoff_since)])
@@ -699,7 +737,7 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
     if questions:
         annotate_elsewhere(questions,
                            state if state is not None else hourly_state.read(Path(hourly_state.DEFAULT_STATE).expanduser()), tabs)
-    result: dict[str, object] = {"worktree": worktree, "agents": agents, "final": final,
+    result: dict[str, object] = {"worktree": worktree, "agents": agents, "final": final, "watch": watch,
             "transcript": str(transcript) if transcript else None,
             "user_messages": [{"at": event["at"], "text": event["text"]} for event in events
                               if event["kind"] == "user" and (handoff_since is None
@@ -713,6 +751,30 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
                              and (since is None or (at := scan_sessions.parse_time(event["at"])) is not None
                                   and at >= since)]
     return result
+
+
+def lead_summary(details: dict[str, object]) -> str:
+    watch = cast(dict, details["watch"])
+    lines = [f"inbox watch: {'稼働中' if watch['active'] else '停止中'} | 最後の終了通知 "
+             f"{scan_sessions.jst_timestamp(watch['last_exit_at']) or '-'}"]
+    for call in cast(list[dict], details["pending_questions"]):
+        for question in call["questions"]:
+            if question.get("answered_elsewhere"):
+                continue
+            identity = f"{call['id']}:{question['id']}" if question.get("id") else call["id"]
+            lines.append(f"未回答 {scan_sessions.jst_timestamp(call.get('asked_at')) or '-'} "
+                         f"id={identity} | {hourly_state.headline(question.get('question') or '-')}")
+    for call in cast(list[dict], details["answered"]):
+        identity = f"{call['id']}:{call['question_id']}" if call.get("question_id") else call["id"]
+        for question, choice in call["answers"].items():
+            lines.append(f"回答済み {scan_sessions.jst_timestamp(call.get('answered_at')) or '-'} "
+                         f"id={identity} | {hourly_state.headline(question)} | {' '.join(str(choice).split())}")
+    for ask in cast(list[dict], details["unseen_asks"]):
+        lines.append(f"指揮が未読 {scan_sessions.jst_timestamp(ask.get('ts')) or '-'} "
+                     f"id={ask['id']} | {ask['source']} | {hourly_state.headline(ask['text'])}")
+    for event in cast(list[dict], details.get("matches", [])):
+        lines.append(f"{event['at'] or '-'} {event['kind']} | {' '.join(event['text'].split())}")
+    return "\n".join(lines)
 
 
 def decision_asks(values: list[str], keys: list[str]) -> dict[str, str]:
@@ -792,8 +854,9 @@ def record_handoff_keys(path: Path, entries: tuple[lead_decisions.HandOff, ...])
 
 
 def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) -> int:
+    keys = list(dict.fromkeys(lead_decisions.checked_key(value, "--decision", "キーごとに --decision を繰り返してください")
+                              for value in args.decision))
     answered = lead_decisions.latest(lead_decisions.records(args.decisions_file.expanduser()))
-    keys = list(dict.fromkeys(args.decision))
     bound = decision_asks(args.decision_ask, keys)
     history = [item for item in lead_decisions.handed_off(args.handed_off_file.expanduser()) if item.decision in keys]
     selected = {**{item.decision: item.ask_id for item in history if item.ask_id}, **bound}
@@ -936,7 +999,9 @@ def main(argv: list[str] | None = None) -> int:
                                help="Orca CLI executable (default: %(default)s)")
     launch = commands.add_parser("lead-command", help="print the Orca launch command for the configured lead")
     launch.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"))
-    state_command.add_argument("--out", type=Path, metavar="FILE",
+    output = state_command.add_mutually_exclusive_group()
+    output.add_argument("--summary", action="store_true", help="one line per unanswered, answered, or unseen question")
+    output.add_argument("--out", type=Path, metavar="FILE",
                                help="atomically write JSON to FILE instead of stdout")
     state_command.add_argument("--grep", metavar="WORD", help="add transcript events containing literal WORD (case ignored)")
     state_command.add_argument("--since", type=inbox_read.since_time, metavar="HH:MM|ISO",
@@ -1010,9 +1075,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--lead-worktree or an appointed lead in --state-file is required")
             if args.since is not None and args.grep is None:
                 raise ValueError("lead-state --since requires --grep WORD")
-            json_output.emit(lead_details(args.claude_projects.expanduser(), args.lead_worktree, args.orca,
-                                          args.handoffs_dir.expanduser(), state=hourly_state.read(args.state_file.expanduser()),
-                                          grep=args.grep, since=args.since), args.out)
+            details = lead_details(args.claude_projects.expanduser(), args.lead_worktree, args.orca,
+                                   args.handoffs_dir.expanduser(), state=hourly_state.read(args.state_file.expanduser()),
+                                   grep=args.grep, since=args.since)
+            if args.summary:
+                print(lead_summary(details))
+            else:
+                json_output.emit(details, args.out)
             return 0
         return send(args, triage_notify(Path(args.notify).expanduser()), inbox_read.Sender.of(workspace()))
     except subprocess.CalledProcessError as error:

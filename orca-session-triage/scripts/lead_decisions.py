@@ -237,6 +237,15 @@ class BadLine:
     reason: str
 
 
+def checked_key(value: str, option: str, retry: str) -> str:
+    if not value.strip():
+        raise ValueError(f"{option} must not be empty")
+    if any(char.isspace() for char in value):
+        raise ValueError(f"{option} に空白を含むキーが渡されました: {value!r}。"
+                         f"zsh は変数を単語に分割しません。{retry}")
+    return value
+
+
 def decided_at(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -846,9 +855,8 @@ def main(argv: list[str] | None = None, read_prs: PrStates = github_item_states)
     warnings: list[str] = []
     try:
         if args.action == "record":
-            decision = args.decision.strip()
-            if not decision:
-                raise ValueError("--decision is empty")
+            decision = checked_key(args.decision, "--decision",
+                                   "キーごとに record --decision を実行するか、record-many を使ってください")
             at = decided_at(args.decided_at)
             answer = stamped(non_empty(args.answer_file), at)
             if decision.startswith("remove:") and not args.discard:
