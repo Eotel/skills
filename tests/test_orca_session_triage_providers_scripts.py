@@ -1,5 +1,6 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime
+import fcntl
 import io
 from itertools import product
 import json
@@ -75,6 +76,7 @@ class TriageProviderTests(unittest.TestCase):
             "TRIAGE_HOST": "fixture", "ORCA_BOARD_EVENTS": str(self.home / "events.jsonl"),
         }))
         self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.enterContext(patch.object(inbox_read, "LEAD_WATCH_CURSOR", self.home / "watch.offset"))
         self.enterContext(patch.object(scan_sessions, "running_claude_transcripts", return_value={}))
         self.enterContext(patch.object(scan_sessions, "process_table", return_value={}))
         self.pages: dict[tuple[str, ...], dict] = {}
@@ -166,6 +168,51 @@ class TriageProviderTests(unittest.TestCase):
         self.assertEqual((archived["provider"], archived["transcript"]), ("codex", str(path)))
         self.assertEqual((other["transcript"], other["tail"]), ("", None))
         self.assertIn("could not read a transcript", unreadable["transcript_error"])
+
+    def test_stopped_lead_watch_counts_unseen_asks_received_after_the_final_message(self) -> None:
+        after_final = "2026-11-30T00:05:00Z"
+        read_id = "1234abcd-1234-4321-4321-123456789abc"
+        cursor = inbox_read.LEAD_WATCH_CURSOR
+        self.enterContext(patch.object(handoff, "HANDOFFS", self.home / "handoffs"))
+        for provider in ("claude", "codex"):
+            with self.subTest(provider=provider):
+                self.configure(provider, "claude")
+                for previous in (self.codex_path("watch-codex"),
+                                 scan_sessions.claude_project_dir(self.projects, str(self.lead)) / "watch-claude.jsonl"):
+                    previous.unlink(missing_ok=True)
+                self.claims.unlink(missing_ok=True)
+                path = self.session(self.lead, provider, f"watch-{provider}")
+                with path.open("a") as transcript:
+                    transcript.write(json.dumps(
+                        {"type": "user", "timestamp": after_final, "isMeta": True,
+                         "message": {"role": "user", "content": read_id}} if provider == "claude" else
+                        rollout("response_item", after_final, type="function_call_output", call_id="read", output=read_id)
+                    ) + "\n")
+                write_lines(self.inbox,
+                            {"id": ASK, "kind": "ask", "ts": after_final, "worktree": "unread-lane"},
+                            {"id": read_id, "kind": "ask", "ts": after_final, "worktree": "read-lane"})
+                self.state.write_text(json.dumps({"version": 1, "questions": {}, "handoffs": {}, "left": {},
+                                                  "lead": {"worktree": str(self.lead)}}))
+                self.pages = {WORKTREE_PS: {"worktrees": [
+                    {"path": str(self.lead), "worktreeId": f"repo::{self.lead}",
+                     "agents": [{"agentType": provider, "state": "done"}]},
+                ]}, ("terminal", "list"): {"terminals": []}}
+                with patch.dict(os.environ, {"TRIAGE_HOURLY_STATE": str(self.state),
+                                             "CLAUDE_CONFIG_DIR": str(self.projects.parent)}), \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    with cursor.with_name(cursor.name + ".lock").open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        active_reason = handoff.require_lead_stopped({"unread-lane"}, projects=self.projects)
+                        active_claim = inbox_read.main(["claim", ASK, "--by", str(self.hourly)])
+                    unread_reason = handoff.require_lead_stopped({"unread-lane"}, projects=self.projects)
+                    read_reason = handoff.require_lead_stopped({"read-lane"}, projects=self.projects)
+                    unread_claim = inbox_read.main(["claim", ASK, "--by", str(self.hourly)])
+                    read_claim = inbox_read.main(["claim", read_id, "--by", str(self.hourly)])
+                self.assertIsNotNone(active_reason)
+                self.assertIsNotNone(read_reason)
+                self.assertEqual((active_claim, unread_reason, unread_claim, read_claim), (1, None, 0, 1))
+                self.assertIn(ASK, inbox_read.read_claims(self.claims))
+                self.assertNotIn(read_id, inbox_read.read_claims(self.claims))
 
     def test_existing_entry_points_with_all_four_role_pairs(self) -> None:
         for lead, hourly in product(("claude", "codex"), repeat=2):

@@ -356,9 +356,10 @@ notifications), `pending_questions` (unanswered questions, choices, and ask time
 (questions answered since the newest kept handoff, with the choice and note per
 question and ask and answer times), `rejected`
 (questions closed without an answer since the newest kept handoff, with ask and
-close times), `unseen_asks` (`id`, `ts`, `source`, `text`: the open asks that
-reached the inbox before `final`, whose id's first 8 characters none of the
-lead's transcripts holds outside queued input it was never given), `queued_input`
+close times), `unseen_asks` (`id`, `ts`, `source`, `text`: open asks whose ID
+prefix is absent from the lead's transcripts outside undelivered queued input.
+While the watch runs, these are asks received before the last lead message.
+A stopped watch also includes later arrivals), `queued_input`
 (undelivered instructions and enqueue times), and
 `terminals` (handles and `screen_tail`, an array of the screen's last lines,
 not a string);

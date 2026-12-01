@@ -34,9 +34,9 @@ time, kind, and file, then the matching lines and keys.
 `lead-state` reads the lead's agents and rendered screens through Orca and prints JSON with its
 latest message of its own (also while a turn runs or after an API error such as a usage limit ended it),
 unanswered questions and ask times, the questions answered (`answered`) and closed unanswered (`rejected`,
-with ask and close times) since the newest kept handoff, undelivered queued input, and `unseen_asks`: the open asks
-that reached the inbox before its latest message whose id's first 8 characters none of its transcripts holds outside
-queued input it was never given. It includes the
+with ask and close times) since the newest kept handoff, undelivered queued input, and `unseen_asks`: open asks
+whose id's first 8 characters none of its transcripts holds outside undelivered queued input. A running watch
+limits the list to asks received before its latest message. A stopped watch also includes later arrivals. It includes the
 current transcript path and timestamped user_messages since that handoff (excluding task notifications).
 `lead-state --grep WORD [--since HH:MM|ISO]` adds matching timestamped transcript events in `matches`:
 lead and user speech, AskUserQuestion calls, and tool results (literal WORD, case ignored).
@@ -385,15 +385,14 @@ def seen_in(transcript: Path, prefixes: set[str]) -> set[str]:
     return found
 
 
-def unseen_asks(transcripts: list[Path], said_at: datetime | None) -> list[dict]:
-    """The open asks that reached the inbox before the lead last spoke and whose id's first 8 characters no transcript
-    of the lead holds: the lead spoke past them unread (2026-11-18 12:56, three asks sent while its AskUserQuestion
-    was open)."""
+def unseen_asks(transcripts: list[Path], said_at: datetime | None, *, watch_stopped: bool | None = None) -> list[dict]:
     if said_at is None:
         return []
+    if watch_stopped is None:
+        watch_stopped = inbox_read.watch_status(inbox_read.LEAD_WATCH_CURSOR)["active"] is False
     asks = [ask for ask in inbox_read.open_asks(hourly_state.inbox_entries(),
                                                 inbox_read.answered_ids(inbox_read.answers_path()))
-            if ask.at is not None and ask.at < said_at]
+            if ask.at is not None and (watch_stopped or ask.at < said_at)]
     left = {str(ask.report["id"])[:8] for ask in asks}
     for transcript in transcripts:
         left -= seen_in(transcript, left)
@@ -424,7 +423,7 @@ def lead_unseen_asks(projects: Path, worktree: str, orca: str | None = None) -> 
 
 
 def unseen_lines(asks: list[dict]) -> str:
-    return (f"\n指揮が未読の ask {len(asks)} 件（最後の発言より前に届き、会話記録に id が無い）:" if asks else "") + "".join(
+    return (f"\n指揮が未読の ask {len(asks)} 件（会話記録に ID が無い）:" if asks else "") + "".join(
         f"\n- {item['id'][:8]} {item['ts'] or '-'} {item['source']} {hourly_state.headline(item['text'])}"
         for item in asks)
 
@@ -637,7 +636,7 @@ def codex_final(events: list[dict]) -> dict[str, str | None]:
 
 
 def input_lead(provider: triage_providers.Provider, row: dict, worktree: str,
-               since: datetime | None) -> tuple[dict, list[dict]]:
+               since: datetime | None, *, watch_stopped: bool | None = None) -> tuple[dict, list[dict]]:
     workspace = Path(worktree).resolve()
     sessions = triage_providers.agent_sessions(workspace)
     live = [agent for agent in row.get("agents") or [] if agent.get("agentType") == provider.agent_id
@@ -673,7 +672,8 @@ def input_lead(provider: triage_providers.Provider, row: dict, worktree: str,
                                               "answers": {question.wording: question.answer}, "notes": {}}))
     return {"final": final, "transcript": str(current) if current else None,
             "pending_questions": pending, "answered": [item for _, item in sorted(answered, key=lambda value: value[0])],
-            "rejected": [], "queued_input": [], "unseen_asks": unseen_asks(paths, scan_sessions.parse_time(final["at"])),
+            "rejected": [], "queued_input": [],
+            "unseen_asks": unseen_asks(paths, scan_sessions.parse_time(final["at"]), watch_stopped=watch_stopped),
             "api_error": scan_sessions.summarize_rollout(current)[1].get("api_error") if current else None}, events
 
 
@@ -701,8 +701,9 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
                "main_agent": agent.get("mainAgent")} for agent in row.get("agents") or []
               if not role or not role.agent_id or agent.get("agentType") == provider.agent_id]
     watch = inbox_read.watch_status(inbox_read.LEAD_WATCH_CURSOR)
+    watch_stopped = watch["active"] is False
     if provider.input_history:
-        result, events = input_lead(provider, row, worktree, handoff_since)
+        result, events = input_lead(provider, row, worktree, handoff_since, watch_stopped=watch_stopped)
         result.update(worktree=worktree, agents=agents, terminals=tabs, watch=watch,
                       user_messages=[{"at": event["at"], "text": event["text"]} for event in events
                                      if event["kind"] == "user" and (handoff_since is None
@@ -745,7 +746,8 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
             "api_error": claude.get("api_error") if claude else None,
             "pending_questions": questions,
             "answered": answer_evidence.answered_questions(transcripts, handoff_since), "rejected": rejected,
-            "unseen_asks": unseen_asks(transcripts, said_at), "terminals": tabs, "queued_input": queued}
+            "unseen_asks": unseen_asks(transcripts, said_at, watch_stopped=watch_stopped),
+            "terminals": tabs, "queued_input": queued}
     if grep is not None:
         result["matches"] = [event for event in events if grep.casefold() in event["text"].casefold()
                              and (since is None or (at := scan_sessions.parse_time(event["at"])) is not None
@@ -987,8 +989,8 @@ def main(argv: list[str] | None = None) -> int:
                     "answered (questions answered since the newest kept handoff: id, asked_at, answered_at, "
                     "answers by question, notes by question), "
                     "rejected (questions closed unanswered since the newest kept handoff, with ask/close times), "
-                    "unseen_asks (id, ts, source, text: open asks that reached the inbox before final whose id's "
-                    "first 8 characters no transcript of the lead holds outside queued input), "
+                    "unseen_asks (id, ts, source, text: open asks whose ID is absent from the lead's transcripts "
+                    "outside queued input; includes asks received after final when the watch is stopped), "
                     "terminals (handle, screen_tail: 画面の末尾の行の配列（文字列ではない）), "
                     "queued_input (instructions and enqueue times; handled_at marks notifications already read "
                     "or answered, excluded from stall judgment and send's undelivered list). "

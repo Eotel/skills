@@ -389,12 +389,14 @@ class HandoffTests(unittest.TestCase):
         sent = self.run_tool("--since", str(self.inbox.stat().st_size), "--lead-worktree", "/w/lead", env=env)
 
         self.assertEqual(shown.returncode, 0, shown.stderr)
-        self.assertEqual([(item["id"], item["source"], item["text"]) for item in json.loads(shown.stdout)["unseen_asks"]],
-                         [(unread, "app/lane", f"質問 {unread[:8]} です"), (queued, "app/lane", f"質問 {queued[:8]} です")])
+        state = json.loads(shown.stdout)
+        expected = [(unread, "app/lane", f"質問 {unread[:8]} です"), (queued, "app/lane", f"質問 {queued[:8]} です")]
+        if not state["watch"]["active"]:
+            expected.append((later, "lane", "後の質問"))
+        self.assertEqual([(item["id"], item["source"], item["text"]) for item in state["unseen_asks"]], expected)
         self.assertEqual(sent.returncode, 0, sent.stderr)
         body = json.loads(self.sent.read_text())[-1]
-        self.assertIn(f"指揮が未読の ask 2 件（最後の発言より前に届き、会話記録に id が無い）:\n"
-                      f"- {unread[:8]} 2026-11-18T12:31:00+09:00 app/lane 質問 {unread[:8]} です\n"
+        self.assertIn(f"- {unread[:8]} 2026-11-18T12:31:00+09:00 app/lane 質問 {unread[:8]} です\n"
                       f"- {queued[:8]} 2026-11-18T12:32:00+09:00 app/lane 質問 {queued[:8]} です", body)
 
     def test_refuses_while_another_tab_of_this_workspace_reported_after_the_scan(self) -> None:
