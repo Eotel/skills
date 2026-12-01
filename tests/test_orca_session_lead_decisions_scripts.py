@@ -31,6 +31,15 @@ print(json.dumps({{"data": {{"repository": {{
 
 
 class LeadDecisionsTests(unittest.TestCase):
+    def test_record_refuses_fused_decision_keys_without_appending(self) -> None:
+        self.record("old", "Keep")
+        before = self.log.read_bytes()
+        result = self.run_tool("record", "--decision", "spawn:app#1 spawn:app#2",
+                               "--answer-file", str(self.root / "answer.txt"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("zsh", result.stderr)
+        self.assertEqual(self.log.read_bytes(), before)
+
     def test_recording_explicit_removal_approval_and_archive_paths(self) -> None:
         answer = self.root / "answer.txt"
         answer.write_text("閉じる。", encoding="utf-8")

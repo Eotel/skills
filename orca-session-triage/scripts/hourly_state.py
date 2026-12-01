@@ -40,7 +40,7 @@ import uuid
 
 import answer_evidence
 import ask_state
-from commitment_store import CommitmentWriteError, read_document, writing
+from commitment_store import CommitmentWriteError, read_document, write_destination, writing
 import hourly_runs
 import hourly_runtime
 import inbox_read
@@ -232,14 +232,16 @@ def checkout_of(row: dict) -> Checkout:
     """A scan row's checkout, with the issues and PRs Orca links to it."""
     linked = row.get("linked_pr") or {}
     found = scan_sessions.PR_URL.search(linked.get("url") or "")
-    slug = found.group(1) if found else None if row.get("environment") else origin_slug(row["path"])
+    slug = (found.group(1) if found else None) or (row.get("git") or {}).get("github")
+    if not slug and not row.get("environment"):
+        slug = origin_slug(row["path"])
     items = [item for item in row.get("linked_items") or [] if isinstance(item, dict)]
     return Checkout(
         identity=scan_sessions.row_identity(row),
         repo=slug or row.get("repo") or "",
         issues=frozenset([*([row["linked_issue"]] if row.get("linked_issue") else []),
                           *(item.get("number") for item in items if item.get("type") == "issue")]),
-        prs=frozenset([*([linked["number"]] if linked.get("number") else []),
+        prs=frozenset([*(pr["number"] for pr in (linked, row.get("pr") or {}) if pr.get("number")),
                        *(item.get("number") for item in items if item.get("type") == "pr")]))
 
 
@@ -1548,7 +1550,7 @@ def line_text(item: dict, key: str) -> str:
     return value.strip()
 
 
-def line_object(raw: str, keys: frozenset[str], either: tuple[str, str]) -> dict:
+def line_object(raw: str, keys: frozenset[str], either: tuple[str, str] | None = None) -> dict:
     """A JSON Lines line as an object with only `keys` and exactly one of `either`."""
     try:
         item = json.loads(raw)
@@ -1558,7 +1560,7 @@ def line_object(raw: str, keys: frozenset[str], either: tuple[str, str]) -> dict
         raise ValueError("not a JSON object")
     if unknown := sorted(set(item) - keys):
         raise ValueError("unknown keys: " + ", ".join(unknown))
-    if (either[0] in item) == (either[1] in item):
+    if either and (either[0] in item) == (either[1] in item):
         raise ValueError(f"give either {either[0]} or {either[1]}")
     return item
 
@@ -1588,8 +1590,10 @@ class Inbox:
         ids = wanted & open_keys
         if ids:
             by = str(worktree())
-            inbox_read.check_claim_lead(ids, entries, by, state_file=state_file, orca=orca)
-            taken = inbox_read.claim_conflicts(inbox_read.read_claims(inbox_read.claims_path()), ids, by, open_keys)
+            claims = inbox_read.read_claims(inbox_read.claims_path())
+            inbox_read.check_claim_lead(ids, entries, by, state_file=state_file, orca=orca,
+                                        claims=claims, open_keys=open_keys)
+            taken = inbox_read.claim_conflicts(claims, ids, by, open_keys)
             if taken:
                 raise ValueError("。".join(f"ask {claim.id} は {inbox_read.claim_label(claim)}" for claim in taken)
                                  + "。重ねて伺わないでください")
@@ -1682,6 +1686,36 @@ def record_lines[T](lines: list[tuple[int, T | str]], record: Callable[[T], dict
         raise ValueError("nothing was recorded" + ("".join(f"\nline {number}: {reason}" for number, reason in wrong)
                                                    or ": no lines were given"))
     return results
+
+
+@dataclass(frozen=True)
+class Presentation:
+    key: str
+    text: str
+    since: str
+    link: str | None
+    owner: str | None
+
+    @classmethod
+    def parse(cls, raw: str, rows: list[dict] | None) -> Presentation:
+        item = line_object(raw, frozenset(("key", "text", "since", "link", "owner")))
+        owner = line_text(item, "owner") if item.get("owner") is not None else None
+        return cls(lead_decisions.checked_key(line_text(item, "key"), "key",
+                                             "キーごとに JSON Lines の行を分けてください"),
+                   line_text(item, "text"), recorded_at(line_text(item, "since")),
+                   line_text(item, "link") if item.get("link") is not None else None,
+                   selected_worktree(owner, rows, "--owner") if owner is not None else None)
+
+
+def record_presentation(data: dict, item: Presentation,
+                        decisions: Mapping[str, lead_decisions.Decision]) -> dict:
+    earlier = data["presented"].get(item.key)
+    kept = earlier if earlier and presented_state(data, item.key, earlier, decisions) != "settled" else None
+    record = {"text": item.text, "link": item.link, "owner": item.owner,
+              "since": kept["since"] if kept else item.since,
+              "presented_at": kept["presented_at"] if kept else stamp(), "closed_at": None, "closure_evidence": None}
+    data["presented"][item.key] = record
+    return {"id": item.key, **record}
 
 
 def unpaired(questions: list[hourly_runs.Question],
@@ -1885,19 +1919,6 @@ def change(data: dict, args: argparse.Namespace, selected_rows: list[dict] | Non
         if wait["closed_at"] is None:
             wait.update(closed_at=recorded_at(args.closed_at), closure_evidence=evidence)
         return {"id": args.id, **wait}
-    if args.action == "presented":
-        key = args.key.strip()
-        if not key:
-            raise ValueError("--key must not be empty")
-        earlier = data["presented"].get(key)
-        decisions = lead_decisions.latest(lead_decisions.records(args.decisions_file.expanduser()))
-        kept = earlier if earlier and presented_state(data, key, earlier, decisions) != "settled" else None
-        data["presented"][key] = {
-            "text": file_text(args.text_file), "link": args.link,
-            "owner": args.owner,
-            "since": kept["since"] if kept else recorded_at(args.since),
-            "presented_at": kept["presented_at"] if kept else stamp(), "closed_at": None, "closure_evidence": None}
-        return {"id": key, **data["presented"][key]}
     if args.action == "presented-close":
         if args.key not in data["presented"] and args.key in data["user_waits"]:
             raise ValueError("use " + shlex.join(["user-wait-close", "--id", args.key,
@@ -1987,6 +2008,73 @@ def reissue_notices(items: list[dict]) -> list[str]:
     return notices
 
 
+def delivered_answer_at(answer: dict) -> datetime | None:
+    if answer.get("how") == "triage-notify --withdraws":
+        return None
+    if parts := answer.get("answers"):
+        times = [delivered_answer_at(part) for part in parts] if isinstance(parts, list) else []
+        if times:
+            return max(at for at in times if at is not None) if all(times) else None
+    return lead_decisions.moment(answer.get("ts"))
+
+
+def stalled_spawns(rows: list[dict], state: dict, decided: Mapping[str, list[lead_decisions.Decision]],
+                   latest_handoffs: Mapping[str, lead_decisions.HandOff], evidence: Mapping[str, dict],
+                   entries: list[dict], now: datetime) -> list[dict]:
+    answered = {key: answer.decided_at for key, history in decided.items() if key.startswith("spawn:")
+                and not lead_decisions.delivery_only((answer := lead_decisions.substance(history)).answer)}
+    if evidence:
+        asks = {item["id"]: item for item in entries if item.get("id") and item.get("kind") == "ask"}
+        for key, item in latest_handoffs.items():
+            if (key.startswith("spawn:") and key not in answered and (answer := lead_decisions.bound_handoff_answer(
+                    key, item.ask_id, evidence, asks, state["questions"].values()))
+                    and lead_decisions.genuine_answer(answer) and (at := delivered_answer_at(answer))):
+                answered[key] = at.isoformat()
+    for question in state["questions"].values():
+        key, stamp = question.get("decision") or "", question.get("answered_at")
+        if (key.startswith("spawn:") and not question.get("withdrawn_at")
+                and question.get("answer") and (at := lead_decisions.moment(stamp))
+                and at > (lead_decisions.moment(answered.get(key)) or datetime.min.replace(tzinfo=timezone.utc))):
+            answered[key] = stamp
+    due = {key: (stamp, int((now - at).total_seconds() // 60)) for key, stamp in answered.items()
+           if (at := lead_decisions.moment(stamp)) and now - at >= timedelta(hours=2)}
+    if not due:
+        return []
+    checkouts = [(checkout, checkout.repo.casefold()) for checkout in SavedScan(rows).checkouts()]
+    backlog = {match[1].upper() for row in rows for item in row.get("linked_items") or []
+               if isinstance(item, dict) and (match := re.search(r"/view/([A-Z][A-Z0-9_]+-\d+)(?:[/?#]|$)",
+                                                                 item.get("url") or "", re.IGNORECASE))}
+    refs = {key: lead_decisions.pull_requests(key) for key in due}
+    linked = set()
+    indirect = {}
+    for key, targets in refs.items():
+        for target in targets:
+            wanted = target.repo.casefold()
+            related = [checkout for checkout, repo in checkouts if repo in (wanted, wanted.split("/")[-1])]
+            if any(target.number in checkout.issues or target.number in checkout.prs for checkout in related):
+                linked.add(key)
+            elif any(checkout.prs for checkout in related):
+                indirect.setdefault(target.repo, {}).setdefault(target.number, []).append((key, related))
+    unknown = set()
+    for repo, numbers in indirect.items():
+        wanted = {number: [(key, related) for key, related in candidates if key not in linked]
+                  for number, candidates in numbers.items() if any(key not in linked for key, _ in candidates)}
+        if not wanted:
+            continue
+        states = lead_decisions.github_item_states(repo, list(wanted))
+        if states is None:
+            unknown.update(key for candidates in wanted.values() for key, _ in candidates)
+            continue
+        for number, candidates in wanted.items():
+            if (issue := states.get(number)) and issue.type == "issue":
+                linked.update(key for key, related in candidates
+                              if any(checkout.prs & issue.closing_prs for checkout in related))
+    return [{"id": key, "state": "回答済み・作業場なし", "since": stamp, "answered_at": stamp, "age_minutes": minutes}
+            for key, (stamp, minutes) in due.items() if key not in linked and key not in unknown and not (
+                (match := re.match(r"spawn:backlog:([A-Z][A-Z0-9_]+-\d+)(?=[:/\?#]|$)", key, re.IGNORECASE))
+                and match[1].upper() in backlog)]
+
+
 def summary(items: list[dict], now: datetime, kind: str = "") -> str:
     lines = []
     for item in items:
@@ -2032,6 +2120,7 @@ def summary(items: list[dict], now: datetime, kind: str = "") -> str:
         elif item.get("checks"):
             line += " | 確かめ方: " + "; ".join(
                 f"{check['repo']}#{check['number']} {check['name']}" if check["kind"] == "pr_check"
+                else check["command"] if check["kind"] == "command"
                 else f"{check['name']}: {', '.join(check['repos'])}" for check in item["checks"])
         if item.get("reissued"):
             line += " | 出し直しあり（" + ", ".join(reissue["id"] for reissue in item["reissued"]) + "）"
@@ -2077,7 +2166,10 @@ def summary(items: list[dict], now: datetime, kind: str = "") -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    board = os.environ.get("ORCA_BOARD_DB") or "~/.local/share/orca-board/board.sqlite3"
+    parser = argparse.ArgumentParser(description=__doc__, epilog=f"presented and presented-many save to --state-file "
+                                     f"(default: {DEFAULT_STATE}); in db-only mode, the shared state goes to "
+                                     f"the Board DB (ORCA_BOARD_DB: {board}).")
     parser.add_argument("--state-file", default=DEFAULT_STATE, help="shared hourly state JSON path")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("show", help="read all saved decisions, questions, handoffs, requests, and user waits")
@@ -2093,8 +2185,13 @@ def main(argv: list[str] | None = None) -> int:
         description="List pending items, including answers whose forwarded key has no presentation 30 minutes after "
                     "the recipient's first info report.")
     pending_command.add_argument("--summary", action="store_true", help="print one line per item with its age and question")
+    pending_command.add_argument("--kind", choices=("question", "presented", "user_wait", "request", "left"),
+                                 help="show only this kind of item")
+    pending_command.add_argument("--open-only", action="store_true",
+                                 help="exclude settled questions and left worktrees")
     answer_evidence.add_arguments(pending_command)
-    get = commands.add_parser("get", help="read one saved question, handoff, request, user wait, or left row")
+    get = commands.add_parser("get", help="read a saved question, handoff, request, user wait, presented item, or left row",
+                              description="Read a saved question, handoff, request, user wait, presented item, or left row.")
     get_id = get.add_mutually_exclusive_group(required=True)
     get_id.add_argument("item_id", nargs="?", metavar="ID")
     get_id.add_argument("--id")
@@ -2261,6 +2358,13 @@ def main(argv: list[str] | None = None) -> int:
     presented.add_argument("--from", dest="from_file", metavar="SCAN_JSON", help="resolve worktree names using a saved scan")
     presented.add_argument("--decisions-file", type=Path, default=lead_decisions.DEFAULT_LOG,
                            help="the lead's decision log, read to tell a settled key from an open one")
+    presented_many = commands.add_parser("presented-many", help="validate and record a batch of presented items",
+                                         description="Validate each row before saving the batch. Print the stored "
+                                         "IDs and the state JSON path or the board DB path in db-only mode.")
+    presented_many.add_argument("--file", type=Path, help="JSON Lines with key, text, since, and optional link and "
+                                "owner (default: standard input)")
+    presented_many.add_argument("--from", dest="from_file", metavar="SCAN_JSON", help="resolve owner rows")
+    presented_many.add_argument("--decisions-file", type=Path, default=lead_decisions.DEFAULT_LOG)
     presented_close = commands.add_parser(
         "presented-close", help="close a presented item that its lane started or that no answer or decision settles")
     presented_close.add_argument("--key", required=True)
@@ -2348,7 +2452,9 @@ def main(argv: list[str] | None = None) -> int:
                 if missed:
                     item["unpresented"] = [{"id": extra["id"], "handoff_count": extra["handoff_count"],
                                             "present_command": extra["present_command"]} for extra in missed]
-            result = sorted([*result, *missing.values(), *user_waits_now(data, now)], key=lambda item: -item["age_minutes"])
+            stalled = stalled_spawns(rows, data, decided, latest_handoffs, evidence, entries, now)
+            result = sorted([*result, *missing.values(), *user_waits_now(data, now), *stalled],
+                            key=lambda item: -item["age_minutes"])
             presented_resolutions(result, data, args.claude_projects.expanduser(), path)
             unseen: set[str] = set()
             if lead := appointed_lead(data):
@@ -2379,11 +2485,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         selected_rows = (scan_sessions.saved_rows(args.from_file)
-                         if args.action in ("asked", "presented") and args.from_file is not None else None)
+                         if args.action in ("asked", "presented", "presented-many") and args.from_file is not None else None)
         if args.action == "asked":
             args.row = selected_worktree(args.row, selected_rows, "--row")
-        if args.action == "presented" and args.owner is not None:
-            args.owner = selected_worktree(args.owner, selected_rows, "--owner")
+        if args.action == "presented":
+            key = lead_decisions.checked_key(args.key, "--key", "複数のキーには presented-many を使ってください")
+            owner = selected_worktree(args.owner, selected_rows, "--owner") if args.owner is not None else None
+            presentation = Presentation(key, file_text(args.text_file), recorded_at(args.since), args.link, owner)
         path.parent.mkdir(parents=True, exist_ok=True)
         live: frozenset[str] = frozenset()
         intake: Intake | None = None
@@ -2395,7 +2503,7 @@ def main(argv: list[str] | None = None) -> int:
             live = frozenset(owner_name(value) for value in args.live_owner) | host.live_owners()
             intake = issue_intake(path, host)
         given = ((args.file.read_text(encoding="utf-8") if args.file else sys.stdin.read())
-                 if args.action in ("asked-many", "answered-many") else "")
+                 if args.action in ("asked-many", "answered-many", "presented-many") else "")
         notices: list[str] = []  # printed on stderr after the output
         skipped = False
         here = str(worktree())
@@ -2434,11 +2542,29 @@ def main(argv: list[str] | None = None) -> int:
                     if lead not in workspaces:
                         workspaces.append(lead)
                 decided, bindings, resolved = current_decisions(data, args.decisions_file, lead_decisions.HANDED_OFF_LOG)
-                result = pending(data, decided,
-                                 answer_evidence.from_arguments(args, inbox_read.answers_path()), datetime.now(timezone.utc),
-                                 inbox_entries(), unrecorded_questions(data, args.claude_projects.expanduser(), workspaces),
-                                 bindings=bindings, resolved=resolved)
-                presented_resolutions(result["presented"], data, args.claude_projects.expanduser(), path)
+                pending_items = pending(data, decided, answer_evidence.from_arguments(args, inbox_read.answers_path()),
+                                        datetime.now(timezone.utc), inbox_entries(), unrecorded_questions(
+                                            data, args.claude_projects.expanduser(), workspaces),
+                                        bindings=bindings, resolved=resolved)
+                presented_resolutions(pending_items["presented"], data, args.claude_projects.expanduser(), path)
+                if args.summary or args.kind or args.open_only:
+                    pending_items["settled"] = [item for item in pending_items["settled"] if item["state"] != "withdrawn"]
+                if args.open_only:
+                    del pending_items["settled"], pending_items["left"]
+                if args.kind:
+                    sections = {"question": ("questions", "unrecorded_questions", "settled"), "presented": ("presented",),
+                                "user_wait": ("user_waits",), "request": ("requests",), "left": ("left",)}
+                    pending_items = {kind: items for kind, items in pending_items.items() if kind in sections[args.kind]}
+                result = pending_items
+            elif args.action in ("presented", "presented-many"):
+                decisions = lead_decisions.latest(lead_decisions.records(args.decisions_file.expanduser()))
+                destination = str(write_destination(path))
+                if args.action == "presented":
+                    result = {**record_presentation(data, presentation, decisions), "saved_to": destination}
+                else:
+                    rows = checked_lines(given, lambda raw: Presentation.parse(raw, selected_rows))
+                    recorded = record_lines(rows, lambda item: record_presentation(data, item, decisions))
+                    result = {"items": recorded, "saved_to": destination}
             elif args.action == "get":
                 key = args.id or args.item_id
                 result = next(({"id": key, **data[kind][key]} for kind in
@@ -2534,8 +2660,9 @@ def main(argv: list[str] | None = None) -> int:
         for item in result:
             print(f"伺い中 {item['by']}（{item['at']}）行 {item['row']} | 鍵 {', '.join(item['keys'])} | {item['question']}")
     elif args.action == "pending" and args.summary and isinstance(result, dict):
-        print("\n".join(line for kind, items in result.items()
-                        if (line := summary(items, datetime.now(timezone.utc), kind))))
+        now = datetime.now(timezone.utc)
+        if lines := "\n".join(line for kind, items in pending_items.items() if (line := summary(items, now, kind))):
+            print(lines)
     elif args.action == "requests-needing-owner" and args.summary and isinstance(result, dict):
         print(f"needs_owner {len(result['needs_owner'])} | closed_issues {len(result['closed_issues'])}")
     elif args.action == "asked-many" and args.summary and isinstance(result, list):

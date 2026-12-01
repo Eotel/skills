@@ -60,6 +60,14 @@ def writing(path: Path, *, lines: list[str] | None = None,
         raise CommitmentWriteError(str(error)) from error
 
 
+def write_destination(path: Path) -> Path:
+    component = _component(path)
+    if (component is not None and all(hasattr(component, name) for name in ("mirrored", "current_mode", "board_path"))
+            and component.mirrored(path) and component.current_mode() == "db-only"):
+        return component.board_path()
+    return path.resolve()
+
+
 def read_lines(path: Path) -> list[str]:
     component = _component(path)
     if component is not None:
