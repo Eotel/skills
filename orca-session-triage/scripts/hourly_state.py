@@ -170,6 +170,7 @@ class Intake:
     checkouts: tuple[Checkout, ...]
     without_open_pr: frozenset[str] = frozenset()
     unverified_prs: frozenset[str] = frozenset()
+    unread_repos: frozenset[str] = frozenset()
 
     @cached_property
     def open_urls(self) -> frozenset[str]:
@@ -296,7 +297,8 @@ def issue_intake(state: Path, host: WorktreeHost) -> Intake | None:
     return Intake(issues=tuple(issue for issues in listed.values() for issue in issues),
                   complete=frozenset(repo.lower() for repo, issues in listed.items() if len(issues) < ISSUE_LIMIT),
                   checkouts=checkouts, without_open_pr=frozenset(without_open_pr),
-                  unverified_prs=frozenset(unverified_prs))
+                  unverified_prs=frozenset(unverified_prs),
+                  unread_repos=frozenset(repo.casefold() for repo in read if read[repo] is None))
 
 
 def import_issues(data: dict, intake: Intake) -> None:
@@ -333,8 +335,11 @@ def owner_report(data: dict, live: frozenset[str], intake: Intake | None) -> dic
             source = request.get("source") or {}
             if labels := triage_labels.get(source.get("url")):
                 request["source"] = {**source, "triage_labels": labels}
-            elif (source.get("url") or "").casefold() in intake.unverified_prs:
-                request["source"] = {**source, "triage_prs_unverified": True}
+            elif url := source.get("url"):
+                if url.casefold() in intake.unverified_prs:
+                    request["source"] = {**source, "triage_prs_unverified": True}
+                elif (match := ISSUE_URL.fullmatch(url)) and match[1].casefold() in intake.unread_repos:
+                    request["source"] = {**source, "triage_issue_unverified": True}
     return {
         "needs_owner": needs_owner,
         "closed_issues": [{"id": key, **request,

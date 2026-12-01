@@ -10855,6 +10855,15 @@ class HourlyStateTests(unittest.TestCase):
         self.assertTrue(source["triage_prs_unverified"])
         self.assertNotIn("triage_labels", source)
 
+    def test_issue_list_failure_preserves_prior_candidates_as_unverified(self) -> None:
+        (self.root / "issue-repos.json").write_text(json.dumps({"repos": ["Acme/app", "other/app"]}))
+        source = {"kind": "github_issue", "url": "https://github.com/acme/app/issues/382"}
+        state = {"requests": {"issue": {"source": source, "closed_at": None, "owner": None}}}
+        with patch.object(hourly_state, "open_issues", side_effect=[None, []]):
+            intake = hourly_state.issue_intake(self.state, hourly_state.SavedScan([]))
+        items = hourly_state.owner_report(state, frozenset(), intake)["needs_owner"]
+        self.assertTrue(items[0]["source"]["triage_issue_unverified"])
+
     def test_intake_marks_a_later_issue_for_lead_triage_when_it_has_no_owner_or_pr(self) -> None:
         (self.root / "issue-repos.json").write_text(json.dumps({"repos": ["Acme/app"]}))
         url = "https://github.com/acme/app/issues/"
@@ -11801,13 +11810,15 @@ class HourlyReadTests(unittest.TestCase):
                 "needs_owner": [{"id": "request", "source": first}], "closed_issues": [],
             }))
             path = current / document
-            path.write_text(json.dumps({"needs_owner": [{"id": "request", "source": {
-                "url": first["url"], "triage_prs_unverified": True,
-            }}], "closed_issues": []}))
-            hourly.compare_reads([{"name": check, "exit_code": 0, "result": str(path)}],
-                                 [(previous, {check: {"result": document}})])
-            source = json.loads(path.read_text())["needs_owner"][0]["source"]
-            self.assertEqual(source, {**first, "triage_prs_unverified": True})
+            for flag in ("triage_prs_unverified", "triage_issue_unverified"):
+                with self.subTest(flag=flag):
+                    path.write_text(json.dumps({"needs_owner": [{"id": "request", "source": {
+                        "url": first["url"], flag: True,
+                    }}], "closed_issues": []}))
+                    hourly.compare_reads([{"name": check, "exit_code": 0, "result": str(path)}],
+                                         [(previous, {check: {"result": document}})])
+                    source = json.loads(path.read_text())["needs_owner"][0]["source"]
+                    self.assertEqual(source, {**first, flag: True})
 
     def test_hourly_output_caps_each_preview_and_entire_stdout_without_losing_json(self) -> None:
         hourly = load_script("hourly_read")
