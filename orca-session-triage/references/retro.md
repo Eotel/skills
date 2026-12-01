@@ -11,12 +11,28 @@ length.
 
 ## Historical evidence
 
+For Codex hourly and lead work, the Harness Stop hook saves a reference to
+the local rollout. It neither starts a model nor reads the full conversation.
+Run `adoption-submit codex-retro sources YYYY-MM-DD` to find rollouts with
+completed turns on that JST date. A Stop attempt is visible there only
+after the rollout records a successful completion. Cross-check the list
+against the scheduled run history and appointed lead. For a backfill,
+`--inventory FILE` accepts an explicit `date`, `sessions` (each containing
+`session`, `role`, `worktree`, and `path`) and `unresolved` map of source
+labels to reasons. The inventory may include worker sessions as well.
+
 Use `scripts/retro_evidence.py PATH --provider claude` or `--provider codex`
 to get a bounded page. Use `--match` for a symptom or identifier and `--line`
 for a known source reference. Pass the `next` value as `--cursor` to resume
 the same source and query. Inspect additional references until the failed
 attempt and correction can be verified. If a source is unavailable or still
 needs review, record it as missing in the daily receipt.
+
+Compare each remedy against `ledger.py list --json` before submitting. Use
+`ledger.py support` only for new evidence of a known proposal and
+`adoption-submit submit FILE --date YYYY-MM-DD` for a new remedy. Then use
+`adoption-submit review` with the sources actually checked and any missing
+sources. The Stop source list alone does not establish review coverage.
 
 `retro.py process-once` explicitly processes an item from the historical
 hourly queue with bounded evidence in a fresh context. For a transcript
