@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orca-session-triag
 import cleanup_hourly_tabs  # noqa: E402
 import handoff  # noqa: E402
 import hourly_runs  # noqa: E402
+import hourly_state  # noqa: E402
 import inbox_read  # noqa: E402
 import precheck  # noqa: E402
 import scan_sessions  # noqa: E402
@@ -261,6 +262,31 @@ class TriageProviderTests(unittest.TestCase):
             self.assertEqual(inbox_read.main(["answered", "--before", "2026-12-01T00:00:00Z"]), 1)
         self.assertEqual(set(inbox_read.answer_records(self.answers)), {f"{ASK}:1", f"{ASK}:3"})
         self.assertEqual(self.cursor.read_text(), "0")
+
+    def test_pending_inherits_codex_for_unrecorded_native_questions(self) -> None:
+        self.roles.write_text(json.dumps({"lead": {"workspace": str(self.lead)},
+                                          "hourly": {"workspace": str(self.hourly)}}))
+        self.pages = {
+            ("worktree", "ps"): {"worktrees": [
+                {"path": str(self.lead), "agents": [{"agentType": "codex"}]},
+            ]},
+            ("automations", "list"): {"automations": [
+                {"id": "hourly", "workspaceId": str(self.hourly), "agentId": "codex",
+                 "prompt": "orca-session-triage hourly"},
+            ]},
+        }
+        for workspace in (self.lead, self.hourly):
+            name = workspace.name
+            write_lines(self.codex_path(name),
+                        rollout("session_meta", ISSUED, cwd=str(workspace), id=name),
+                        tool_call(name, [{"id": "fixture", "question": name}]))
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(hourly_state.main([
+                "--state-file", str(self.state), "pending", "--asked-in", str(self.lead),
+                "--asked-in", str(self.hourly),
+            ]), 0)
+        self.assertEqual({question["question"] for question in json.loads(out.getvalue())["unrecorded_questions"]},
+                         {self.lead.name, self.hourly.name})
 
     def test_hourly_inherits_the_saved_codex_provider_for_answer_evidence(self) -> None:
         self.roles.write_text(json.dumps({"hourly": {"workspace": f"repo::{self.hourly}"}}))

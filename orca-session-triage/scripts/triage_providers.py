@@ -6,11 +6,13 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 import codex_inputs
 import orca_agent_status
 import scan_sessions
+import triage_roles
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,21 @@ def lead_source(orca: str, workspace: str, agent_id: str | None) -> tuple[Provid
     agents = {agent.get("agentType") for agent in row.get("agents") or []
               if agent.get("agentType") in PROVIDERS and not agent.get("restoredUnconfirmed")}
     return adapter(agent_id or (next(iter(agents)) if len(agents) == 1 else "claude")), row
+
+
+def provider_for_role(name: str, role: triage_roles.Role, orca: str) -> Provider | None:
+    from hourly_runtime import triage_automation
+
+    if role.agent_id:
+        return adapter(role.agent_id)
+    workspace = str(role.workspace)
+    try:
+        if name == "lead":
+            return lead_source(orca, workspace, None)[0]
+        agent_id = triage_automation(orca, workspace).get("agentId")
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError):
+        return None
+    return adapter(agent_id) if agent_id else None
 
 
 @dataclass(frozen=True)

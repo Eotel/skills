@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -68,13 +69,20 @@ def lane_prompts(ask: dict[str, Any], after: datetime, panes: dict[str, dict[str
     if not path:
         return set(), []
     targets = {target for target in (handles.get(pane) or handle or lane,) if target}
-    prompts = []
+    inputs = []
     for row in retro.transcript_rows(Path(path).expanduser()):
         if (not isinstance(row, dict) or not (at := scan_sessions.parse_time(row.get("timestamp")))
                 or at <= after - QUEUED_WITHIN):
             continue
         if prompt := user_prompt(row):
-            prompts.append((prompt, at.astimezone(timezone.utc)))
+            inputs.append(((prompt, at.astimezone(timezone.utc)), row["type"]))
+    represented = Counter(pair for pair, kind in inputs if kind == "event_msg")
+    prompts = []
+    for pair, kind in inputs:
+        if kind == "response_item" and represented[pair]:
+            represented[pair] -= 1
+        else:
+            prompts.append(pair)
     return targets, prompts
 
 

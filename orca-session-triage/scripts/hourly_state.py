@@ -1718,11 +1718,12 @@ def unrecorded_questions(data: dict, projects: Path, workspaces: list[Path]) -> 
     finding_in = list(dict.fromkeys([*workspaces, *(Path(item["asked_in"]) for item in records)]))
     inbox = inbox_entries()
     claims = inbox_read.read_claims(inbox_read.claims_path())
-    for role in triage_roles.load_roles().values():
-        if not role.agent_id or role.workspace not in finding_in:
+    orca = os.environ.get("ORCA_CLI_COMMAND", "orca")
+    for name, role in triage_roles.load_roles().items():
+        if role.workspace not in finding_in:
             continue
-        provider = triage_providers.adapter(role.agent_id)
-        if provider.input_history is None:
+        provider = triage_providers.provider_for_role(name, role, orca)
+        if provider is None or provider.input_history is None:
             continue
         for path in triage_providers.transcript_paths(provider, role.workspace, Path.home()):
             history = provider.input_history(path)
