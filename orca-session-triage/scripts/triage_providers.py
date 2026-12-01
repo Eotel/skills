@@ -162,7 +162,7 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
                       recorded: tuple[Path, ...] = ()) -> Session | None:
     from hourly_runtime import is_hourly_prompt, workspace_path
 
-    if run.get("status") == "skipped_precheck" or not (workspace := workspace_path(run.get("workspaceId"))):
+    if run.get("status") == "skipped_precheck":
         return None
     usage = run.get("usage") or {}
     identifier, agent_id = usage.get("providerSessionId"), usage.get("provider")
@@ -170,13 +170,14 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
         return None
     if pane and identifier and pane.id == identifier and agent_id in (None, pane.provider.agent_id):
         return pane
-    if not identifier and not isinstance(run.get("startedAt"), (int, float)):
+    workspace = workspace_path(run.get("workspaceId"))
+    if not identifier and (not workspace or not isinstance(run.get("startedAt"), (int, float))):
         return None
     choices: dict[Path, Session] = {}
     for provider in PROVIDERS.values():
         if agent_id and provider.agent_id != agent_id:
             continue
-        paths = list(provider.id_paths(identifier, home) if identifier else provider.paths(Path(workspace), home))
+        paths = list(provider.id_paths(identifier, home) if identifier else provider.paths(Path(workspace or ""), home))
         paths.extend(path for path in recorded if path.is_file()
                      and path.name.startswith("rollout-") == bool(provider.input_history))
         if pane and pane.provider == provider:
