@@ -109,6 +109,10 @@ class AdoptionSubmitTest(unittest.TestCase):
         [item] = ledger.project(ledger.all_rows(first_events, self.imports))
         self.assertEqual(item["proposal_id"], first["proposal_id"])
         self.assertCountEqual(item["evidence"], ["Claude transcript L12", "Codex rollout L43", "Another host, L24"])
+        [evidence] = item["supporting_events"]
+        [original] = ledger.read_rows(self.events)
+        for field in ("id", "source", "host", "ts", "evidence"):
+            self.assertEqual(evidence[field], original[field])
 
 
 if __name__ == "__main__":

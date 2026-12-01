@@ -173,6 +173,16 @@ class RetroTests(unittest.TestCase):
         self.assertEqual(events[2]["at"], "2026-10-26T01:11:00Z")
         self.assertIn("完了を確認", events[2]["text"])
 
+    def test_requested_codex_tool_result_lines_are_available_with_distinct_references(self) -> None:
+        rollout = self.home / "rollout.jsonl"
+        rows = [{"type": "response_item", "payload": {"type": kind, "output": output}}
+                for kind, output in (("function_call_output", "command failed"),
+                                     ("custom_tool_call_output", [{"type": "input_text", "text": "command failed"}]))]
+        rollout.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        selected = retro.evidence_page(rollout, "codex", lines=frozenset((1, 2)))
+        self.assertEqual([(row["line"], row["excerpt"]) for row in selected["rows"]],
+                         [(1, "command failed"), (2, "command failed")])
+
     def test_worker_merges_repeated_lesson_and_undo_changes_only_its_line(self) -> None:
         second = "5235d194-3941-4db2-82bb-cf2d7277c123"
         second_transcript = self.transcript.with_name(second + ".jsonl")

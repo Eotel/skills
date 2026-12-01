@@ -28,9 +28,12 @@ def visible_text(row: dict, provider: str) -> str:
             return ""
         return text_blocks((row.get("message") or {}).get("content"))
     payload = row.get("payload") or {}
-    if row.get("type") == "response_item" and payload.get("type") == "message":
-        if payload.get("role") in ("user", "assistant"):
+    if row.get("type") == "response_item":
+        kind = payload.get("type")
+        if kind == "message" and payload.get("role") in ("user", "assistant"):
             return text_blocks(payload.get("content"))
+        if kind in ("function_call_output", "custom_tool_call_output"):
+            return text_blocks(payload.get("output"))
     if row.get("type") == "event_msg":
         if payload.get("type") == "task_complete":
             return payload.get("last_agent_message") or ""
@@ -75,7 +78,7 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
             start = max(0, match.start() - 140) if match else 0
             excerpt = content[start:start + 500]
             key = hashlib.sha256(excerpt.encode()).hexdigest()[:24]
-            if key in seen:
+            if not lines and key in seen:
                 continue
             seen.add(key)
             rows.append({"line": number, "at": row.get("timestamp"), "excerpt": excerpt})

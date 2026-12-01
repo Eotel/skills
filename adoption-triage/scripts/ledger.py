@@ -86,7 +86,8 @@ def is_event(value: object) -> TypeGuard[Event]:
         return False
     if "submission_key" in value:
         key = value["submission_key"]
-        if (value["type"] != "proposal" or not isinstance(key, str) or len(key) > 160 or not SUBMISSION_KEY.fullmatch(key)
+        if (value["type"] != "proposal" or source is None or not isinstance(key, str)
+                or len(key) > 160 or not SUBMISSION_KEY.fullmatch(key)
                 or submission_id(key) != value["proposal_id"] or any(relation in value for relation in RELATIONS)):
             return False
     return value.get("target") is None or isinstance(value["target"], str)
@@ -199,8 +200,6 @@ def project(rows: list[Event]) -> list[Proposal]:
             if proposal_id in proposals:
                 current = proposals[proposal_id]
                 if row.get("submission_key") and row["submission_key"] == current.get("submission_key"):
-                    current["evidence"].extend(value for value in row.get("evidence", [])
-                                               if value not in current["evidence"])
                     continue
                 raise ValueError(f"duplicate proposal: {proposal_id}")
             proposals[proposal_id] = {**row, "status": "pending", "adopted_at": None,
@@ -222,7 +221,10 @@ def project(rows: list[Event]) -> list[Proposal]:
     for row in rows:
         proposal_id = row["proposal_id"]
         if row["type"] == "proposal":
-            continue
+            if row["id"] == proposals[proposal_id]["id"]:
+                continue
+            row = Event(type="evidence", id=row["id"], ts=row["ts"], host=row["host"],
+                        proposal_id=proposal_id, source=row["source"], evidence=row.get("evidence", []))
         if row["type"] == "evidence":
             if proposal_id not in proposals:
                 raise ValueError(f"evidence without proposal: {proposal_id}")
