@@ -10822,6 +10822,39 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual([request["source"]["url"] if request.get("source") else request["owner"]
                           for request in report["needs_owner"]], ["/w/done", "mbp16::/w/shell", url + "2"])
 
+    def test_issue_worker_checks_the_repository_qualified_attachment(self) -> None:
+        checkout = hourly_state.checkout_of({
+            "path": "/w/fork-app", "environment": "mac", "git": {"github": "fork/app"},
+            "linked_items": [
+                {"type": "issue", "number": 382, "url": "https://github.com/Acme/app/issues/382"},
+                {"type": "pr", "number": 42, "url": "https://github.com/ACME/app/pull/42"},
+            ],
+        })
+        self.assertTrue(checkout.works_on(hourly_state.Issue("acme/app", 382, "", "", frozenset(), ())))
+        self.assertTrue(checkout.works_on(hourly_state.Issue("acme/app", 41, "", "", frozenset({42}), ())))
+        self.assertFalse(checkout.works_on(hourly_state.Issue("fork/app", 41, "", "", frozenset({42}), ())))
+
+    def test_issue_links_are_unverified_when_the_first_timeline_page_is_incomplete(self) -> None:
+        url = "https://github.com/acme/app/issues/382"
+        with patch.object(hourly_state.scan_sessions, "graphql_repository", return_value={
+            "i382": {"url": url, "state": "OPEN",
+                     "timelineItems": {"nodes": [], "pageInfo": {"hasPreviousPage": True}}},
+        }):
+            self.assertNotIn(url, hourly_state.issue_open_prs("acme/app", [382]))
+
+    def test_unavailable_related_prs_leave_issue_intake_unverified(self) -> None:
+        (self.root / "issue-repos.json").write_text(json.dumps({"repos": ["acme/app"]}))
+        url = "https://github.com/acme/app/issues/"
+        issue = {**gh_issue(url, 382), "labels": [{"name": "needs-triage"}]}
+        with patch.object(hourly_state, "gh_open_issues", return_value=[issue]), patch.object(
+                hourly_state, "issue_open_prs", side_effect=ValueError("GitHub unavailable")):
+            intake = hourly_state.issue_intake(self.state, hourly_state.SavedScan([]))
+        data = {"requests": {}}
+        hourly_state.import_issues(data, intake)
+        source = hourly_state.owner_report(data, frozenset(), intake)["needs_owner"][0]["source"]
+        self.assertTrue(source["triage_prs_unverified"])
+        self.assertNotIn("triage_labels", source)
+
     def test_intake_marks_a_later_issue_for_lead_triage_when_it_has_no_owner_or_pr(self) -> None:
         (self.root / "issue-repos.json").write_text(json.dumps({"repos": ["Acme/app"]}))
         url = "https://github.com/acme/app/issues/"
@@ -11752,6 +11785,30 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_incomplete_pr_lookup_keeps_the_last_detected_issue_and_timestamp(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            previous = root / "first"
+            current = root / "second"
+            previous.mkdir()
+            current.mkdir()
+            document = "requests-needing-owner.json"
+            check = "requests-needing-owner"
+            first = {"url": "https://github.com/acme/app/issues/382", "triage_labels": ["needs-triage"],
+                     "triage_since": "2026-12-01T07:00:00+00:00"}
+            (previous / document).write_text(json.dumps({
+                "needs_owner": [{"id": "request", "source": first}], "closed_issues": [],
+            }))
+            path = current / document
+            path.write_text(json.dumps({"needs_owner": [{"id": "request", "source": {
+                "url": first["url"], "triage_prs_unverified": True,
+            }}], "closed_issues": []}))
+            hourly.compare_reads([{"name": check, "exit_code": 0, "result": str(path)}],
+                                 [(previous, {check: {"result": document}})])
+            source = json.loads(path.read_text())["needs_owner"][0]["source"]
+            self.assertEqual(source, {**first, "triage_prs_unverified": True})
+
     def test_hourly_output_caps_each_preview_and_entire_stdout_without_losing_json(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:

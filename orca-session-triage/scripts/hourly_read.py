@@ -278,9 +278,11 @@ def compare_reads(results: list[dict], history: list[tuple[Path, dict[str, dict]
             detected_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
             for row in document["needs_owner"]:
                 source = row.get("source") or {}
+                previous_row = previous.get(row["id"])
+                earlier = (previous_row.get("source") or {}) if isinstance(previous_row, dict) else {}
+                if source.get("triage_prs_unverified") and earlier.get("triage_labels"):
+                    source["triage_labels"] = earlier["triage_labels"]
                 if labels := source.get("triage_labels"):
-                    previous_row = previous.get(row["id"])
-                    earlier = (previous_row.get("source") or {}) if isinstance(previous_row, dict) else {}
                     same_case = earlier.get("triage_labels") == labels
                     source["triage_since"] = (earlier.get("triage_since") if same_case else None) or detected_at
             json_output.emit(document, path)
