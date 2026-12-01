@@ -1323,12 +1323,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(records, ensure_ascii=False))
             return 0
         if args.action in ("open-asks", "questions", "answered", "claim"):
+            orca = getattr(args, "orca", None) or os.environ.get("ORCA_CLI_COMMAND", "orca")
             if args.action != "claim":
-                answer_evidence.reconcile_provider_answers(inbox, answers_path())
+                answer_evidence.reconcile_provider_answers(inbox, answers_path(), orca)
             if args.action in ("open-asks", "questions"):
                 import lane_input
-                lane_input.reconcile_answers(inbox, answers_path(), getattr(args, "orca", None)
-                                             or os.environ.get("ORCA_CLI_COMMAND", "orca"))
+                lane_input.reconcile_answers(inbox, answers_path(), orca)
             entries = inbox_entries(inbox)
             answers = answer_records(answers_path())
             withdrawn = set(withdrawal_times(entries))

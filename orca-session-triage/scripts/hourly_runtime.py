@@ -36,6 +36,21 @@ def hourly_automations(orca: str) -> list[dict[str, Any]]:
             if is_hourly_prompt(automation.get("prompt") or "")]
 
 
+def triage_automation(orca: str, workspace: str) -> dict[str, Any]:
+    """The workspace's one scheduled triage automation; ValueError names the workspaces that have one instead."""
+    found = hourly_automations(orca)
+    here = os.path.realpath(workspace)
+    mine = [automation for automation in found if workspace_path(automation.get("workspaceId")) == here]
+    if len(mine) == 1:
+        return mine[0]
+    if mine:
+        raise ValueError(f"{len(mine)} scheduled triage automations run in {here}: "
+                         + ", ".join(str(automation.get("id")) for automation in mine))
+    elsewhere = sorted({workspace_path(automation.get("workspaceId")) or "-" for automation in found})
+    raise ValueError(f"no scheduled triage automation runs in {here}"
+                     + (f"; pass --workspace with one of: {', '.join(elsewhere)}" if elsewhere else ""))
+
+
 def existing_workspace_automations(orca: str, environment: str | None = None) -> dict[str, list[str]]:
     """Automation names by existing workspace, including disabled automations that still refer to it."""
     found: dict[str, list[str]] = {}

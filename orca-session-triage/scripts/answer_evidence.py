@@ -31,8 +31,10 @@ from operator import attrgetter, itemgetter
 import os
 from pathlib import Path
 import re
+import subprocess
 
 import ask_state
+import hourly_runtime
 import lead_decisions
 import inbox_read
 import retro
@@ -301,14 +303,33 @@ def input_reference(identifier: str, wording: str, entries: list[dict]) -> tuple
     return declared or named
 
 
+def input_providers(roles: dict[str, triage_roles.Role], claims: dict[str, inbox_read.Claim], orca: str,
+                    ) -> set[tuple[Path, triage_providers.Provider]]:
+    sources = set()
+    for name, role in roles.items():
+        workspace = str(role.workspace)
+        if not any(ask_state.same_workspace(claim.by, workspace) for claim in claims.values()):
+            continue
+        agent_id = role.agent_id
+        if name == "hourly" and agent_id is None:
+            try:
+                agent_id = hourly_runtime.triage_automation(orca, workspace).get("agentId")
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+                continue
+        if agent_id and (provider := triage_providers.adapter(agent_id)).input_history:
+            sources.add((role.workspace, provider))
+    return sources
+
+
 def provider_answers(entries: list[dict], claims: dict[str, inbox_read.Claim],
-                     recorded: dict[str, dict]) -> Iterator[InputAnswer]:
+                     recorded: dict[str, dict], *,
+                     sources: set[tuple[Path, triage_providers.Provider]] | None = None) -> Iterator[InputAnswer]:
     withdrawn = inbox_read.withdrawal_times(entries)
     pending = {ask.report["id"]: ask for ask in inbox_read.open_asks(entries, frozenset(recorded) | set(withdrawn))}
-    roles = {(role.workspace, role.agent_id) for role in triage_roles.load_roles().values() if role.agent_id}
-    for workspace, agent_id in roles:
-        read = (provider := triage_providers.adapter(agent_id)).input_history
-        if read is None or not any(ask_state.same_workspace(claim.by, str(workspace)) for claim in claims.values()):
+    if sources is None:
+        sources = input_providers(triage_roles.load_roles(), claims, os.environ.get("ORCA_CLI_COMMAND", "orca"))
+    for workspace, provider in sources:
+        if (read := provider.input_history) is None:
             continue
         for path in triage_providers.transcript_paths(provider, workspace, Path.home()):
             for call in read(path).calls.values():
@@ -337,19 +358,19 @@ def provider_answers(entries: list[dict], claims: dict[str, inbox_read.Claim],
                     yield InputAnswer(key, question.answered_at, question.answer, workspace, provider.session_id(path))
 
 
-def reconcile_provider_answers(inbox: Path, log: Path) -> None:
-    if not any(role.agent_id and triage_providers.adapter(role.agent_id).input_history
-               for role in triage_roles.load_roles().values()):
+def reconcile_provider_answers(inbox: Path, log: Path, orca: str) -> None:
+    if not (roles := triage_roles.load_roles()):
         return
     claims_path = inbox_read.claims_path()
-    if not inbox_read.read_claims(claims_path):
+    sources = input_providers(roles, inbox_read.read_claims(claims_path), orca)
+    if not sources:
         return
     with retro.locked(claims_path.with_name(claims_path.name + ".lock")):
         entries = inbox_read.inbox_entries(inbox)
         claims = inbox_read.read_claims(claims_path)
         recorded = inbox_read.answer_records(log)
         proofs: dict[str, list[InputAnswer]] = {}
-        for proof in provider_answers(entries, claims, recorded):
+        for proof in provider_answers(entries, claims, recorded, sources=sources):
             proofs.setdefault(proof.key, []).append(proof)
         for key, candidates in proofs.items():
             if len({proof.answer for proof in candidates}) != 1:

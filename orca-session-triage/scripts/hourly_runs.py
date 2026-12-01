@@ -176,27 +176,12 @@ def locate_selectors(orca: str, runs: list[Run], conversations: list[Conversatio
                              else "表示中" if question.header in visible else "消えた")
 
 
-def triage_automation(orca: str, workspace: str) -> dict[str, Any]:
-    """The workspace's one scheduled triage automation; ValueError names the workspaces that have one instead."""
-    found = hourly_runtime.hourly_automations(orca)
-    here = os.path.realpath(workspace)
-    mine = [automation for automation in found if hourly_runtime.workspace_path(automation.get("workspaceId")) == here]
-    if len(mine) == 1:
-        return mine[0]
-    if mine:
-        raise ValueError(f"{len(mine)} scheduled triage automations run in {here}: "
-                         + ", ".join(str(automation.get("id")) for automation in mine))
-    elsewhere = sorted({hourly_runtime.workspace_path(automation.get("workspaceId")) or "-" for automation in found})
-    raise ValueError(f"no scheduled triage automation runs in {here}"
-                     + (f"; pass --workspace with one of: {', '.join(elsewhere)}" if elsewhere else ""))
-
-
 def set_prompt(orca: str, workspace: str, path: Path) -> int:
     """Replace the triage automation's prompt with the file's text, then compare what Orca reads back."""
     prompt = path.read_text(encoding="utf-8").removesuffix("\n")
     if not hourly_runtime.is_hourly_prompt(prompt):
         raise ValueError(f"{path} must start with {hourly_runtime.HOURLY_PROMPT_TEXT!r} (optional leading slash)")
-    automation_id = str(triage_automation(orca, workspace)["id"])
+    automation_id = str(hourly_runtime.triage_automation(orca, workspace)["id"])
     hourly_runtime.orca_result(orca, "automations", "edit", automation_id, "--prompt", prompt)
     saved = next((str(automation.get("prompt") or "")
                   for automation in hourly_runtime.orca_result(orca, "automations", "list")["automations"]
@@ -211,7 +196,7 @@ def set_prompt(orca: str, workspace: str, path: Path) -> int:
 
 
 def automation_command(orca: str, workspace: str) -> list[str]:
-    automation = triage_automation(orca, workspace)
+    automation = hourly_runtime.triage_automation(orca, workspace)
     role = triage_roles.role_for("hourly", workspace)
     current = str(automation.get("agentId") or "claude")
     provider = triage_providers.adapter((role.agent_id if role else None) or current)
@@ -281,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.automation_command:
                 print(shlex.join(automation_command(args.orca, args.workspace)))
                 return 0
-            print(triage_automation(args.orca, args.workspace)["prompt"])
+            print(hourly_runtime.triage_automation(args.orca, args.workspace)["prompt"])
             return 0
         except subprocess.CalledProcessError as error:
             print(f"hourly runs: orca {' '.join(error.cmd[1:3])} failed: "

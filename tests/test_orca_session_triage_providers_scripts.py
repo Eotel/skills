@@ -216,6 +216,31 @@ class TriageProviderTests(unittest.TestCase):
         self.assertEqual(set(inbox_read.answer_records(self.answers)), {f"{ASK}:1", f"{ASK}:3"})
         self.assertEqual(self.cursor.read_text(), "0")
 
+    def test_hourly_inherits_the_saved_codex_provider_for_answer_evidence(self) -> None:
+        self.roles.write_text(json.dumps({"hourly": {"workspace": f"repo::{self.hourly}"}}))
+        self.pages = {
+            ("automations", "list"): {"automations": [
+                {"id": "other", "workspaceId": f"repo::{self.lead}", "agentId": "claude",
+                 "prompt": "/orca-session-triage hourly"},
+                {"id": "hourly", "workspaceId": f"repo::{self.hourly}", "agentId": "codex",
+                 "prompt": "orca-session-triage hourly"},
+            ]},
+            ("worktree", "ps"): {"worktrees": []},
+        }
+        write_lines(self.inbox, {"kind": "ask", "id": ASK, "ts": ISSUED, "worktree": "lane",
+                                "questions": [{"question": "First?"}, {"question": "Second?"}]})
+        key = f"{ASK}:2"
+        write_lines(self.claims, {"id": key, "by": str(self.hourly), "ts": CLAIMED})
+        write_lines(self.codex_path("hourly-session"),
+                    rollout("session_meta", ISSUED, cwd=str(self.hourly), id="hourly-session"),
+                    tool_call("call", [{"id": key, "question": "Second?"}]),
+                    tool_output("call", **{key: ["B"]}))
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(inbox_read.main(["open-asks", "--json"]), 0)
+        [pending] = json.loads(out.getvalue())
+        self.assertEqual([question["number"] for question in pending["open_questions"]], [1])
+        self.assertEqual(inbox_read.answer_records(self.answers)[key]["note"], "B")
+
     def test_cleanup_keeps_a_partial_codex_turn(self) -> None:
         self.configure("claude", "codex")
         transcript = self.codex_path("old-session")
@@ -255,7 +280,7 @@ class TriageProviderTests(unittest.TestCase):
             ]), 0)
         self.assertIn("unanswered conversation question", out.getvalue())
 
-    def test_lead_state_stops_showing_a_closed_async_selector(self) -> None:
+    def test_lead_state_tracks_an_async_selector_through_other_tools_until_stop(self) -> None:
         self.configure("codex", "claude")
         agent = {"agentType": "codex", "state": "working", "paneKey": "lead:leaf",
                  "toolName": "request_user_input_async"}
@@ -276,7 +301,14 @@ class TriageProviderTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(handoff.main(argv), 0)
         self.assertEqual(json.loads(out.getvalue())["pending_questions"][0]["id"], "call_async")
-        write_lines(transcript, started, call, rollout("event_msg", FINISHED, type="task_complete"))
+        command = rollout("response_item", ANSWERED, type="function_call", call_id="call_sleep",
+                          name="exec_command", arguments=json.dumps({"cmd": "sleep 30"}))
+        agent["toolName"] = "exec_command"
+        write_lines(transcript, started, call, command)
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(handoff.main(argv), 0)
+        self.assertEqual([call["id"] for call in json.loads(out.getvalue())["pending_questions"]], ["call_async"])
+        write_lines(transcript, started, call, command, rollout("event_msg", FINISHED, type="task_complete"))
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(handoff.main(argv), 0)
         state = json.loads(out.getvalue())

@@ -72,6 +72,7 @@ from typing import NamedTuple, Protocol, cast
 
 import answer_evidence
 import ask_state
+import codex_inputs
 from commitment_store import CommitmentWriteError
 import inbox_read
 import hourly_runtime
@@ -625,7 +626,7 @@ def input_lead(provider: triage_providers.Provider, row: dict, worktree: str,
             for call in history.calls.values():
                 missing = [question.view() for question in call.questions if not question.answered_at]
                 if (missing and is_current and pane_bound and call.id in history.active_calls
-                        and live[0].get("toolName") == call.tool):
+                        and (call.tool == codex_inputs.ASYNC_TOOL or live[0].get("toolName") == call.tool)):
                     pending.append({"id": call.id, "asked_at": call.at, "questions": missing})
                 for question in call.questions:
                     if ((at := scan_sessions.parse_time(question.answered_at)) is not None
