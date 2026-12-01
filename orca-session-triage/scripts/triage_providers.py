@@ -85,7 +85,11 @@ def codex_roots(home: Path) -> Iterator[Path]:
 def codex_paths(workspace: Path, home: Path, since: float | None) -> Iterator[Path]:
     for directory in codex_roots(home):
         for path in recent_transcripts(directory.rglob("rollout-*.jsonl"), since):
-            if isinstance(cwd := codex_meta(path).get("cwd"), str) and Path(cwd).resolve() == workspace:
+            try:
+                cwd = codex_meta(path).get("cwd")
+            except (OSError, UnicodeError):
+                continue
+            if isinstance(cwd, str) and Path(cwd).resolve() == workspace:
                 yield path
 
 
@@ -176,7 +180,10 @@ def pane_session(entry: dict[str, Any]) -> Session | None:
         agent_id = "codex" if transcript.name.startswith("rollout-") else "claude"
     if not (provider := PROVIDERS.get(agent_id)):
         return None
-    actual = provider.session_id(transcript)
+    try:
+        actual = provider.session_id(transcript)
+    except (OSError, UnicodeError):
+        return None
     identifier = identity.get("id") or actual
     if not identifier or (provider.input_history and actual != identifier):
         return None
@@ -202,7 +209,10 @@ def transcript_paths(provider: Provider, workspace: Path, home: Path) -> list[Pa
 def matches_run_prompt(provider: Provider, path: Path, started_at: int | float) -> bool:
     from hourly_runtime import is_hourly_prompt
 
-    text, timestamp = provider.first_prompt(path)
+    try:
+        text, timestamp = provider.first_prompt(path)
+    except (OSError, UnicodeError):
+        return False
     at = scan_sessions.parse_time(timestamp)
     return (at is not None and is_hourly_prompt(text)
             and -5000 <= at.timestamp() * 1000 - started_at <= 300000)
@@ -235,15 +245,20 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
             continue
         paths = list(provider.id_paths(identifier, home) if identifier else
                      provider.paths(Path(workspace or ""), home, since))
+        named = frozenset(paths) if identifier else frozenset()
         paths.extend(path for path in recorded if path.is_file()
                      and path.name.startswith("rollout-") == bool(provider.input_history))
         if pane and pane.provider == provider:
             paths.append(pane.path)
         for path in {path.resolve(): path for path in paths}.values():
-            if identifier:
-                matches = provider.session_id(path) == identifier
-            else:
-                matches = matches_run_prompt(provider, path, run["startedAt"])
-            if matches:
-                choices[path.resolve()] = Session(provider, provider.session_id(path), path)
+            try:
+                if identifier:
+                    matches = provider.session_id(path) == identifier
+                else:
+                    matches = matches_run_prompt(provider, path, run["startedAt"])
+                if matches:
+                    choices[path.resolve()] = Session(provider, provider.session_id(path), path)
+            except (OSError, UnicodeError):
+                if path in named:
+                    raise
     return next(iter(choices.values())) if len(choices) == 1 else None

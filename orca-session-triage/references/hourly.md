@@ -74,6 +74,11 @@ cursor at a time: a second one is refused while the first runs. The cursor is
 the lead's own, which `initialize` starts once (watch
 refuses a missing one, and refuses to run without `TRIAGE_READ_OFFSET`, so it
 never skips `info` on the scheduled run's cursor).
+When the lead's watch stops with unread asks, the hourly run may claim them.
+`claim --take-over` can also take an unread ask claimed by the lead for at
+least 15 minutes. Recent lead sends to an ask's source still block its claim.
+Confirm each recorded ID in the output before presenting a batch. Exit 2
+indicates a partial batch and exit 1 indicates that every claim was refused.
 It prints every new `ask` and `done`, whatever its source, as a summary line;
 each `info` the lead waits on, with why: from a lane held until the lead's release
 signal (`send --hold-until signal:<the lead's handle>`), or a lane's first report
@@ -99,10 +104,9 @@ only those proposals, with their decision times.
 Before either tab asks the user an inbox ask itself, it records that with
 `scripts/inbox_read.py claim <id>[:<n>],… --by <its worktree name>`.
 Claims use `~/.cache/orca-briefs/ask-claims.jsonl` through the same component,
-separately from answers. If another
-worktree already claims one of them, `claim` names that claim, writes nothing,
-and exits 1: do not ask it (`--take-over` only once that tab is known not to be
-asking). `open-asks`
+separately from answers. Ask only the IDs reported as recorded. Use
+`--take-over` once the previous claimant is known to have left the ask
+unpresented. `open-asks`
 then marks the ask 伺い中 with who and since when, the lead's `watch` prints the
 claim once and stops reminding of it, `questions` leaves the claimed questions
 out of its batch (listing them under `claimed`), and `stale-asks` names the
@@ -359,6 +363,9 @@ lead's transcripts holds outside queued input it was never given), `queued_input
 `terminals` (handles and `screen_tail`, an array of the screen's last lines,
 not a string);
 `--orca` selects its CLI.
+`lead-state --summary` displays the watch status and last notification exit
+recorded by the watcher, followed by one line per unanswered, answered, or
+unseen question with its ID.
 `lead-state --grep WORD [--since HH:MM|ISO]` adds `matches`: timestamped lead
 and user speech, AskUserQuestion calls, and text tool results containing the
 literal word, ignoring case. `--since` applies to the search; `user_messages`
@@ -687,7 +694,8 @@ installed skill:
   bypasses the precheck.
 - `scripts/hourly_runs.py --tail --questions` lists scheduled runs, precheck
   skips, pane, provider transcript, last utterance and each question's
-  received answer. It reports missing evidence as pending. `--prompt` and
+  received answer. Missing or unreadable transcripts are reported per run.
+  `--prompt` and
   `--set-prompt FILE` use the existing automation. Keep the
   `orca-session-triage hourly` prefix so the run and cursor tools can find it.
   The Claude prompt starts with a slash to activate the skill command.

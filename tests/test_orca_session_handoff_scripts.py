@@ -26,6 +26,14 @@ spec.loader.exec_module(lead_decisions)
 
 
 class HandoffTests(unittest.TestCase):
+    def test_send_refuses_fused_decision_keys_without_sending_or_recording(self) -> None:
+        self.inbox.touch()
+        result = self.run_tool("--since", "0", "--decision", "send:first send:second", "--force")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("zsh", result.stderr)
+        self.assertFalse(self.sent.exists())
+        self.assertFalse(self.handed_off.exists())
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "Application Support"

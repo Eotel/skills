@@ -394,6 +394,30 @@ def hold_rows(path: Path) -> list[dict]:
                     write(path)
                     self.assertEqual(path.read_bytes() if path.exists() else None, b"\n" if exists else None)
 
+    def test_presented_many_reports_the_board_db_in_db_only_mode(self) -> None:
+        self.install_component()
+        component = self.bin / "orca_board_commitments.py"
+        with component.open("a") as script:
+            script.write("""
+def mirrored(path: Path) -> bool:
+    return path == Path(os.environ["TRIAGE_HOURLY_STATE"])
+
+def current_mode() -> str:
+    return os.environ["COMMITMENT_TEST_MODE"]
+
+def board_path() -> Path:
+    return Path(os.environ["COMMITMENT_TEST_MIRROR"]).with_name("board.sqlite3")
+""")
+        state = self.root / "hourly-state.json"
+        batch = self.root / "batch.jsonl"
+        write_jsonl(batch, [{"key": "new", "since": "2026-12-01T00:00:00Z", "text": "紹介"}])
+        with patch.dict(os.environ, {"COMMITMENT_TEST_MODE": "db-only"}), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(hourly_state.main(["--state-file", str(state), "presented-many", "--file", str(batch)]), 0)
+        self.assertEqual(json.loads(out.getvalue())["saved_to"], str(self.root / "board.sqlite3"))
+        self.assertFalse(state.exists())
+        writes = [json.loads(line) for line in self.trace.read_text().splitlines() if '"writing"' in line]
+        self.assertEqual(json.loads(writes[0]["document"])["presented"]["new"]["text"], "紹介")
+
     def test_component_failure_exits_one_without_changing_decision_log(self) -> None:
         self.install_component()
         os.environ["COMMITMENT_TEST_MODE"] = "error"
@@ -8016,7 +8040,9 @@ class RmCheckTests(unittest.TestCase):
         git(copy, "add", rel)
         changed.write_text("unstaged edit\n")
         since = datetime.now(timezone.utc)
-        git(copy, "reset", "--soft", "origin/main")
+        after_scan = int(since.timestamp()) + 1
+        with patch.dict(os.environ, {"GIT_COMMITTER_DATE": f"{after_scan} +0000"}):
+            git(copy, "reset", "--soft", "origin/main")
 
         with patch.object(rmcheck, "processes_in", return_value=[]):
             code, result = self.run_main("--restore-nested", "local-deps/pushed", "--apply-restore-nested",
@@ -9212,8 +9238,12 @@ class HandoffProposalTests(unittest.TestCase):
         with patch("subprocess.run", side_effect=lambda args, **kwargs: subprocess.CompletedProcess(
                 args, 0, json.dumps({"result": replies[tuple(args[1:-1])]}))):
             code, shown, err = self.call("lead-state", "--orca", "fake-orca")
+            summary_code, summary, summary_error = self.call("lead-state", "--orca", "fake-orca", "--summary")
 
         self.assertEqual(code, 0, err)
+        self.assertEqual(summary_code, 0, summary_error)
+        self.assertIn("id=after | Merge? | Wait", summary)
+        self.assertNotIn("id=before", summary)
         result = json.loads(shown)
         self.assertEqual(result["final"], {"at": "2026-11-09T01:10:00Z", "text": "まとめました"})
         self.assertEqual(result["answered"], [{"id": "after", "asked_at": "2026-11-09T01:20:00Z",
@@ -9379,6 +9409,102 @@ class HandoffProposalTests(unittest.TestCase):
 
 
 class HourlyStateTests(unittest.TestCase):
+    def test_pending_summary_filters_each_kind_and_hides_withdrawals(self) -> None:
+        body = self.source("body.txt", "Question marker")
+        _, active = self.call("asked", "--row", "/w/lane", "--decision", "live", "--no-comment",
+                              "--final-message-file", body, "--question-file", body)
+        _, withdrawn = self.call("asked", "--row", "/w/other", "--decision", "old", "--no-comment",
+                                 "--final-message-file", body, "--question-file", body)
+        self.call("withdraw", "--id", withdrawn["id"], "--reason-file", body)
+        self.call("presented", "--key", "show", "--text-file", self.source("present.txt", "Presentation marker"),
+                  "--since", "2026-12-01T00:00:00Z")
+        self.call("user-wait", "--text-file", self.source("wait.txt", "Wait marker"), "--check-command", "false")
+        request = self.source("request.txt", "Request marker")
+        self.call("request-open", "--original-file", request, "--symptom-file", request)
+        self.call("leave", "--row", "/w/left", "--final-message-file", self.source("left.txt", "Left marker"))
+
+        for kind, marker in [("question", "Question"), ("presented", "Presentation"), ("user_wait", "Wait"),
+                             ("request", "Request"), ("left", "Left")]:
+            with self.subTest(kind=kind):
+                code, output, err = self.run_main("pending", "--summary", "--kind", kind)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(len(output.splitlines()), 1)
+                self.assertIn(f"{marker} marker", output)
+        _, output, _ = self.run_main("pending", "--summary")
+        self.assertIn(active["id"], output)
+        self.assertNotIn(withdrawn["id"], output)
+        _, output, _ = self.run_main("pending", "--summary", "--open-only")
+        self.assertIn(active["id"], output)
+        self.assertNotIn("Left marker", output)
+
+    def test_presented_many_checks_every_input_before_writing_and_reports_the_destination(self) -> None:
+        since = "2026-12-01T00:00:00Z"
+        _, initial = self.call("presented", "--key", "keep", "--since", since, "--text-file",
+                               self.source("body.txt", "Original text"))
+        self.assertEqual(initial["saved_to"], str(self.state.resolve()))
+        before = self.state.read_bytes()
+        code, _, error = self.run_main("presented", "--key", "a b", "--since", since, "--text-file",
+                                       str(self.root / "body.txt"))
+        self.assertEqual(code, 1)
+        self.assertIn("zsh", error)
+        valid = {"key": "keep", "since": since, "text": "Updated text"}
+        path = self.root / "batch.jsonl"
+        write_jsonl(path, [valid, {**valid, "key": "other key"}, {**valid, "since": "2026-12-01"}])
+        code, _, error = self.run_main("presented-many", "--file", str(path))
+        self.assertEqual(code, 1)
+        self.assertIn("line 2", error)
+        self.assertIn("line 3", error)
+        self.assertEqual(self.state.read_bytes(), before)
+        write_jsonl(path, [valid, {**valid, "key": "another", "owner": "/w/my worktree"}])
+        _, batch = self.call("presented-many", "--file", str(path))
+        self.assertEqual(batch["saved_to"], str(self.state.resolve()))
+        self.assertEqual([item["id"] for item in batch["items"]], ["keep", "another"])
+        self.assertEqual(self.call("get", "another")[1]["owner"], "/w/my worktree")
+        self.assertEqual(self.call("get", "keep")[1]["presented_at"], initial["presented_at"])
+
+    def test_stale_asks_shows_two_hour_spawn_answers_only_without_a_related_worktree(self) -> None:
+        now = datetime(2026, 12, 1, 6, tzinfo=timezone.utc)
+        saved = self.source("scan.json", json.dumps([
+            {"path": "/w/linked", "class": "finished", "git": {"github": "acme/app"}, "linked_issue": 3},
+            {"path": "/w/indirect", "class": "finished", "git": {"github": "acme/app"}, "pr": {"number": 5}},
+            {"path": "/w/backlog", "class": "finished", "linked_items": [{"url": "https://fixture.backlog.com/view/DEV-99"}]},
+        ]))
+        answers = self.root / "decisions.jsonl"
+        keys = ["spawn:acme/app#1", "spawn:acme/app#2", "spawn:acme/app#3", "spawn:acme/app#4",
+                "spawn:backlog:DEV-99", "merge:acme/app#6", "spawn:backlog:DEV-98"]
+        at = now - timedelta(hours=2)
+        ask_id = "fedcab98-1234-4321-4321-123456789abc"
+        bound_key = "spawn:acme/app#9"
+        handed = self.root / "handed-off.jsonl"
+        write_jsonl(handed, [{"decision": bound_key, "ask_id": ask_id,
+                              "handed_off_at": (at - timedelta(minutes=1)).isoformat()}])
+        write_jsonl(self.root / "inbox.jsonl", [{"id": ask_id, "kind": "ask", "text": "Start here?"}])
+        write_jsonl(self.root / "answers.jsonl", [{"id": ask_id, "how": "send", "note": "Start", "ts": at.isoformat()}])
+        covered_key = "spawn:acme/app#10"
+        state = hourly_state.read(self.state)
+        state["questions"]["answered-batch"] = {
+            "row": "/w/hourly", "decision": "assign-batch", "covers": [covered_key], "answer": "Start",
+            "asked_at": (at - timedelta(minutes=1)).isoformat(), "answered_at": at.isoformat(),
+        }
+        hourly_state.save(self.state, state)
+        write_jsonl(answers, [{"id": str(index), "decision": key, "answer": "Start",
+                               "decided_at": (at + timedelta(seconds=index == 1)).isoformat()}
+                              for index, key in enumerate(keys)])
+        lead = hourly_state.lead_decisions
+        pr_states = {4: lead.PrState("OPEN", None, type="issue", closing_prs=frozenset({5}))}
+        with patch.object(hourly_state, "datetime", wraps=datetime) as clock, \
+                patch.object(lead, "github_item_states", return_value=pr_states):
+            clock.now.return_value = now
+            args = ("stale-asks", "--from", saved, "--decisions-file", str(answers), "--handed-off-file", str(handed))
+            code, result = self.call(*args)
+            _, output, _ = self.run_main(*args, "--summary")
+        self.assertEqual(code, 0)
+        self.assertEqual([(item["id"], item["answered_at"], item["age_minutes"]) for item in result],
+                         [(keys[0], at.isoformat(), 120), (keys[-1], at.isoformat(), 120),
+                          (bound_key, at.isoformat(), 120), (covered_key, at.isoformat(), 120)])
+        self.assertIn("回答済み・作業場なし", output)
+        self.assertIn("age_minutes=120", output)
+
     def test_pending_ages_the_first_info_from_the_forwarded_to_terminal_and_workspace(self) -> None:
         self.state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
             "for_user": {"retention": {"owner": "/w/lane", "handle": "term_lane", "sent_at": "2026-11-25T10:00:00+09:00"}}}))
@@ -11588,6 +11714,62 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_hourly_output_caps_each_preview_and_entire_stdout_without_losing_json(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            long = "例" * 100 + "x" * 300
+
+            def run(args: list[str], *, stdout: TextIO, stderr: TextIO, text: bool,
+                    timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                name = Path(args[0]).stem
+                if name == "inbox_read" and args[1] == "read":
+                    stdout.write("NEXT_OFFSET=0\n")
+                elif name == "scan_sessions":
+                    stdout.write("[]")
+                    queue = path / "current/review-queue.json"
+                    queue.write_text('{"rows":[]}')
+                elif name == "hourly_state" and "stale-asks" in args:
+                    output = Path(args[args.index("--out") + 1])
+                    output.write_text(json.dumps([{"id": f"stale-{i}", "age_minutes": 1,
+                                                   "link": long} for i in range(15)]))
+                elif name == "hourly_read":
+                    stdout.write(json.dumps([{"url": f"pr-{i}", "draft": False, "stale": True, "worktrees": [],
+                                              "issues": [long]} for i in range(15)]))
+                elif name == "backlog-watch":
+                    stdout.writelines(f"返信 PREVIEW-{i} {long}\n" for i in range(15))
+                elif name == "asana99_status":
+                    Path(args[1]).write_text("[]")
+                elif "--out" in args:
+                    Path(args[args.index("--out") + 1]).write_text("[]")
+                elif name == "topic":
+                    stdout.writelines(f"  直す作業場: /w/{i}{long}\n" for i in range(60))
+                elif name == "hourly_state" and "requests-needing-owner" in args:
+                    stdout.write('{"needs_owner":[],"closed_issues":[]}')
+                else:
+                    stdout.write("[]")
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch("subprocess.run", side_effect=run), redirect_stdout(io.StringIO()) as out, \
+                    redirect_stderr(io.StringIO()) as err:
+                code = hourly.main(["--workspace", "/w/hourly", "--output-root", root])
+            self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+            output = out.getvalue()
+            self.assertLessEqual(len(output.encode()), 20_000)
+            self.assertIn("NEXT_OFFSET=0", output)
+            saved = path / "current"
+            self.assertIn(f"results: {saved.resolve() / 'results.json'}", output)
+            for name, artifact, prefix in [("stale-asks", "stale-asks.json", "id=stale-"),
+                                           ("pr-followups", "pr-followups.json", "  pr-"),
+                                           ("backlog-watch", "results.json", "  new: 返信 PREVIEW-")]:
+                with self.subTest(name=name):
+                    lines = [line for line in output.splitlines() if prefix in line]
+                    self.assertEqual(len(lines), 10)
+                    self.assertTrue(all(len(line) <= 200 for line in lines))
+                    self.assertIn(f"{name}: 5 行省略、10 行を短縮 | 全件 JSON {saved.resolve() / artifact}", output)
+            self.assertEqual(len(json.loads((saved / "stale-asks.json").read_text())), 15)
+            self.assertEqual(len(json.loads((saved / "pr-followups.json").read_text())), 15)
+
     def test_pr_followups_include_stale_drafts_and_fresh_prs_without_worktrees(self) -> None:
         hourly = load_script("hourly_read")
         now = datetime.now(timezone.utc)
@@ -12212,6 +12394,31 @@ def tool_result(content: str, result: dict) -> dict:
 
 
 class HourlyRunsTests(unittest.TestCase):
+    def test_tail_continues_past_missing_and_unreadable_histories_in_orca_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            profiles = home / "Library/Application Support/orca/claude-profiles"
+            first = profiles / "first/home/projects/-w-triage/first.jsonl"
+            second = profiles / "second/home/projects/-w-triage/second.jsonl"
+            broken = second.with_name("broken.jsonl")
+            write_jsonl(first, [user("first profile")])
+            write_jsonl(second, [user("second profile")])
+            broken.write_bytes(b"\xff")
+            runs = [{"status": "completed", "usage": {"providerSessionId": name},
+                     "workspaceId": "repo::/w/triage"}
+                    for name in ("first", "broken", "missing", "second")]
+            with patch.object(hourly_runtime, "scheduled_runs", return_value=runs), \
+                    patch.object(Path, "home", return_value=home), \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                self.assertEqual(hourly_runs.main(["--workspace", "/w/triage", "--tail", "--json"]), 0)
+                first_row, broken_row, missing_row, second_row = json.loads(out.getvalue())
+            self.assertEqual((first_row["transcript"], first_row["tail"]["text"]), (str(first), "first profile"))
+            self.assertEqual((second_row["transcript"], second_row["tail"]["text"]), (str(second), "second profile"))
+            self.assertIn("transcript", broken_row["transcript_error"])
+            self.assertEqual(missing_row["transcript_error"], "transcript なし")
+            self.assertIsNone(broken_row["tail"])
+            self.assertIsNone(missing_row["tail"])
+
     def test_unanswered_questions_report_which_headers_are_on_the_recorded_screen(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)
@@ -12395,6 +12602,59 @@ class InboxWatchServiceTests(unittest.TestCase):
 
 
 class InboxReadTests(unittest.TestCase):
+    def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            inbox, claims, state, cursor = (base / name for name in ("inbox", "claims", "state.json", "watch.offset"))
+            now = datetime.now(timezone.utc)
+            lead = "/w/lead"
+            ids = ["a" * 8, "b" * 8, "c" * 8]
+            entries: list[dict] = [{"id": ident, "kind": "ask", "worktree": f"lane-{index}"}
+                                   for index, ident in enumerate(ids)]
+            entries[0]["questions"] = [{"question": "First?"}, {"question": "Second?"}]
+            write_jsonl(inbox, entries)
+            write_jsonl(claims, [{"id": ident, "by": lead, "ts": (now - timedelta(minutes=age)).isoformat()}
+                                 for ident, age in zip(ids, (25, 5, 25), strict=True)])
+            state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
+                                         "lead": {"worktree": lead}}))
+            last_exit = (now - timedelta(minutes=30)).isoformat()
+            inbox_read.save_watch_state(cursor, set(), set(), set(), last_exit)
+
+            def details(*args: object, **kwargs: object) -> dict:
+                return {"api_error": None, "pending_questions": [], "queued_input": [], "terminals": [],
+                        "watch": inbox_read.watch_status(cursor), "unseen_asks": entries[:2]}
+
+            with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox), "TRIAGE_HOURLY_STATE": str(state),
+                                         "TRIAGE_ASK_CLAIMS": str(claims)}), \
+                    patch.object(handoff, "lead_details", side_effect=details), \
+                    patch.object(handoff, "last_sent_at", return_value=None), \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertIsNone(handoff.require_lead_stopped({"lane-0"}))
+                self.assertIsNotNone(handoff.require_lead_stopped({"lane-2"}))
+                permissions = inbox_read.claim_permissions(ids, entries, "/w/hourly")
+                self.assertEqual([permission.allowed for permission in permissions.values()], [True, True, False])
+                with cursor.with_name(cursor.name + ".lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(inbox_read.watch_status(cursor), {"active": True, "last_exit_at": last_exit})
+                    self.assertIsNotNone(handoff.require_lead_stopped({"lane-0"}))
+                    code = inbox_read.main(["claim", ",".join(ids), "--by", "/w/hourly", "--take-over"])
+                    part = ids[0] + ":1"
+                    self.assertEqual(inbox_read.main(["claim", part, "--by", "/w/hourly"]), 0)
+                    saved_claims = inbox_read.read_claims(claims)
+                    self.assertEqual(saved_claims[part].lead_takeover, lead)
+                    open_keys = frozenset((*ids, part, ids[0] + ":2"))
+                    inbox_read.check_claim_lead([ids[0], part], entries, "/w/hourly", claims=saved_claims,
+                                               open_keys=open_keys)
+                    with self.assertRaisesRegex(ValueError, ids[0]):
+                        inbox_read.check_claim_lead([ids[0]], entries, "/w/other", claims=saved_claims,
+                                                   open_keys=open_keys)
+            self.assertEqual(code, 2)
+            self.assertIn(f"claim 記録 {ids[0]}", out.getvalue())
+            self.assertIn("25 分経過", out.getvalue())
+            for ident in ids[1:]:
+                self.assertIn(f"claim 拒否 {ident}", err.getvalue())
+            self.assertEqual([inbox_read.read_claims(claims)[ident].by for ident in ids], ["/w/hourly", lead, lead])
+
     def test_read_displays_answer_times_in_jst_even_when_recorded_in_utc(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             inbox, answers = (Path(root) / name for name in ("inbox.jsonl", "answers.jsonl"))
@@ -12612,7 +12872,9 @@ class InboxReadTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(hourly_state.main(["--state-file", str(base / "state.json"), "stale-asks",
                         "--from", str(saved), "--orca", "test-orca", "--claude-projects", str(base / "projects"),
-                        "--decisions-file", str(base / "decisions.jsonl")]), 0)
+                        "--decisions-file", str(base / "decisions.jsonl"),
+                        "--handed-off-file", str(base / "handed-off.jsonl"),
+                        "--handoffs-dir", str(base / "handoffs")]), 0)
                 self.assertGreater(json.loads(out.getvalue())[0]["ask"]["claimed"]["inactive_minutes"], 15)
 
     def test_a_filtered_read_gives_no_offset_to_acknowledge(self) -> None:
