@@ -9,6 +9,7 @@ from typing import Any
 
 # The scheduled triage automation's prompt starts the hourly run; the tools find the automation by it.
 HOURLY_PROMPT = "/orca-session-triage hourly"
+HOURLY_PROMPT_TEXT = HOURLY_PROMPT.removeprefix("/")
 # What precheck.py prints when it skips a run because a scheduled turn of the workspace is still working.
 TURN_WORKING = re.compile(r"skip: a scheduled turn in .+ is working")
 STARTED = ("dispatched", "completed")
@@ -25,10 +26,29 @@ def workspace_path(workspace_id: str | None) -> str | None:
     return os.path.realpath(workspace_id.split("::", 1)[-1]) if workspace_id else None
 
 
+def is_hourly_prompt(text: str) -> bool:
+    return text.startswith((HOURLY_PROMPT, HOURLY_PROMPT_TEXT))
+
+
 def hourly_automations(orca: str) -> list[dict[str, Any]]:
     """Every automation of this Orca whose prompt starts the hourly triage run, in any workspace."""
     return [automation for automation in orca_result(orca, "automations", "list")["automations"]
-            if (automation.get("prompt") or "").startswith(HOURLY_PROMPT)]
+            if is_hourly_prompt(automation.get("prompt") or "")]
+
+
+def triage_automation(orca: str, workspace: str) -> dict[str, Any]:
+    """The workspace's one scheduled triage automation; ValueError names the workspaces that have one instead."""
+    found = hourly_automations(orca)
+    here = os.path.realpath(workspace)
+    mine = [automation for automation in found if workspace_path(automation.get("workspaceId")) == here]
+    if len(mine) == 1:
+        return mine[0]
+    if mine:
+        raise ValueError(f"{len(mine)} scheduled triage automations run in {here}: "
+                         + ", ".join(str(automation.get("id")) for automation in mine))
+    elsewhere = sorted({workspace_path(automation.get("workspaceId")) or "-" for automation in found})
+    raise ValueError(f"no scheduled triage automation runs in {here}"
+                     + (f"; pass --workspace with one of: {', '.join(elsewhere)}" if elsewhere else ""))
 
 
 def existing_workspace_automations(orca: str, environment: str | None = None) -> dict[str, list[str]]:
@@ -146,4 +166,12 @@ def later_run_note(run: dict[str, Any]) -> str:
 def current_pane(orca: str = "orca") -> bool:
     """Whether this process belongs to the latest started scheduled triage tab."""
     return cursor_owner(orca)[0]
+
+
+def own_run(orca: str) -> dict[str, Any] | None:
+    pane = os.environ.get("ORCA_PANE_KEY")
+    workspace = workspace_path(os.environ.get("ORCA_WORKTREE_ID") or os.environ.get("ORCA_WORKTREE_PATH"))
+    if not pane or not workspace:
+        return None
+    return next((run for run in scheduled_runs(orca, workspace) if run.get("terminalPaneKey") == pane), None)
 

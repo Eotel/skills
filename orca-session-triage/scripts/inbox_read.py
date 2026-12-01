@@ -511,8 +511,9 @@ HOURLY_ANSWER = "hourly_state.py answered"
 HOURLY_CORRECTION = "hourly_state.py corrected"
 LANE_ANSWER = "triage-notify --answered"
 TRANSCRIPT_ANSWER = "lane transcript"
+PROVIDER_ANSWER = "provider question"
 LANE_ANSWERS = frozenset((LANE_ANSWER, TRANSCRIPT_ANSWER))
-HOURLY_ANSWERS = frozenset((HOURLY_ANSWER, HOURLY_CORRECTION)) | LANE_ANSWERS
+HOURLY_ANSWERS = frozenset((HOURLY_ANSWER, HOURLY_CORRECTION, PROVIDER_ANSWER)) | LANE_ANSWERS
 SUBSTANTIVE_ANSWERS = DELIVERY_ANSWERS | HOURLY_ANSWERS
 
 
@@ -936,7 +937,8 @@ def ask_user_question(question: dict) -> dict:
 
 
 def question_batch(questions: list[PendingQuestion], after: str | None = None,
-                   order: list[str] | None = None, claims: dict[str, Claim] | None = None) -> dict:
+                   order: list[str] | None = None, claims: dict[str, Claim] | None = None,
+                   provider: str = "claude") -> dict:
     """The next questions after the id `after` in `order` (every structured question, answered or not, so
     a batch answered since it was printed still pages on), with where each came from and what is left.
     A question another worktree claimed is left out and listed under `claimed`."""
@@ -953,8 +955,12 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
         questions = [question for question in questions if place.get(question.id, -1) > place[after]]
     batch = questions[:QUESTIONS_PER_BATCH]
     left = len(questions) - len(batch)
+    shown = [ask_user_question(question.question) for question in batch]
+    from triage_providers import adapter
+    if format_question := adapter(provider).format_question:
+        shown = [format_question(question.id, prompt) for question, prompt in zip(batch, shown)]
     return {
-        "questions": [ask_user_question(question.question) for question in batch],
+        "questions": shown,
         "items": [{"id": question.id, "source": source_of(question.report), "host": question.report.get("host") or "",
                    "handle": question.report.get("handle") or "", "ts": question.report.get("ts") or "",
                    "issue": question.question.get("issue") or ""} for question in batch],
@@ -1266,6 +1272,9 @@ def main(argv: list[str] | None = None) -> int:
                           "AskUserQuestion, `items` naming each one's id and source, `remaining`, and "
                           "`next_after` for the following batch")
     questions.add_argument("--after", metavar="ID", help="start after this question id (a batch's next_after)")
+    from triage_providers import PROVIDERS
+    questions.add_argument("--provider", choices=PROVIDERS, default="claude",
+                           help="format the batch for the provider's native input tool")
     ack = actions.add_parser("ack", help="acknowledge the byte position printed by an unfiltered read")
     ack.add_argument("position", type=int)
     actions.add_parser("initialize", help="set a new cursor at the current complete end")
@@ -1314,10 +1323,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(records, ensure_ascii=False))
             return 0
         if args.action in ("open-asks", "questions", "answered", "claim"):
+            orca = getattr(args, "orca", None) or os.environ.get("ORCA_CLI_COMMAND", "orca")
+            if args.action != "claim":
+                answer_evidence.reconcile_provider_answers(inbox, answers_path(), orca)
             if args.action in ("open-asks", "questions"):
                 import lane_input
-                lane_input.reconcile_answers(inbox, answers_path(), getattr(args, "orca", None)
-                                             or os.environ.get("ORCA_CLI_COMMAND", "orca"))
+                lane_input.reconcile_answers(inbox, answers_path(), orca)
             entries = inbox_entries(inbox)
             answers = answer_records(answers_path())
             withdrawn = set(withdrawal_times(entries))
@@ -1383,7 +1394,7 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
             elif args.action == "questions":
                 order = [question.id for question in pending_questions(open_asks(entries, frozenset()))]
-                print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims),
+                print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims, args.provider),
                                  ensure_ascii=False, indent=2))
             elif args.json or args.out:
                 claims = checked_claims(claims, now, args.orca, args.claude_projects)

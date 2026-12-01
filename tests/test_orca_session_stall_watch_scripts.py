@@ -92,6 +92,63 @@ class FakeProbe:
         return self.reachable
 
 
+class CompletedCodexWorkTests(unittest.TestCase):
+    def test_latest_ordinary_turn_requires_a_same_lane_completion_receipt(self) -> None:
+        started, ended = "2026-11-16T10:04:00+09:00", "2026-11-16T10:19:00+09:00"
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / "rollout.jsonl"
+            events = [
+                {"type": "session_meta", "payload": {"cwd": "/w/app/lane", "source": "cli", "originator": "codex-tui"}},
+                {"type": "event_msg", "timestamp": started,
+                 "payload": {"type": "task_started", "turn_id": "implementation"}},
+                {"type": "event_msg", "timestamp": ended,
+                 "payload": {"type": "task_complete", "turn_id": "implementation", "last_agent_message": "Tested."}},
+            ]
+            rollout.write_text("".join(json.dumps(event) + "\n" for event in events))
+            _, summary = stall.scan.summarize_rollout(rollout)
+            lane = row("lane", codex=[summary], agents=[{"type": "codex", "state": "done"}],
+                       terminals=[{"handle": "term_lane"}],
+                       git={"branch": "fix", "github": "org/app", "tracked_dirty": 2})
+            previous = report("spec", "done", "2026-11-16T09:25:00+09:00")
+            info_only = report("info", "info", "2026-11-16T10:18:30+09:00")
+            other_repo = stall.Report("other", "done", at(ended), "完了", "", repo="other")
+            records = stall.Records(reports_by_worktree={"lane": (previous, info_only, other_repo)})
+            [signal] = stall.judge(lane, None, records, NOW, FakeProbe(), live=False)
+            self.assertEqual(signal.signal, "work_report_missing")
+            self.assertIn("implementation", signal.fingerprint)
+            self.assertIn("PR", signal.reason)
+            on_hold = replace(records, held_handles=frozenset({"term_lane"}))
+            self.assertEqual(stall.judge(lane, None, on_hold, NOW, FakeProbe(), live=False), [])
+            done = stall.Report("implementation", "done", at(ended), "実装と確認が完了", "", repo="app")
+            recorded = replace(records, reports_by_worktree={"lane": (previous, info_only, done)})
+            self.assertEqual(stall.judge(lane, None, recorded, NOW, FakeProbe(), live=False), [])
+
+            events.append({"type": "event_msg", "timestamp": "2026-11-16T10:35:00+09:00",
+                           "payload": {"type": "task_started", "turn_id": "followup"}})
+            rollout.write_text("".join(json.dumps(event) + "\n" for event in events))
+            _, resumed = stall.scan.summarize_rollout(rollout)
+            self.assertEqual(stall.judge({**lane, "codex": [resumed]}, None, records, NOW, FakeProbe(), live=False), [])
+
+    def test_done_without_pr_is_valid_only_when_pr_is_not_requested(self) -> None:
+        started, ended = "2026-11-16T10:04:00+09:00", "2026-11-16T10:19:00+09:00"
+        session = {"interactive_tui": True, "turn_started_at": started,
+                   "completed_turn": {"turn_id": "fix", "started_at": started, "completed_at": ended},
+                   "last_user": "現在のブランチへのコミットまで実施し、証跡を報告してください。"}
+        lane = row("lane", codex=[session],
+                   git={"branch": "fix", "github": "org/app", "tracked_dirty": 0, "head_at": ended})
+        text = "コミットを作成しました。\n- 継続 org/app#71（PR 作成と統合）"
+        done = stall.Report("commit", "done", at(ended), text, "", repo="app")
+        records = stall.Records(reports_by_worktree={"lane": (done,)})
+        self.assertEqual(stall.judge(lane, None, records, NOW, FakeProbe(), live=False), [])
+
+        session["last_user"] = "修正し、PRを作成してください。"
+        [signal] = stall.judge(lane, None, records, NOW, FakeProbe(), live=False)
+        self.assertIn("依頼された PR", signal.reason)
+        pr_report = replace(done, text="PR を作成しました。 https://github.com/org/app/pull/2")
+        reported = replace(records, reports_by_worktree={"lane": (pr_report,)})
+        self.assertEqual(stall.judge(lane, None, reported, NOW, FakeProbe(), live=False), [])
+
+
 LOOP = ("/bin/zsh -c until s=$(gh pr checks 3690 --json name,bucket | grep -v '^\\[') && [ -z \"$s\" ]; "
         "do sleep 30; done")
 

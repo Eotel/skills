@@ -61,6 +61,8 @@ resolution on older Windows Python versions without following symlinks.
 - `diagnosing-bugs`: reproduce and repair hard bugs and performance regressions.
   Eotel maintains the MIT-licensed copy from mattpocock/skills.
 - `django`: refactor Django ORM/query boundaries and DRF-owned policies.
+- `go`: use `$go ISSUE-URL` in Codex or `/go ISSUE-URL` in Claude Code to
+  assign work from triage-lead. Add any limits after the URL.
 - `markdown-lint-setup`: configure remark and textlint for repository Markdown.
 - `natural-japanese`: write and revise human-facing Japanese in the reader's terms;
   flag expressions for contextual review with a Python scanner.

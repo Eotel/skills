@@ -1,6 +1,6 @@
 # Hourly run
 
-An Orca automation starts `/orca-session-triage hourly` every hour in the
+An Orca automation starts hourly triage every hour in the
 triage workspace. The automation's session leads triage unless another tab is
 explicitly appointed lead. The unfiltered
 `watch-inbox` runs as a macOS user service outside Orca tabs; owning a watch no
@@ -107,7 +107,7 @@ then marks the ask 伺い中 with who and since when, the lead's `watch` prints 
 claim once and stops reminding of it, `questions` leaves the claimed questions
 out of its batch (listing them under `claimed`), and `stale-asks` names the
 claim on the ask, so the other tab does not ask it again. `open-asks` and
-`stale-asks` read that owner's current lead-state: with no unanswered AskUserQuestion
+`stale-asks` read that owner's current lead-state: with no unanswered provider question
 and a turn that ended over fifteen minutes ago, they show
 「伺っていない（claim のみ、N 分）」. Inspect that state before taking over.
 Asks from before the record began stay open until the lead marks
@@ -609,41 +609,97 @@ that permission was never requested, run
 `open -a /opt/zerobrew/opt/terminal-notifier/terminal-notifier.app --args -message test`
 once and allow notifications; a request from a terminal tab is refused.
 
+## 毎時の確認
+
+1. `inbox_read.py open-asks --json`、`lead_decisions.py unanswered`、
+   `hourly_state.py pending` を実行する。指揮の最新の質問と未処理の
+   引き継ぎも照合する。受信箱の既読位置にかかわらず確認する。
+2. `backlog-watch` を毎回一度実行し、「こちらの番」と「返信後も自分が担当」を
+   Backlog の最新コメント、担当、関連 PR と作業場に照らす。Orca と GitHub
+   の状況を確認し、`asana-pr-review` で Asana「99 PRレビュー」の
+   未完了タスクを GitHub の状態と同期する。レビュー依頼、merge 後の
+   残存指摘、承認済みの未 merge を確認する。
+3. 運用担当者へ未提示、提示済み・未回答、回答後も次の作業が停滞している
+   依頼を確認する。最新の回答、決定、実際の着手で解消した項目を除き、
+   元の質問 ID、決定キー、依頼 ID を再利用する。
+4. 未解消分は定時の報告で運用担当者に直接提示する。未提示の項目を先にし、
+   課題リンク、停滞内容、最終更新と経過時間、必要な回答または次の作業、
+   担当を記載する。長い一覧は5件ずつに分ける。提示済みの項目は一覧に残し、
+   新しく判断が必要な項目だけ推奨と理由を添えて質問する。
+5. 同じ一覧と対応内容を `triage-notify --kind info` で指揮へ通知し、
+   回答の原文と日時を記録して担当へ渡す。下書きの依頼と投稿の許可は個別に
+   確認する。Backlog への投稿や担当変更、merge、本番反映には個別の許可を使う。
+
+顧客の最新依頼ごとに、依頼に対応する Backlog の返信コメントを確認する。
+未返信の依頼は毎時の冒頭で「この課題にどう回答するか」として提示する。
+事実を確認できたら回答案を、確認待ちなら理由、次の担当、途中報告案を提示する。
+実際の返信コメントか、その依頼に対する運用担当者の明示的な除外
+（「こちらで返信する」「返信不要」など）を確認するまで、同じ判断依頼 ID を
+毎回掲載する。既読、担当設定、下書き、指揮への引き継ぎ、将来の期限、
+依存タスクや本番確認の待機中も掲載する。新たな顧客依頼は別途判定する。
+
+指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask`
+で引き継ぐ。 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
+API エラーを確認し、指揮が停止中なら定時のタブから担当へ直接送信できる。
+その場合は同じ内容を `triage-notify --kind info` で指揮に通知する。
+受信箱は定時用カーソルで参照する。定時タブの入力通知はタブ外の watch サービスを使う。
+
 ## The automation
 
-```sh
-orca automations create --name "session triage" --trigger hourly \
-  --prompt "/orca-session-triage hourly 報告と質問は日本語で" --provider claude \
-  --workspace "id:<repoId>::<triage workspace path>" --fresh-session \
-  --precheck "~/.claude/skills/orca-session-triage/scripts/precheck.py --workspace <triage workspace path>" \
-  --json
+Keep the existing automation in its current workspace. To set providers and
+models independently, choose a local roles file and set `ORCA_TRIAGE_ROLES`
+to its absolute path. Each role accepts the existing workspace path or Orca
+workspace ID and its Orca `agentId` and `model`. An omitted lead uses the
+existing `hourly_state.py appoint-lead` setting. An omitted hourly provider or
+model uses the existing automation's selection.
+
+```json
+{
+  "lead": {"workspace": "/workspaces/triage-lead", "agentId": "codex"},
+  "hourly": {"workspace": "/workspaces/triage-hourly", "agentId": "claude"}
+}
 ```
 
-- An existing workspace with `--fresh-session` gets a new tab and session on
-  each allowed run, without making a new worktree.
-- `scripts/precheck.py` skips while a scheduled turn is still dispatched and
-  working, or its completed turn still owns a background job. A later human
-  turn in that tab does not hold the next run.
-  `~/.claude/skills/orca-session-triage/scripts/hourly_runs.py` lists
-  the workspace's scheduled runs, newest first: scheduled and start time,
-  status, the precheck's reason for a skipped run, the tab pane, and the
-  Claude transcript (`--json` for a list). `--tail` adds each run's last
-  utterance and whether an AskUserQuestion still has no result; `--questions`
-  adds each AskUserQuestion with its answer and times, so a run cut short
-  leaves its answers to the next. Read runs and their transcripts
-  through it rather than from the automation's JSON or a shell loop over
-  transcript paths, which contain spaces. A manual `orca automations run`
-  does not run the precheck.
-- To change the scheduled prompt, print it with `hourly_runs.py --workspace
-  <triage workspace path> --prompt > FILE`, edit FILE, and replace it with
-  `hourly_runs.py --workspace <triage workspace path> --set-prompt FILE`. It
-  replaces the prompt with the file's whole text (less its final newline),
-  reads it back, and exits 1 printing the difference when Orca keeps another.
-  The text must start with `/orca-session-triage hourly`, by which the tools
-  find the automation. Outside the triage workspace, a missing automation names
-  the workspaces that have one.
-- Orca runs the precheck through `/bin/sh` with the login `PATH`, but in the
-  repo's main checkout rather than the workspace, so the command names the
-  workspace.
-- The precheck reads this Mac's worktrees only, so keep the triage workspace
-  on the local host.
+Use model IDs from Orca's launch choices. Include `"model"` in either or both
+roles when choosing a specific model. Run these scripts by path from the
+installed skill:
+
+- `scripts/handoff.py lead-command` prints the lead's Orca launch command.
+  Use it when starting a new lead with the configured choices. For a Codex
+  lead receiving Harness inbox notifications, launch in an Orca terminal
+  with `--surface terminal` so the notifier can verify the input receipt.
+- `scripts/hourly_runs.py --automation-command` prints an `orca automations
+  edit` command with the existing ID, shared hourly prompt and installed
+  precheck. Without an hourly workspace in the roles file, pass `--workspace`.
+  Review the generated prompt against `hourly_runs.py --prompt` before
+  executing the edit. Keep any workspace-specific instructions you still need.
+- Orca runs the precheck through `/bin/sh` with the login `PATH` in the repo's
+  main checkout. The generated command passes the actual existing workspace.
+  The precheck skips a working scheduled turn or one with a background job.
+  A waiting question may remain open across runs. A manual automation run
+  bypasses the precheck.
+- `scripts/hourly_runs.py --tail --questions` lists scheduled runs, precheck
+  skips, pane, provider transcript, last utterance and each question's
+  received answer. It reports missing evidence as pending. `--prompt` and
+  `--set-prompt FILE` use the existing automation. Keep the
+  `orca-session-triage hourly` prefix so the run and cursor tools can find it.
+  The Claude prompt starts with a slash to activate the skill command.
+
+### Asking from Codex
+
+Set `ORCA_TRIAGE_ROLES` for the lead and hourly script invocations. Use
+`inbox_read.py questions --provider codex` to build the Codex async input
+batch. Claim the selected `items[].id` with `inbox_read.py claim` in the
+current role's workspace before asking. Pass the supplied titles and
+options to Codex's native input tool. For the synchronous tool use the
+corresponding `items[].id` as the tool question ID and keep the same
+`[ask <id>:<n>]` suffix in its question text. A question for an unstructured
+ask uses `[ask <id>]`.
+Recheck the claim and original question while preparing a follow-up.
+
+Run `inbox_read.py open-asks` after input. It reconciles formal Codex input
+for questions claimed by the configured workspace. It records each confirmed
+answer under the original ask ID and number. A missing, skipped or unreceived
+answer keeps its question open. Relay confirmed answers through the existing
+`send --ask <id>:<n>` path. With Claude, use the existing AskUserQuestion
+and hook workflow.

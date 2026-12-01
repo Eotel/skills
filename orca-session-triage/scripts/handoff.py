@@ -72,6 +72,7 @@ from typing import NamedTuple, Protocol, cast
 
 import answer_evidence
 import ask_state
+import codex_inputs
 from commitment_store import CommitmentWriteError
 import inbox_read
 import hourly_runtime
@@ -79,6 +80,8 @@ import hourly_state
 import json_output
 import lead_decisions
 import scan_sessions
+import triage_providers
+import triage_roles
 import timeline
 
 NOTIFY = "~/.local/share/eotel-harness/current/bin/triage-notify"
@@ -368,8 +371,14 @@ def lead_transcripts(projects: Path, worktree: str, claude: dict | None) -> list
                                *answer_evidence.transcripts_of(projects, [Path(worktree)])]))
 
 
-def lead_unseen_asks(projects: Path, worktree: str) -> list[dict]:
+def lead_unseen_asks(projects: Path, worktree: str, orca: str | None = None) -> list[dict]:
     """unseen_asks against the lead's own newest message."""
+    if (role := triage_roles.role_for("lead", worktree)) and role.agent_id != "claude":
+        provider, row = triage_providers.lead_source(orca or os.environ.get("ORCA_CLI_COMMAND", "orca"),
+                                                    worktree, role.agent_id)
+        if provider.input_history:
+            details, _ = input_lead(provider, row, worktree, None)
+            return details["unseen_asks"]
     claude = lead_claude(projects, worktree)
     if claude is None:
         return []
@@ -383,7 +392,18 @@ def unseen_lines(asks: list[dict]) -> str:
         for item in asks)
 
 
-def lead_state(projects: Path, worktree: str) -> str:
+def lead_state(projects: Path, worktree: str, orca: str | None = None) -> str:
+    if (role := triage_roles.role_for("lead", worktree)) and role.agent_id != "claude":
+        provider, row = triage_providers.lead_source(orca or os.environ.get("ORCA_CLI_COMMAND", "orca"),
+                                                    worktree, role.agent_id)
+        if provider.input_history:
+            details, _ = input_lead(provider, row, worktree, last_sent_at(HANDOFFS))
+            final = cast(dict, details["final"])
+            pending = cast(list[dict], details["pending_questions"])
+            said = " ".join((final.get("text") or "").split())
+            return (f"指揮の今（{Path(worktree).name}）: 未回答の質問 {sum(len(call['questions']) for call in pending)} 件。"
+                    + (f"最後の発言 {final['at']}: {said[:200]}" if said else "最後の発言なし")
+                    + unseen_lines(cast(list[dict], details["unseen_asks"])))
     claude = lead_claude(projects, worktree)
     name = Path(worktree).name
     if claude is None:
@@ -407,7 +427,8 @@ def lead_state(projects: Path, worktree: str) -> str:
             + latest
             + "".join(f"\n未配信の指示（{item['enqueued_at'] or '-'}、{item['minutes']} 分経過）: {item['text']}"
                       for item in queued if not item.get("handled_at"))
-            + unseen_lines(lead_unseen_asks(projects, worktree)))
+            + unseen_lines(unseen_asks(lead_transcripts(projects, worktree, claude), scan_sessions.parse_time(
+                last_said(scan_sessions.load_jsonl(transcript))["at"]))))
 
 
 def last_said(entries: list[dict]) -> dict[str, str | None]:
@@ -573,14 +594,58 @@ def transcript_questions(entries: list[dict]) -> list[dict]:
     return list(questions.values())
 
 
+def codex_final(events: list[dict]) -> dict[str, str | None]:
+    return next(({"at": event["at"], "text": event["text"]} for event in reversed(events)
+                 if event["kind"] == "assistant"), {"at": None, "text": None})
+
+
+def input_lead(provider: triage_providers.Provider, row: dict, worktree: str,
+               since: datetime | None) -> tuple[dict, list[dict]]:
+    workspace = Path(worktree).resolve()
+    sessions = triage_providers.agent_sessions(workspace)
+    live = [agent for agent in row.get("agents") or [] if agent.get("agentType") == provider.agent_id
+            and not agent.get("restoredUnconfirmed") and agent.get("state") in ("working", "waiting")]
+    paths = triage_providers.transcript_paths(provider, workspace, Path.home())
+    current = None
+    pane_bound = False
+    if len(live) == 1 and (session := sessions.get(live[0].get("paneKey"))) and session.provider == provider:
+        current = session.path
+        pane_bound = True
+    elif len(live) <= 1 and paths and (not live or len(paths) == 1):
+        current = max(paths, key=lambda path: path.stat().st_mtime_ns)
+    events: list[dict] = []
+    final: dict[str, str | None] = {"at": None, "text": None}
+    pending = []
+    answered = []
+    if read := provider.input_history:
+        for path in paths:
+            history = read(path)
+            is_current = current is not None and path.resolve() == current.resolve()
+            if is_current:
+                events, final = history.events, codex_final(history.events)
+            for call in history.calls.values():
+                missing = [question.view() for question in call.questions if not question.answered_at]
+                if (missing and is_current and pane_bound and call.id in history.active_calls
+                        and (call.tool == codex_inputs.ASYNC_TOOL or live[0].get("toolName") == call.tool)):
+                    pending.append({"id": call.id, "asked_at": call.at, "questions": missing})
+                for question in call.questions:
+                    if ((at := scan_sessions.parse_time(question.answered_at)) is not None
+                            and (since is None or at >= since)):
+                        answered.append((at, {"id": call.id, "question_id": question.id, "asked_at": call.at,
+                                              "answered_at": question.answered_at,
+                                              "answers": {question.wording: question.answer}, "notes": {}}))
+    return {"final": final, "transcript": str(current) if current else None,
+            "pending_questions": pending, "answered": [item for _, item in sorted(answered, key=lambda value: value[0])],
+            "rejected": [], "queued_input": [], "unseen_asks": unseen_asks(paths, scan_sessions.parse_time(final["at"])),
+            "api_error": scan_sessions.summarize_rollout(current)[1].get("api_error") if current else None}, events
+
+
 def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
                  state: dict | None = None, grep: str | None = None, since: datetime | None = None) -> dict[str, object]:
     """The lead's Orca state, newest transcript, unanswered questions, questions closed unanswered since the
     newest handoff kept in `handoffs`, and rendered tab tails."""
-    page = scan_sessions.orca_payload(orca, ["worktree", "ps"])
-    row = next((row for row in page["worktrees"] if Path(row["path"]) == Path(worktree)), None)
-    if row is None:
-        raise LookupError(f"lead worktree is missing from Orca: {worktree}")
+    role = triage_roles.role_for("lead", worktree)
+    provider, row = triage_providers.lead_source(orca, worktree, role.agent_id if role else None)
     terminals = scan_sessions.orca_payload(orca, ["terminal", "list"])["terminals"]
     tabs = []
     screens: scan_sessions.Screens = {}
@@ -591,6 +656,23 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
         screen = result.get("terminal") or result
         screens[(None, term["handle"])] = screen
         tabs.append({"handle": term["handle"], "screen_tail": scan_sessions.screen_tail(screen)})
+    handoff_since = last_sent_at(handoffs)
+    agents = [{"type": agent.get("agentType"), "state": agent.get("state"),
+               "state_started_at": scan_sessions.iso_time(agent.get("stateStartedAt")),
+               "stopped_at": scan_sessions.iso_time(agent.get("stateStartedAt"))
+               if agent.get("state") in ("done", "waiting") else None,
+               "main_agent": agent.get("mainAgent")} for agent in row.get("agents") or []
+              if not role or not role.agent_id or agent.get("agentType") == provider.agent_id]
+    if provider.input_history:
+        result, events = input_lead(provider, row, worktree, handoff_since)
+        result.update(worktree=worktree, agents=agents, terminals=tabs,
+                      user_messages=[{"at": event["at"], "text": event["text"]} for event in events
+                                     if event["kind"] == "user" and (handoff_since is None
+                                         or (at := scan_sessions.parse_time(event["at"])) is not None and at >= handoff_since)])
+        if grep is not None:
+            result["matches"] = [event for event in events if grep.casefold() in event["text"].casefold()
+                                 and (since is None or (at := scan_sessions.parse_time(event["at"])) is not None and at >= since)]
+        return result
     claude = lead_claude(projects, worktree)
     resumed = scan_sessions.resumed_after_error({"claude": claude, "codex": []},
                                                scan_sessions.agent_screens(terminals, screens, None, "claude"))
@@ -613,16 +695,10 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
         questions = transcript_questions(entries)
         queued = queued_instructions(transcript)
     transcripts = lead_transcripts(projects, worktree, claude)
-    handoff_since = last_sent_at(handoffs)
     rejected = answer_evidence.rejected_questions(transcripts, handoff_since)
     if questions:
         annotate_elsewhere(questions,
                            state if state is not None else hourly_state.read(Path(hourly_state.DEFAULT_STATE).expanduser()), tabs)
-    agents = [{"type": agent.get("agentType"), "state": agent.get("state"),
-               "state_started_at": scan_sessions.iso_time(agent.get("stateStartedAt")),
-               "stopped_at": scan_sessions.iso_time(agent.get("stateStartedAt"))
-               if agent.get("state") in ("done", "waiting") else None,
-               "main_agent": agent.get("mainAgent")} for agent in row.get("agents") or []]
     result: dict[str, object] = {"worktree": worktree, "agents": agents, "final": final,
             "transcript": str(transcript) if transcript else None,
             "user_messages": [{"at": event["at"], "text": event["text"]} for event in events
@@ -655,6 +731,11 @@ def decision_asks(values: list[str], keys: list[str]) -> dict[str, str]:
 def session_signature() -> str | None:
     """<session name>（HH:MM の定時） from this Claude Code session's record; None, said on stderr, when it
     cannot be read: the name is never guessed."""
+    if run := hourly_state.role_run():
+        name, started = run.get("title"), run.get("startedAt")
+        if isinstance(name, str) and name.strip() and isinstance(started, (int, float)):
+            return f"{name.strip()}（{datetime.fromtimestamp(started / 1000):%H:%M} の定時）"
+        return None
     record = hourly_state.session_record()
     try:
         session = json.loads(record.read_text(encoding="utf-8"))
@@ -768,7 +849,7 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     reports = late_reports(after)
     facts = ["—— 送る直前に道具が足した事実 ——",
              f"走査の開始後に届いた報告: {len(reports)} 件" + ("" if reports else "（なし）"), *reports]
-    lead_now = lead_state(args.claude_projects.expanduser(), args.lead_worktree) if args.lead_worktree else None
+    lead_now = lead_state(args.claude_projects.expanduser(), args.lead_worktree, args.orca) if args.lead_worktree else None
     if lead_now:
         facts.append(lead_now)
     if keys:
@@ -853,6 +934,8 @@ def main(argv: list[str] | None = None) -> int:
              "unanswered (rejected) since the newest kept handoff")
     state_command.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"),
                                help="Orca CLI executable (default: %(default)s)")
+    launch = commands.add_parser("lead-command", help="print the Orca launch command for the configured lead")
+    launch.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"))
     state_command.add_argument("--out", type=Path, metavar="FILE",
                                help="atomically write JSON to FILE instead of stdout")
     state_command.add_argument("--grep", metavar="WORD", help="add transcript events containing literal WORD (case ignored)")
@@ -908,6 +991,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "last":
             path, handoff = SavedHandoff.newest(args.handoffs_dir.expanduser())
             print(handoff.shown(path))
+            return 0
+        if args.action == "lead-command":
+            if not (role := triage_roles.load_roles().get("lead")) or not role.agent_id:
+                raise ValueError("lead-command requires a lead workspace and agentId in ORCA_TRIAGE_ROLES")
+            provider = triage_providers.adapter(role.agent_id)
+            arguments = [args.orca, "agent", "launch", "--agent", provider.agent_id,
+                         "--worktree", f"path:{role.workspace}"]
+            if role.model:
+                arguments.extend(provider.model_args(role.model))
+            print(shlex.join(arguments))
             return 0
         if args.lead_worktree is None:
             appointed = hourly_state.appointed_lead(hourly_state.read(args.state_file.expanduser()))

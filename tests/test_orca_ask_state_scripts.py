@@ -1002,13 +1002,20 @@ assert writer is not None and writer.wait(timeout=10) == 0
         for provider, row in (
                 ("claude", {"type": "user", "message": {"role": "user", "content":
                   "<command-message>ship</command-message>\n<command-name>/ship</command-name>\n<command-args>A</command-args>"}}),
-                ("codex", {"type": "response_item", "payload": {"type": "message", "role": "user",
-                  "content": [{"type": "input_text", "text": "A"}]}})):
+                ("codex", {"type": "event_msg", "payload": {"type": "user_message", "message": "A"}})):
             with self.subTest(provider=provider):
                 self.answers.write_text("")
                 self.answers.with_name(self.answers.name + ".lane-candidates.json").unlink(missing_ok=True)
                 self.write_lines(self.inbox, [ask])
-                self.write_lines(transcript, [{**row, "timestamp": self.AT}])
+                rows = [{**row, "timestamp": self.AT}]
+                if provider == "codex":
+                    rows.append({"type": "response_item", "timestamp": self.AT, "payload": {
+                        "type": "message", "role": "user", "content": [{"type": "input_text", "text": "A"}],
+                        "internal_chat_message_metadata_passthrough": {"content_item_metadata": [
+                            {"provenance": {"type": "user"}},
+                        ]},
+                    }})
+                self.write_lines(transcript, rows)
                 self.write_lines(events, [{"type": "send", "ts": self.AT, "to": "term_worker",
                                            "text": "/ship A" if provider == "claude" else "A"}])
                 delivered = self.run_tool("inbox_read.py", "open-asks", "--json")
@@ -1041,7 +1048,7 @@ assert writer is not None and writer.wait(timeout=10) == 0
                 repeat_export = self.run_tool("inbox_read.py", "lane-answers", self.ASK, "--candidates")
                 self.assertEqual(repeat_export.returncode, 0, repeat_export.stderr)
                 self.assertEqual(json.loads(repeat_export.stdout), json.loads(first_export.stdout))
-                self.write_lines(transcript, [{**row, "timestamp": self.AT}])
+                self.write_lines(transcript, rows)
                 opened = self.run_tool("inbox_read.py", "open-asks", "--json")
                 self.assertEqual(opened.returncode, 0, opened.stderr)
                 self.assertEqual(json.loads(opened.stdout), [])
@@ -1054,7 +1061,7 @@ assert writer is not None and writer.wait(timeout=10) == 0
                 self.assertEqual(relayed.returncode, 0, relayed.stderr)
                 sample = json.loads(relayed.stdout)[f"{self.ASK}:1"][0]
                 self.assertEqual((sample["note"], sample["input"]), ("A", "/ship A" if provider == "claude" else "A"))
-                self.write_lines(transcript, [{**row, "timestamp": self.AT}])
+                self.write_lines(transcript, rows)
         state = json.loads(self.state.read_text())
         state["questions"]["voice-placement"] = {
             "row": "/w/worker", "decision": "voice-placement", "covers": [],
