@@ -1,38 +1,30 @@
-# Hourly retrospective
+# Retrospective proposals
 
-A copy that inherits the hourly conversation's context reviews the run. The
-original transcript is never changed.
+## During work
 
-## At the end of a live hourly run
+When the failed attempt and its correction are verified, submit a proposal
+using adoption-triage's `references/submission.md`. Use short references to
+the evidence from Claude, Codex, or both. The direct command saves a draft
+before delivery. The Harness Stop hooks and recovery service retry the saved
+drafts. Their inputs are the draft fields, independent of the conversation
+length.
 
-After the handoff, start one Agent with `subagent_type: "fork"` and the prompt
-"Run `~/.claude/skills/orca-session-triage/scripts/retro.py fork-prompt`
-and follow its output." The fork inherits the run's context and cache. It lists
-failures that later succeeded, each with verbatim quotes from the run, and
-pipes them to `retro.py submit`. `submit` keeps only quotes found in the
-transcript, asks a separate `claude -p` context to review the evidence and
-risk, records the result in the adoption ledger, and marks the session done.
-Wait for the fork's one-line result before ending the turn. If `submit` fails,
-report its error; the Stop hook still queues the session for the service below.
+## Historical evidence
 
-## Finished sessions
+Use `scripts/retro_evidence.py PATH --provider claude` or `--provider codex`
+to get a bounded page. Use `--match` for a symptom or identifier and `--line`
+for a known source reference. Pass the `next` value as `--cursor` to resume
+the same source and query. Inspect additional references until the failed
+attempt and correction can be verified. If a source is unavailable or still
+needs review, record it as missing in the daily receipt.
 
-The Stop hook appends the hourly transcript path to
-`~/.cache/orca-session-triage/retro/queue.jsonl` after the existing review,
-inbox, and Artifact checks allow the turn to end. A repeated stop is deduped.
-The queue is local and private; a failed append never blocks the triage tab.
+`retro.py process-once` explicitly processes an item from the historical
+hourly queue with bounded evidence in a fresh context. For a transcript
+that needs more than one bounded page, select the relevant references and
+submit directly. The service continues to reconcile previous adoption and
+revocation decisions.
 
-The external `retro.py run-service` process checks the one-minute Mac load
-before processing one queued session that no fork has submitted. In the
-session's worktree it runs
-`claude -p --resume <session-id> --fork-session --no-session-persistence` on
-the session's model, with tools, MCP servers, and hooks off. The copy answers
-like the live fork, and the same review and ledger steps follow. The copy
-reads the whole conversation without a cache. For seven 133k–202k-token
-hourly sessions on Claude Opus 5.5 on 2026-10-27, the copy cost $1.17–1.79
-and the review $0.09–0.25 per session. `claude -p` counts the original
-conversation's cost in its total; `service.log` prints the copy's own
-`cost_usd`, and an `omitted:` line for each lesson dropped with its reason.
+## Existing decision execution
 
 Only short, supported facts about commands, paths, and errors are appended
 automatically to `references/observed-triage-facts.md` in the selected skill;
@@ -107,12 +99,11 @@ reason.
 ## Service and morning review
 
 On the Mac hosting the hourly triage workspace, render and activate the
-service. Before each `claude -p` call, the worker reads Orca's
+decision service. Before a Claude call needed by an explicit historical review
+or a legacy note decision, the worker reads Orca's
 `~/Library/Application Support/orca/claude-profiles/selected-host`, uses that
 profile with the local `USER`, and removes API credentials from the child
-environment. The plist contains no Claude profile path. At startup, the worker
-logs the authentication method and subscription type. It reads transcripts
-under `~/.claude/projects`; Orca profiles link their `projects` there. Run
+environment. Historical transcripts are under `~/.claude/projects`. Run
 `~/.claude/skills/orca-session-triage/scripts/retro_service.py render`
 to inspect the user service and `activate` to start it outside Orca tabs.
 `activate` refuses to replace a different plist: stop the old service with
@@ -120,7 +111,7 @@ to inspect the user service and `activate` to start it outside Orca tabs.
 `~/Library/LaunchAgents/com.eotel.orca-session-triage.retro.plist` aside first.
 `status` confirms launchd. The service log is
 `~/.cache/orca-session-triage/retro/service.log`. A busy Mac leaves the
-session pending for the next five-minute check.
+session pending for explicit review.
 This Mac must be the adoption ledger's configured `decision_writer`; only that
 Mac can record automatic adoptions and morning decisions.
 If the skill source checkout has a different path, set

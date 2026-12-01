@@ -146,10 +146,8 @@ cursor, including on a repeated stop. Read it, handle it or hand it to the
 appointed lead, then ack the reader's `NEXT_OFFSET` before ending the turn.
 An ask the triage workspace sent from this Mac (the run's own handoff) does not
 count.
-After these checks permit the turn to end, the same hook queues this hourly
-session's transcript. The external retrospective service skips a session the
-run's own forked retrospective already recorded and reviews one it did not.
-See `references/retro.md` for both and for reviewing their proposals.
+When an improvement has both evidence references, submit it during the run
+as `references/retro.md` describes.
 The chezmoi-managed Claude Code settings register `scripts/stop_check.py` as
 an AskUserQuestion PreToolUse hook. It applies in the hourly workspace and the
 appointed lead's workspace even when this skill is not active. It matches inbox
@@ -527,8 +525,6 @@ until the lead observes that its recorded symptom is gone. Then:
   `hourly_state.py presented`, so the next run reads it from `pending` and
   `stale-asks` as 提示済み・未回答 instead of from this run's transcript.
 - When nothing needs the user, end with one line and no question.
-- Before the comment, run the retrospective in a forked Agent as
-  `references/retro.md` describes and wait for its one-line result.
 - Last, run `~/.claude/skills/orca-session-triage/scripts/hourly_state.py
   comment --result "<what the run did>"`, so the board shows the last run
   below the open questions.

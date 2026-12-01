@@ -827,11 +827,6 @@ def main(handoffs_dir: Path | None = None) -> int:
     decision = decide(hook_input, str(Path(STATE_DIR).expanduser()), orca)
     if decision:
         json.dump(decision, sys.stdout)
-    if not decision or decision.get("decision") != "block":
-        try:
-            retro.enqueue(hook_input)
-        except OSError:
-            pass  # The queue is best-effort; a write failure must not trap the triage tab.
     return 0
 
 

@@ -35,9 +35,10 @@ def plist_bytes(
     python = python or shutil.which("python3")
     claude = claude or shutil.which("claude")
     script = script or Path(__file__).with_name("retro.py")
-    if not python or not claude or not Path(script).is_file():
-        raise RuntimeError("python3, claude, and retro.py are required")
-    service_path = ":".join(dict.fromkeys((str(Path(python).parent), str(Path(claude).parent),
+    if not python or not Path(script).is_file():
+        raise RuntimeError("python3 and retro.py are required")
+    optional_claude = (str(Path(claude).parent),) if claude else ()
+    service_path = ":".join(dict.fromkeys((str(Path(python).parent), *optional_claude,
                                            "/usr/bin", "/bin", "/usr/sbin", "/sbin")))
     environment = {"PATH": service_path}
     if os.environ.get("TRIAGE_RETRO_SKILLS_REPO"):

@@ -304,9 +304,8 @@ For lane-tab answers and duplicate-question checks, see [references/hourly.md](r
 - `references/hourly.md`: a run started as `/orca-session-triage hourly`,
   setting up the Orca automation that starts it, or ending a turn of the
   session the automation runs in.
-- `references/retro.md`: the end-of-run retrospective in a forked Agent, the
-  external service for finished sessions, its adoption ledger, and recovery
-  when an hourly transcript has not been processed.
+- `references/retro.md`: submit an evidenced proposal during work, review
+  historical evidence, or reconcile legacy decisions.
 
 ## Done
 

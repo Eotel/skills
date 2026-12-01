@@ -144,11 +144,6 @@ class RetroTests(unittest.TestCase):
                     self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
 
                     selected.write_text(str(self.home / "orca-profile/b"))
-                    retro.run_claude("prompt", {"type": "object"}, resume=retro.ForkTarget(
-                        self.sid, self.home, "sonnet", 0))
-                    self.assertEqual(run.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"],
-                                     str(self.home / "orca-profile/b"))
-
                     selected.unlink()
                     retro.run_claude("prompt", {"type": "object"})
                     self.assertNotIn("CLAUDE_CONFIG_DIR", run.call_args.kwargs["env"])
@@ -164,19 +159,13 @@ class RetroTests(unittest.TestCase):
         self.assertEqual(lines[0], str(self.transcript.resolve()))
         self.assertFalse(retro.paths(self.state)[1].exists())
 
-    def test_existing_stop_checks_finish_before_capture(self) -> None:
-        hook = {"session_id": self.sid, "transcript_path": str(self.transcript)}
-        with mock.patch.object(stop_check.sys, "stdin", io.StringIO(json.dumps(hook))):
-            with mock.patch.object(stop_check, "decide", return_value={"decision": "block", "reason": "ask"}):
-                with mock.patch.object(retro, "enqueue") as capture:
-                    with mock.patch.object(stop_check.sys, "stdout", io.StringIO()):
-                        stop_check.main()
-                    capture.assert_not_called()
+    def test_stop_does_not_enqueue_the_transcript(self) -> None:
+        hook = {"hook_event_name": "Stop", "session_id": self.sid, "transcript_path": str(self.transcript)}
         with mock.patch.object(stop_check.sys, "stdin", io.StringIO(json.dumps(hook))):
             with mock.patch.object(stop_check, "decide", return_value=None):
                 with mock.patch.object(retro, "enqueue") as capture:
                     stop_check.main()
-                    capture.assert_called_once_with(hook)
+                    capture.assert_not_called()
 
     def test_real_transcript_events_have_timestamped_failure_and_success(self) -> None:
         events = retro.extract_events(self.transcript)
@@ -853,7 +842,7 @@ class RetroTests(unittest.TestCase):
         self.assertNotIn("error", session)
 
 
-    def test_finished_session_is_reviewed_in_a_forked_copy(self) -> None:
+    def test_historical_review_uses_bounded_evidence_in_a_fresh_context(self) -> None:
         transcript(self.transcript, cwd=str(self.home))
         with mock.patch.object(retro.Path, "home", return_value=self.home):
             retro.enqueue({"session_id": self.sid, "transcript_path": str(self.transcript)}, self.state)
@@ -863,8 +852,8 @@ class RetroTests(unittest.TestCase):
         def fake_run(cmd: list[str], **kwargs: Unpack[TextRunOptions]) -> subprocess.CompletedProcess[str]:
             if cmd[0] != "claude":
                 return real_run(cmd, **kwargs)
-            calls.append((cmd, kwargs.get("cwd")))
-            output = ({"proposals": [sample_candidate()]} if "--resume" in cmd else
+            calls.append((cmd, kwargs.get("input")))
+            output = ({"proposals": [sample_candidate()]} if len(calls) == 1 else
                       {"decisions": [{"index": 0, "supported": True, "duplicate": False,
                                       "low_risk": False, "reason": "shown"}]})
             return subprocess.CompletedProcess(cmd, 0, json.dumps(
@@ -874,14 +863,26 @@ class RetroTests(unittest.TestCase):
             with mock.patch.object(retro.subprocess, "run", side_effect=fake_run):
                 self.assertIn("1 proposals", retro.process_once(
                     self.state, self.root, ignore_load=True, ledger=ledger))
-        fork, cwd = calls[0]
-        self.assertEqual(fork[fork.index("--resume") + 1], self.sid)
-        self.assertIn("--fork-session", fork)
-        self.assertIn("--no-session-persistence", fork)
-        self.assertEqual(cwd, self.home)
-        self.assertNotIn("--resume", calls[1][0])
+        self.assertEqual(len(calls), 2)
+        for command, _ in calls:
+            self.assertNotIn("--resume", command)
+            self.assertNotIn("--fork-session", command)
+            self.assertIn("--no-session-persistence", command)
+        self.assertIn("最初は容量不足で止まった", calls[0][1] or "")
+        self.assertIn("完了を確認した", calls[0][1] or "")
+        self.assertNotIn("<command-message>", calls[0][1] or "")
         evidence = ledger.list()[0]["evidence"]
         self.assertEqual([line.split()[2] for line in evidence], ["E00002", "E00003"])
+
+    def test_periodic_pass_leaves_historical_work_for_explicit_review(self) -> None:
+        with mock.patch.object(retro.Path, "home", return_value=self.home):
+            retro.enqueue({"session_id": self.sid, "transcript_path": str(self.transcript)}, self.state)
+            with mock.patch.object(retro, "run_claude") as model:
+                result = retro.process_once(self.state, self.root, ignore_load=True, ledger=FakeLedger(),
+                                            review_history=False)
+        self.assertIn("empty", result)
+        self.assertEqual(retro.load(self.state)["sessions"][self.sid]["status"], "pending")
+        model.assert_not_called()
 
     def test_claude_failure_keeps_the_json_reason(self) -> None:
         failed = subprocess.CompletedProcess(["claude"], 1, json.dumps(
@@ -961,10 +962,8 @@ class RetroTests(unittest.TestCase):
             prompts.append(prompt)
             return {"proposals": []}
         with mock.patch.object(retro.Path, "home", return_value=self.home):
-            with mock.patch.object(retro, "fork_target", return_value=retro.ForkTarget(
-                    self.sid, self.home, "claude-opus-5-5", 0.0)):
-                with mock.patch.object(retro, "run_claude", side_effect=fork):
-                    retro.process_once(self.state, self.root, ignore_load=True, ledger=ledger)
+            with mock.patch.object(retro, "run_claude", side_effect=fork):
+                retro.process_once(self.state, self.root, ignore_load=True, ledger=ledger)
         self.assertIn("作業場は毎回作り直す。", prompts[0])
         self.assertIn("作り直すと担当の履歴が消える", prompts[0])
 

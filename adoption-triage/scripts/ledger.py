@@ -26,6 +26,7 @@ class Event(TypedDict, total=False):
     host: str
     type: str
     proposal_id: str
+    submission_key: str
     after_id: str
     source: dict[str, str]
     fact: str
@@ -83,12 +84,18 @@ def is_event(value: object) -> TypeGuard[Event]:
     if "source" in value and (not isinstance(source, dict) or set(source) != {"session", "worktree"}
                                or any(not isinstance(item, str) for item in source.values())):
         return False
+    if "submission_key" in value:
+        key = value["submission_key"]
+        if (value["type"] != "proposal" or not isinstance(key, str) or len(key) > 160 or not SUBMISSION_KEY.fullmatch(key)
+                or submission_id(key) != value["proposal_id"] or any(relation in value for relation in RELATIONS)):
+            return False
     return value.get("target") is None or isinstance(value["target"], str)
 
 
 DEFAULT_EVENTS = Path("~/.local/share/adoption-triage/events.jsonl").expanduser()
 DEFAULT_IMPORTS = Path("~/.local/share/adoption-triage/imports").expanduser()
 DEFAULT_HOSTS = Path("~/.config/adoption-triage/hosts.json").expanduser()
+SUBMISSION_KEY = re.compile(r"[a-z0-9]+(?:[-/][a-z0-9]+)*")
 DECISIONS = {"adopt", "reject", "hold", "revoke"}
 # handed_off: the worker left an adopted change to a lane, which records applied when it ships.
 OUTCOMES = {"applied", "reverted", "failed", "handed_off"}
@@ -190,6 +197,11 @@ def project(rows: list[Event]) -> list[Proposal]:
         proposal_id = row["proposal_id"]
         if row["type"] == "proposal":
             if proposal_id in proposals:
+                current = proposals[proposal_id]
+                if row.get("submission_key") and row["submission_key"] == current.get("submission_key"):
+                    current["evidence"].extend(value for value in row.get("evidence", [])
+                                               if value not in current["evidence"])
+                    continue
                 raise ValueError(f"duplicate proposal: {proposal_id}")
             proposals[proposal_id] = {**row, "status": "pending", "adopted_at": None,
                                       "rejected_at": None, "held_at": None, "revoked_at": None,
@@ -369,6 +381,12 @@ def envelope(kind: str, proposal_id: str) -> Event:
             "host": socket.gethostname(), "type": kind, "proposal_id": proposal_id}
 
 
+def submission_id(key: str) -> str:
+    if len(key) > 160 or not SUBMISSION_KEY.fullmatch(key):
+        raise ValueError("key must name the same remedy across sessions (lowercase ASCII, hyphens and slashes)")
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"retro-candidate:{key}"))
+
+
 def validate_proposal(body: object) -> Event:
     if not isinstance(body, dict):
         raise ValueError("proposal must be a JSON object")
@@ -469,13 +487,17 @@ def append(events: Path, imports: Path, row: Event, *, expected_adoption_id: str
     events.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(events, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock = fcntl.LOCK_EX | fcntl.LOCK_NB if row.get("submission_key") else fcntl.LOCK_EX
+        fcntl.flock(fd, lock)
         items = project(all_rows(events, imports))
         known = {item["proposal_id"]: item for item in items}
         proposal_id = row["proposal_id"]
         revocation = None
         if row["type"] == "proposal":
             if proposal_id in known:
+                current = known[proposal_id]
+                if row.get("submission_key") and row["submission_key"] == current.get("submission_key"):
+                    return current
                 raise ValueError(f"proposal already exists: {proposal_id}")
             for relation in RELATIONS:
                 for target_id in row.get(relation, []):
