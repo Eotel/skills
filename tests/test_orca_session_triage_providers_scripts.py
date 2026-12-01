@@ -1,0 +1,284 @@
+from contextlib import closing, redirect_stderr, redirect_stdout
+import io
+from itertools import product
+import json
+import os
+from pathlib import Path
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orca-session-triage/scripts"))
+
+import cleanup_hourly_tabs  # noqa: E402
+import handoff  # noqa: E402
+import hourly_runs  # noqa: E402
+import inbox_read  # noqa: E402
+import precheck  # noqa: E402
+import scan_sessions  # noqa: E402
+
+
+ASK = "abcdabcd-1234-4321-4321-123456789abc"
+ISSUED = "2026-11-30T00:00:00Z"
+CLAIMED = "2026-11-30T00:01:00Z"
+QUESTIONED = "2026-11-30T00:02:00Z"
+ANSWERED = "2026-11-30T00:03:00Z"
+FINISHED = "2026-11-30T00:04:00Z"
+
+
+def write_lines(path: Path, *rows: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+
+
+def rollout(kind: str, at: str, **payload: object) -> dict:
+    return {"type": kind, "timestamp": at, "payload": payload}
+
+
+def tool_call(identifier: str, questions: list[dict], name: str = "request_user_input") -> dict:
+    return rollout("response_item", QUESTIONED, type="function_call", call_id=identifier,
+                   name=name, arguments=json.dumps({"questions": questions}))
+
+
+def tool_output(identifier: str, **answers: list[str]) -> dict:
+    return rollout("response_item", ANSWERED, type="function_call_output", call_id=identifier,
+                   output=json.dumps({"answers": {key: {"answers": value} for key, value in answers.items()}}))
+
+
+class TriageProviderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.home = Path(folder).resolve()
+        self.lead = self.home / "lead workspace"
+        self.hourly = self.home / "hourly workspace"
+        self.projects = self.home / ".claude/projects"
+        self.roles = self.home / "roles.json"
+        self.state = self.home / "state.json"
+        self.status = self.home / "last-status.db"
+        self.inbox = self.home / "inbox.jsonl"
+        self.answers = self.home / "answers.jsonl"
+        self.claims = self.home / "claims.jsonl"
+        self.cursor = self.home / "cursor"
+        self.enterContext(patch.dict(os.environ, {
+            "ORCA_TRIAGE_ROLES": str(self.roles), "CODEX_HOME": str(self.home / ".codex"),
+            "TRIAGE_AGENT_STATUS_FILE": str(self.status), "TRIAGE_INBOX": str(self.inbox),
+            "TRIAGE_ASK_ANSWERS": str(self.answers), "TRIAGE_ASK_CLAIMS": str(self.claims),
+            "TRIAGE_READ_OFFSET": str(self.cursor), "ORCA_CLI_COMMAND": "fixture-orca",
+            "TRIAGE_HOST": "fixture", "ORCA_BOARD_EVENTS": str(self.home / "events.jsonl"),
+        }))
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.enterContext(patch.object(scan_sessions, "running_claude_transcripts", return_value={}))
+        self.enterContext(patch.object(scan_sessions, "process_table", return_value={}))
+        self.pages: dict[tuple[str, ...], dict] = {}
+        self.enterContext(patch.object(subprocess, "run", side_effect=self.orca))
+        self.inbox.touch()
+        self.cursor.write_text("0")
+
+    def orca(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        self.assertEqual(args[0], "fixture-orca")
+        command = tuple(arg for arg in args[1:] if arg != "--json")
+        self.assertIn(command, self.pages)
+        return subprocess.CompletedProcess(args, 0, json.dumps({"result": self.pages[command]}))
+
+    def configure(self, lead: str, hourly: str) -> None:
+        self.roles.write_text(json.dumps({
+            "lead": {"workspace": str(self.lead), "agentId": lead, "model": "lead-model"},
+            "hourly": {"workspace": f"repo::{self.hourly}", "agentId": hourly, "model": "hourly-model"},
+        }))
+
+    def codex_path(self, identifier: str) -> Path:
+        return self.home / f".codex/sessions/2026/11/30/rollout-2026-11-30T00-00-00-{identifier}.jsonl"
+
+    def session(self, workspace: Path, provider: str, identifier: str) -> Path:
+        final = f"{provider}: {workspace.name} final"
+        if provider == "codex":
+            path = self.codex_path(identifier)
+            write_lines(path, rollout("session_meta", ISSUED, cwd=str(workspace), id=identifier),
+                        rollout("response_item", FINISHED, type="message", role="assistant",
+                                content=[{"type": "output_text", "text": final}]))
+        else:
+            path = scan_sessions.claude_project_dir(self.projects, str(workspace)) / f"{identifier}.jsonl"
+            write_lines(path, {"type": "assistant", "timestamp": FINISHED, "message": {"role": "assistant",
+                         "content": [{"type": "text", "text": final}]}})
+        return path
+
+    def test_existing_entry_points_with_all_four_role_pairs(self) -> None:
+        for lead, hourly in product(("claude", "codex"), repeat=2):
+            with self.subTest(lead=lead, hourly=hourly):
+                self.configure(lead, hourly)
+                lead_path = self.session(self.lead, lead, f"lead-{lead}")
+                hourly_path = self.session(self.hourly, hourly, f"hourly-{hourly}")
+                self.pages = {
+                    ("worktree", "ps"): {"worktrees": [
+                        {"path": str(self.lead), "worktreeId": f"repo::{self.lead}",
+                         "agents": [{"agentType": lead, "state": "waiting", "paneKey": "lead:leaf"}]},
+                        {"path": str(self.hourly), "worktreeId": f"repo::{self.hourly}",
+                         "agents": [{"agentType": hourly, "state": "working", "paneKey": "hourly:leaf"}]},
+                    ]},
+                    ("terminal", "list"): {"terminals": []},
+                    ("automations", "list"): {"automations": [
+                        {"id": "configured-hourly", "workspaceId": f"repo::{self.hourly}", "agentId": "claude",
+                         "precheck": {"timeoutSeconds": 37}, "extraAgentArgs": "--model=old --effort high",
+                         "prompt": "/orca-session-triage hourly"},
+                    ]},
+                    ("automations", "runs", "--id", "configured-hourly"): {"runs": [
+                        {"trigger": "scheduled", "status": "dispatched", "workspaceId": f"repo::{self.hourly}",
+                         "terminalPaneKey": "hourly:leaf", "usage": {"provider": hourly,
+                                                                       "providerSessionId": f"hourly-{hourly}"}},
+                    ]},
+                }
+                with closing(sqlite3.connect(self.status)) as db, db:
+                    db.execute("CREATE TABLE IF NOT EXISTS rows(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    db.execute("INSERT OR REPLACE INTO rows VALUES (?, ?)", ("entry\0lead:leaf", json.dumps({
+                        "worktreeId": f"repo::{self.lead}", "payload": {"agentType": lead},
+                        "providerSession": {"id": f"lead-{lead}", "transcriptPath": str(lead_path)},
+                    })))
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(handoff.main(["lead-state", "--claude-projects", str(self.projects),
+                                                   "--state-file", str(self.state),
+                                                   "--handoffs-dir", str(self.home / "handoffs")]), 0)
+                self.assertEqual(json.loads(out.getvalue())["final"]["text"], f"{lead}: {self.lead.name} final")
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(hourly_runs.main(["--workspace", str(self.hourly), "--tail", "--json"]), 0)
+                [run] = json.loads(out.getvalue())
+                self.assertEqual((run["provider"], run["transcript"], run["tail"]["text"]),
+                                 (hourly, str(hourly_path), f"{hourly}: {self.hourly.name} final"))
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(precheck.main([]), 1)
+                self.assertIn("is working", out.getvalue())
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(hourly_runs.main(["--automation-command"]), 0)
+                command = shlex.split(out.getvalue())
+                self.assertEqual(command[:4], ["fixture-orca", "automations", "edit", "configured-hourly"])
+                if hourly == "codex":
+                    self.assertIn("--extra-agent-args=--model hourly-model", command)
+                    self.assertEqual(command[command.index("--provider") + 1], "codex")
+                    self.assertTrue(command[command.index("--prompt") + 1].startswith("orca-session-triage hourly\n"))
+                else:
+                    self.assertIn("--extra-agent-args=--effort high --model hourly-model", command)
+                    self.assertNotIn("--provider", command)
+                    self.assertTrue(command[command.index("--prompt") + 1].startswith("/orca-session-triage hourly\n"))
+                self.assertEqual(command[command.index("--precheck-timeout") + 1], "37")
+                self.assertIn("顧客への未返信", command[command.index("--prompt") + 1])
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(handoff.main(["lead-command"]), 0)
+                self.assertEqual(shlex.split(out.getvalue()), ["fixture-orca", "agent", "launch", "--agent", lead,
+                                                             "--worktree", f"path:{self.lead}", "--model", "lead-model"])
+        self.assertEqual(self.cursor.read_text(), "0")
+
+    def test_only_confirmed_codex_questions_close_their_original_number(self) -> None:
+        self.configure("codex", "claude")
+        self.pages = {("worktree", "ps"): {"worktrees": []}}
+        original = {"header": "確認", "question": "どちらですか？", "recommended": "A",
+                    "options": [{"label": "A", "description": "第一案"}, {"label": "B", "description": "第二案"}]}
+        write_lines(self.inbox, {"kind": "ask", "id": ASK, "ts": ISSUED, "worktree": "lane",
+                                "questions": [original, original, original]})
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(inbox_read.main(["questions", "--provider", "codex"]), 0)
+        prompts = json.loads(out.getvalue())["questions"]
+        self.assertEqual([question["title"].rsplit(" ", 1)[-1] for question in prompts],
+                         [f"{ASK}:{number}]" for number in range(1, 4)])
+        write_lines(self.claims, *({"id": f"{ASK}:{number}", "by": str(self.lead), "ts": CLAIMED}
+                                  for number in range(1, 4)))
+        call = tool_call("call_sync", [{"id": f"{ASK}:{number}", "question": question["title"].split(" [ask ")[0]}
+                                       for number, question in enumerate(prompts[:2], 1)])
+        partial = tool_output("call_sync", **{f"{ASK}:1": ["A"], f"{ASK}:2": []})
+        other_call = tool_output("call_other", **{f"{ASK}:2": ["B"]})
+        call_async = tool_call("call_async", [prompts[2]], "request_user_input_async")
+        reply = "<send_user_message_question_reply>" + json.dumps([{
+            "answer": "B", "question": prompts[2]["title"],
+            "questionItemId": json.dumps(["request_user_input_async", "call_async", 0]),
+        }]) + "</send_user_message_question_reply>"
+        draft = rollout("response_item", ANSWERED, type="message", role="user",
+                        content=[{"type": "input_text", "text": reply}])
+        not_received = rollout("event_msg", ANSWERED, type="user_message", message=reply)
+        transcript = self.codex_path("codex-session")
+        write_lines(transcript, rollout("session_meta", ISSUED, cwd=str(self.lead), id="codex-session"),
+                    call, partial, other_call, call_async, draft, not_received)
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(inbox_read.main(["open-asks", "--json"]), 0)
+        [pending] = json.loads(out.getvalue())
+        self.assertEqual([question["number"] for question in pending["open_questions"]], [2, 3])
+        self.assertEqual(set(inbox_read.answer_records(self.answers)), {f"{ASK}:1"})
+        with transcript.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(rollout("response_item", FINISHED, type="message", role="user",
+                                           content=[{"type": "input_text", "text": reply}],
+                                           internal_chat_message_metadata_passthrough={"content_item_metadata": [
+                                               {"provenance": {"type": "user"}},
+                                           ]})) + "\n")
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            self.assertEqual(inbox_read.main(["answered", "--before", "2026-12-01T00:00:00Z"]), 1)
+        self.assertEqual(set(inbox_read.answer_records(self.answers)), {f"{ASK}:1", f"{ASK}:3"})
+        self.assertEqual(self.cursor.read_text(), "0")
+
+    def test_cleanup_keeps_a_partial_codex_turn(self) -> None:
+        self.configure("claude", "codex")
+        transcript = self.codex_path("old-session")
+        call = tool_call("call", [{"id": name, "question": name} for name in ("one", "two")])
+        write_lines(transcript, rollout("session_meta", ISSUED, cwd=str(self.hourly), id="old-session"),
+                    call, tool_output("call", one=["A"]),
+                    rollout("response_item", FINISHED, type="message", role="assistant",
+                            content=[{"type": "output_text", "text": "作業を確認しました。"}]))
+        self.state.write_text('{"questions": {}}')
+        with closing(sqlite3.connect(self.status)) as db, db:
+            db.execute("CREATE TABLE rows(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        workspace = f"repo::{self.hourly}"
+        self.pages = {
+            ("worktree", "ps"): {"worktrees": [
+                {"path": str(self.hourly), "worktreeId": workspace,
+                 "agents": [{"agentType": "codex", "state": "done", "paneKey": "old:leaf",
+                             "mainAgent": {"state": "done"}}]},
+            ]},
+            ("terminal", "list"): {"terminals": [
+                {"worktreeId": workspace, "tabId": "old", "leafId": "leaf", "connected": True, "handle": "old"},
+            ]},
+            ("terminal", "read", "--terminal", "old", "--screen"): {"terminal": {"source": "screen", "tail": ["›"]}},
+            ("automations", "list"): {"automations": [
+                {"id": "hourly", "workspaceId": workspace, "agentId": "codex", "prompt": "orca-session-triage hourly"},
+            ]},
+            ("automations", "runs", "--id", "hourly"): {"runs": [
+                {"trigger": "scheduled", "status": "dispatched", "workspaceId": workspace,
+                 "terminalPaneKey": "current:leaf", "scheduledFor": 2},
+                {"trigger": "scheduled", "status": "completed", "workspaceId": workspace,
+                 "terminalPaneKey": "old:leaf", "scheduledFor": 1,
+                 "usage": {"provider": "codex", "providerSessionId": "old-session"}},
+            ]},
+        }
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cleanup_hourly_tabs.main([
+                "--workspace", str(self.hourly), "--state-file", str(self.state), "--agent-status-file", str(self.status),
+            ]), 0)
+        self.assertIn("unanswered conversation question", out.getvalue())
+
+    def test_lead_state_stops_showing_a_closed_async_selector(self) -> None:
+        self.configure("codex", "claude")
+        agent = {"agentType": "codex", "state": "working", "paneKey": "lead:leaf",
+                 "toolName": "request_user_input_async"}
+        self.pages = {("terminal", "list"): {"terminals": []}, ("worktree", "ps"): {"worktrees": [
+            {"path": str(self.lead), "worktreeId": f"repo::{self.lead}", "agents": [agent]},
+        ]}}
+        transcript = self.codex_path("codex-session")
+        started = rollout("session_meta", ISSUED, cwd=str(self.lead), id="codex-session")
+        call = tool_call("call_async", [{"title": "Which marker?"}], "request_user_input_async")
+        argv = ["lead-state", "--state-file", str(self.state), "--handoffs-dir", str(self.home / "handoffs")]
+        write_lines(transcript, started, call)
+        with closing(sqlite3.connect(self.status)) as db, db:
+            db.execute("CREATE TABLE rows(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute("INSERT INTO rows VALUES (?, ?)", ("entry\0lead:leaf", json.dumps({
+                "worktreeId": f"repo::{self.lead}", "payload": {"agentType": "codex"},
+                "providerSession": {"id": "codex-session", "transcriptPath": str(transcript)},
+            })))
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(handoff.main(argv), 0)
+        self.assertEqual(json.loads(out.getvalue())["pending_questions"][0]["id"], "call_async")
+        write_lines(transcript, started, call, rollout("event_msg", FINISHED, type="task_complete"))
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(handoff.main(argv), 0)
+        state = json.loads(out.getvalue())
+        self.assertEqual(state["pending_questions"], [])
+        self.assertEqual(state["answered"], [])

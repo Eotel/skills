@@ -12,6 +12,7 @@ import subprocess
 from typing import Any
 import unicodedata
 
+import codex_inputs
 import hourly_runtime
 import inbox_read
 import orca_agent_status
@@ -34,10 +35,16 @@ def user_prompt(row: dict[str, Any]) -> str:
         text = scan_sessions.user_text(row) or ""
     else:
         payload = row.get("payload")
-        if not isinstance(payload, dict) or payload.get("type") != "message" or payload.get("role") != "user":
+        if not isinstance(payload, dict):
             return ""
-        text = scan_sessions.message_text(payload)
-        if text.lstrip().startswith("# AGENTS.md instructions"):
+        if row.get("type") == "event_msg" and payload.get("type") == "user_message":
+            text = payload.get("message")
+        elif row.get("type") == "response_item":
+            parts = list(codex_inputs.native_user_input(payload))
+            text = parts[0] if len(parts) == 1 else None
+        else:
+            text = None
+        if not isinstance(text, str) or text.lstrip().startswith(("# AGENTS.md instructions", codex_inputs.REPLY_OPEN)):
             return ""
     clean = INJECTED.sub("", text)
     if command := CLAUDE_SHIP.fullmatch(clean):

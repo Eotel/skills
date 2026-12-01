@@ -47,6 +47,8 @@ import inbox_read
 import json_output
 import lead_decisions
 import scan_sessions
+import triage_providers
+import triage_roles
 
 DEFAULT_STATE = os.environ.get("TRIAGE_HOURLY_STATE", "~/.cache/orca-session-triage/hourly-state.json")
 # Beside the state file: {"repos": ["owner/name", ...]} whose open issues become requests.
@@ -637,6 +639,8 @@ def worktree() -> Path:
 
 
 def appointed_lead(state: dict) -> Path | None:
+    if role := triage_roles.load_roles().get("lead"):
+        return role.workspace
     lead = state.get("lead") or {}
     return Path(lead["worktree"]) if lead.get("worktree") else None
 
@@ -688,12 +692,25 @@ def run_line(result: str) -> tuple[str, str | None]:
     text = " ".join(result.split())
     if not text:
         raise ValueError("--result is empty")
+    if current := role_run():
+        if isinstance(started_at := current.get("startedAt"), (int, float)):
+            return f"{datetime.fromtimestamp(started_at / 1000):%H:%M} の定時: {text}", None
     record = session_record()
     try:
         started, why = datetime.fromtimestamp(json.loads(record.read_text(encoding="utf-8"))["startedAt"] / 1000), None
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
         started, why = datetime.now(), f"回の始まりを {record} から読めず、今の時刻で書いた: {error!r}"
     return f"{started:%H:%M} の定時: {text}", why
+
+
+def role_run() -> dict | None:
+    role = triage_roles.role_for("hourly", worktree())
+    if not role or role.agent_id in (None, "claude"):
+        return None
+    try:
+        return hourly_runtime.own_run(os.environ.get("ORCA_CLI_COMMAND", "orca"))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return None
 
 
 def row_question(row: dict, final: dict) -> str:
@@ -1698,7 +1715,35 @@ def unrecorded_questions(data: dict, projects: Path, workspaces: list[Path]) -> 
     2026-11-10 a run put three questions and recorded two, and no tool showed the third."""
     records = [item for item in data["questions"].values() if item.get("asked_in")]
     found = []
-    for workspace in dict.fromkeys([*map(str, workspaces), *(item["asked_in"] for item in records)]):
+    finding_in = list(dict.fromkeys([*workspaces, *(Path(item["asked_in"]) for item in records)]))
+    inbox = inbox_entries()
+    claims = inbox_read.read_claims(inbox_read.claims_path())
+    for role in triage_roles.load_roles().values():
+        if not role.agent_id or role.workspace not in finding_in:
+            continue
+        provider = triage_providers.adapter(role.agent_id)
+        if provider.input_history is None:
+            continue
+        for path in triage_providers.transcript_paths(provider, role.workspace, Path.home()):
+            history = provider.input_history(path)
+            for call in (history.calls[key] for key in history.active_calls):
+                for question in call.questions:
+                    if question.answered_at:
+                        continue
+                    ref = answer_evidence.input_reference(question.id, question.wording, inbox)
+                    if ref:
+                        ask_id, numbers = ref
+                        keys = (ask_id, *(f"{ask_id}:{number}" for number in numbers))
+                        if any((claim := claims.get(key)) and ask_state.same_workspace(claim.by, str(role.workspace))
+                               for key in keys):
+                            continue
+                    if any(item["asked_in"] == str(role.workspace) and item["question"] == question.wording
+                           and (not item.get("session") or item["session"] == provider.session_id(path)) for item in records):
+                        continue
+                    found.append({"name": role.workspace.name, "workspace": str(role.workspace),
+                                  "session": provider.session_id(path), "tool_use_id": call.id,
+                                  "state": "unrecorded", "since": call.at, "question": question.wording})
+    for workspace in map(str, finding_in):
         for path in answer_evidence.transcripts_of(projects, [Path(workspace)]):
             here = [item for item in records if item["asked_in"] == workspace or item.get("session") == path.stem]
             for asked, _, left in paired_calls(here, path):
@@ -2371,6 +2416,8 @@ def main(argv: list[str] | None = None) -> int:
                                      if item.get("asked_in"))
                 if lead := appointed_lead(data):
                     args.asked_in.append(lead)
+                    if lead not in workspaces:
+                        workspaces.append(lead)
                 decided, bindings, resolved = current_decisions(data, args.decisions_file, lead_decisions.HANDED_OFF_LOG)
                 result = pending(data, decided,
                                  answer_evidence.from_arguments(args, inbox_read.answers_path()), datetime.now(timezone.utc),

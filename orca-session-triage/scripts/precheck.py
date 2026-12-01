@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 import hourly_runtime
+import triage_roles
 
 
 def orca_page(orca: str, ps_json: str | Path | None) -> dict:
@@ -56,11 +57,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="Orca CLI executable (default: $ORCA_CLI_COMMAND or orca)")
     parser.add_argument("--ps-json", help="read `orca worktree ps --json` output from this file")
     parser.add_argument("--runs-json", help="read `orca automations runs --json` output from this file")
-    parser.add_argument("--workspace", required=True,
-                        help="path of the triage workspace; Orca runs a precheck in the repo's main checkout")
+    parser.add_argument("--workspace",
+                        help="triage workspace path (default: hourly workspace from ORCA_TRIAGE_ROLES)")
     args = parser.parse_args(argv)
 
     try:
+        if not args.workspace:
+            if not (role := triage_roles.load_roles().get("hourly")):
+                parser.error("--workspace or an hourly workspace in ORCA_TRIAGE_ROLES is required")
+            args.workspace = str(role.workspace)
         page = orca_page(args.orca, args.ps_json)
         row = workspace_row(page, args.workspace)
     except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError) as error:

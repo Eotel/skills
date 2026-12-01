@@ -29,6 +29,7 @@ import hourly_state
 from commitment_store import read_document
 import orca_agent_status
 import scan_sessions
+import triage_providers
 
 SPINNERS = set("◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✻✽✢·")
 # Claude Code's selectors say "Enter to select"; Codex's pickers (model switch, /model) say "enter select · esc back".
@@ -98,7 +99,8 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
         saved = sessions.get(pane)
         if not matches and term.get("orphaned") and term.get("connected"):
             matches = [run for run, transcript in transcripts
-                       if saved and transcript and transcript.stem == saved.session_id]
+                       if saved and transcript and saved.transcript
+                       and transcript.resolve() == saved.transcript.resolve()]
         label = tab_label(term, matches)
         owned_agents = [agent for agent in agents
                         if agent.get("paneKey") == pane or agent.get("parentPaneKey") == pane]
@@ -128,43 +130,8 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
 
 
 def transcript_for(run: dict[str, Any], home: Path, recorded: Iterable[Path] = ()) -> Path | None:
-    recorded = [path for path in recorded if path.is_file()]
-    session_id = (run.get("usage") or {}).get("providerSessionId")
-    if session_id and "/" not in session_id:
-        found = {path.resolve(): path for path in recorded if path.stem == session_id}
-        found.update((path.resolve(), path) for path in (home / ".claude/projects").glob(f"*/{session_id}.jsonl"))
-        if len(found) == 1:
-            return next(iter(found.values()))
-    started = run.get("startedAt")
-    workspace = hourly_runtime.workspace_path(run.get("workspaceId"))
-    if not isinstance(started, (int, float)) or not workspace:
-        return None
-    directory = scan_sessions.find_claude_dir(home / ".claude/projects", workspace)
-    matches = []
-    paths = {path.resolve(): path for path in recorded}
-    paths.update((path.resolve(), path) for path in directory.glob("*.jsonl"))
-    for path in paths.values():
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for raw in stream:
-                try:
-                    entry = json.loads(raw)
-                except ValueError:
-                    continue
-                if entry.get("type") != "user" or entry.get("isMeta"):
-                    continue
-                prompt = scan_sessions.user_text(entry) or ""
-                if not prompt:
-                    continue
-                stamp = entry.get("timestamp")
-                scheduled_prompt = (prompt.startswith("/orca-session-triage hourly") or
-                                    "<command-name>/orca-session-triage</command-name>" in prompt and
-                                    "<command-args>hourly" in prompt)
-                if stamp and scheduled_prompt:
-                    begun = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() * 1000
-                    if -5000 <= begun - started <= 300000:
-                        matches.append(path)
-                break
-    return matches[0] if len(matches) == 1 else None
+    session = triage_providers.scheduled_session(run, home, recorded=tuple(recorded))
+    return session.path if session else None
 
 
 def newest_activity(transcript: Path) -> datetime | None:
@@ -184,7 +151,15 @@ def newest_activity(transcript: Path) -> datetime | None:
     return newest
 
 
-def latest_exchange(transcript: Path) -> tuple[str | None, bool, str | None, bool]:
+def latest_exchange(transcript: Path, provider: triage_providers.Provider | None = None,
+                    ) -> tuple[str | None, bool, str | None, bool]:
+    if provider and provider.input_history:
+        history = provider.input_history(transcript)
+        final = next((event for event in reversed(history.events) if event["kind"] in ("assistant", "user")), {})
+        pending = any(not question.answered_at for call in history.calls.values() for question in call.questions)
+        if final.get("kind") == "assistant":
+            return final["text"], pending, final["at"], bool(history.calls)
+        return None, pending, None, bool(history.calls)
     final_text = None
     final_at = None
     pending_tools = set()
@@ -225,12 +200,13 @@ def requests(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if QUESTION.search(line)]
 
 
-def close_blockers(term: dict, transcript: Path, screen: dict, min_idle_minutes: float, now: datetime) -> list[str]:
+def close_blockers(term: dict, transcript: Path, screen: dict, min_idle_minutes: float, now: datetime,
+                   provider: triage_providers.Provider | None = None) -> list[str]:
     problems = []
     newest = newest_activity(transcript)
     if newest is None or (now - newest).total_seconds() < min_idle_minutes * 60:
         problems.append("recent or unknown transcript activity")
-    final_text, asking, _, _ = latest_exchange(transcript)
+    final_text, asking, _, _ = latest_exchange(transcript, provider)
     if asking or not final_text:
         problems.append("unanswered conversation question")
     return problems + screen_blockers(term, screen)
@@ -399,30 +375,36 @@ def main(argv: list[str] | None = None) -> int:
             if not no_pending_questions(args.state_file, run["terminalPaneKey"]):
                 print(f"keep: {label} may have an unanswered question")
                 continue
-            transcript = transcript_for(run, Path.home(), recorded)
-            if transcript is None:
+            saved = sessions.get(run["terminalPaneKey"])
+            pane = triage_providers.pane_session({
+                "providerSession": {"id": saved.session_id, "transcriptPath": str(saved.transcript)},
+                "payload": saved.agent,
+            }) if saved and saved.transcript else None
+            session = triage_providers.scheduled_session(run, Path.home(), pane, tuple(recorded))
+            if session is None:
                 print(f"keep: {label} has no unique transcript")
                 continue
+            transcript, provider = session.path, session.provider
             read = hourly_runtime.orca_result(args.orca, "terminal", "read", "--terminal",
                                               term["handle"], "--screen")
             screen = read.get("terminal") or read
             problems = close_blockers(term, transcript, screen, args.min_idle_minutes,
-                                      datetime.now(timezone.utc))
+                                      datetime.now(timezone.utc), provider)
             selector_blockers = {"unanswered conversation question", "screen shows active input or work",
                                  "empty composer is not visible"}
-            if (problems and not (set(problems) - selector_blockers)
+            if (not provider.input_history and problems and not (set(problems) - selector_blockers)
                     and settled_selector(args.state_file, run["terminalPaneKey"], transcript, screen)):
                 screen = dismiss_settled(args, term, run["terminalPaneKey"])
                 if screen is None:
                     print(f"keep: {label}: settlement sent or selector dismissed; idle turn not confirmed")
                     continue
-                problems = close_blockers(term, transcript, screen, 0, datetime.now(timezone.utc))
+                problems = close_blockers(term, transcript, screen, 0, datetime.now(timezone.utc), provider)
             if problems:
                 print(f"keep: {label}: " + "; ".join(problems)
                       + f" | draft_text={scan_sessions.draft_excerpt(screen)!r}, "
                         f"composer_empty={scan_sessions.composer_empty(screen)}")
                 continue
-            final_text, _, final_at, used_selector = latest_exchange(transcript)
+            final_text, _, final_at, used_selector = latest_exchange(transcript, provider)
             when = scan_sessions.parse_time(final_at)
             old = " [前日以前]" if when and when.astimezone().date() < datetime.now().astimezone().date() else ""
             final = final_text or ""

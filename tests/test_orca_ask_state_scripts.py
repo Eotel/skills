@@ -1002,8 +1002,7 @@ assert writer is not None and writer.wait(timeout=10) == 0
         for provider, row in (
                 ("claude", {"type": "user", "message": {"role": "user", "content":
                   "<command-message>ship</command-message>\n<command-name>/ship</command-name>\n<command-args>A</command-args>"}}),
-                ("codex", {"type": "response_item", "payload": {"type": "message", "role": "user",
-                  "content": [{"type": "input_text", "text": "A"}]}})):
+                ("codex", {"type": "event_msg", "payload": {"type": "user_message", "message": "A"}})):
             with self.subTest(provider=provider):
                 self.answers.write_text("")
                 self.answers.with_name(self.answers.name + ".lane-candidates.json").unlink(missing_ok=True)

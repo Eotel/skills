@@ -1,0 +1,194 @@
+"""Provider-specific history and startup options for triage roles."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+import os
+from pathlib import Path
+from typing import Any
+
+import codex_inputs
+import orca_agent_status
+import scan_sessions
+
+
+@dataclass(frozen=True)
+class Provider:
+    agent_id: str
+    paths: Callable[[Path, Path], Iterator[Path]]
+    id_paths: Callable[[str, Path], Iterator[Path]]
+    session_id: Callable[[Path], str]
+    model_args: Callable[[str], tuple[str, ...]]
+    first_prompt: Callable[[Path], tuple[str, str | None]]
+    input_history: Callable[[Path], codex_inputs.History] | None = None
+    format_question: Callable[[str, dict], dict] | None = None
+    slash_command: bool = False
+
+
+def claude_paths(workspace: Path, home: Path) -> Iterator[Path]:
+    for root in scan_sessions.CLAUDE_PROJECT_DIRS:
+        for projects in home.glob(root):
+            yield from scan_sessions.find_claude_dir(projects, str(workspace)).glob("*.jsonl")
+
+
+def claude_id(path: Path) -> str:
+    return path.stem
+
+
+def claude_id_paths(identifier: str, home: Path) -> Iterator[Path]:
+    for root in scan_sessions.CLAUDE_PROJECT_DIRS:
+        for projects in home.glob(root):
+            yield from projects.glob(f"*/{identifier}.jsonl")
+
+
+def claude_prompt(path: Path) -> tuple[str, str | None]:
+    for entry in scan_sessions.iter_jsonl(path):
+        if entry.get("type") == "user" and not entry.get("isMeta") and (text := scan_sessions.user_text(entry)):
+            if ("<command-name>/orca-session-triage</command-name>" in text
+                    and "<command-args>hourly" in text):
+                text = "/orca-session-triage hourly"
+            return text, entry.get("timestamp")
+    return "", None
+
+
+def codex_meta(path: Path) -> dict:
+    entry = next(scan_sessions.iter_jsonl(path), {})
+    payload = entry.get("payload")
+    return payload if entry.get("type") == "session_meta" and isinstance(payload, dict) else {}
+
+
+def codex_roots(home: Path) -> Iterator[Path]:
+    roots = [root.removeprefix("~/") for root in scan_sessions.DEFAULT_CODEX_SESSIONS]
+    configured = os.environ.get("CODEX_HOME")
+    sessions = [Path(configured).expanduser() / "sessions"] if configured else []
+    sessions.extend(path for root in roots for path in home.glob(root))
+    yield from dict.fromkeys(path.resolve() for path in sessions)
+
+
+def codex_paths(workspace: Path, home: Path) -> Iterator[Path]:
+    for directory in codex_roots(home):
+        for path in directory.rglob("rollout-*.jsonl"):
+            if isinstance(cwd := codex_meta(path).get("cwd"), str) and Path(cwd).resolve() == workspace:
+                yield path
+
+
+def codex_id(path: Path) -> str:
+    return str(codex_meta(path).get("id") or "")
+
+
+def codex_id_paths(identifier: str, home: Path) -> Iterator[Path]:
+    for directory in codex_roots(home):
+        yield from directory.rglob(f"rollout-*-{identifier}.jsonl")
+
+
+def codex_prompt(path: Path) -> tuple[str, str | None]:
+    for entry in scan_sessions.iter_jsonl(path):
+        payload = entry.get("payload")
+        if (entry.get("type") == "event_msg" and isinstance(payload, dict)
+                and payload.get("type") == "user_message" and isinstance(text := payload.get("message"), str)):
+            return text, entry.get("timestamp")
+        if entry.get("type") == "response_item" and isinstance(payload, dict):
+            if text := next(codex_inputs.native_user_input(payload), ""):
+                return text, entry.get("timestamp")
+    return "", None
+
+
+def model_flag(model: str) -> tuple[str, ...]:
+    return "--model", model
+
+
+def codex_question(identifier: str, prompt: dict) -> dict:
+    return {"title": f"{prompt['question']} [ask {identifier}]",
+            "options": [f"{option['label']} — {option['description']}" for option in prompt["options"]]}
+
+
+PROVIDERS = {provider.agent_id: provider for provider in (
+    Provider("claude", claude_paths, claude_id_paths, claude_id, model_flag, claude_prompt, slash_command=True),
+    Provider("codex", codex_paths, codex_id_paths, codex_id, model_flag, codex_prompt,
+             codex_inputs.history, codex_question),
+)}
+
+
+def adapter(agent_id: str) -> Provider:
+    try:
+        return PROVIDERS[agent_id]
+    except KeyError:
+        raise ValueError(f"no triage adapter registered for Orca agent {agent_id!r}") from None
+
+
+@dataclass(frozen=True)
+class Session:
+    provider: Provider
+    id: str
+    path: Path
+
+
+def pane_session(entry: dict[str, Any]) -> Session | None:
+    identity = entry.get("providerSession") or {}
+    payload = entry.get("payload") or {}
+    agent_id = identity.get("provider") or payload.get("agentType")
+    path = identity.get("transcriptPath")
+    if not isinstance(path, str) or not (transcript := Path(path).expanduser()).is_file():
+        return None
+    if agent_id is None:
+        agent_id = "codex" if transcript.name.startswith("rollout-") else "claude"
+    if not (provider := PROVIDERS.get(agent_id)):
+        return None
+    actual = provider.session_id(transcript)
+    identifier = identity.get("id") or actual
+    if not identifier or (provider.input_history and actual != identifier):
+        return None
+    return Session(provider, identifier, transcript)
+
+
+def agent_sessions(workspace: Path, status_file: Path | None = None) -> dict[str, Session]:
+    path = status_file or Path(os.environ.get("TRIAGE_AGENT_STATUS_FILE") or orca_agent_status.DEFAULT_PATH).expanduser()
+    try:
+        entries = orca_agent_status.pane_entries(path)
+    except (OSError, orca_agent_status.AgentStatusError):
+        return {}
+    return {pane: session for pane, entry in entries.items()
+            if (worktree := entry.get("worktreeId")) and Path(worktree.split("::", 1)[-1]).resolve() == workspace
+            if (session := pane_session(entry))}
+
+
+def transcript_paths(provider: Provider, workspace: Path, home: Path) -> list[Path]:
+    saved = [session.path for session in agent_sessions(workspace).values() if session.provider == provider]
+    return list({path.resolve(): path for path in [*saved, *provider.paths(workspace, home)]}.values())
+
+
+def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = None,
+                      recorded: tuple[Path, ...] = ()) -> Session | None:
+    from hourly_runtime import is_hourly_prompt, workspace_path
+
+    if run.get("status") == "skipped_precheck" or not (workspace := workspace_path(run.get("workspaceId"))):
+        return None
+    usage = run.get("usage") or {}
+    identifier, agent_id = usage.get("providerSessionId"), usage.get("provider")
+    if identifier and (not isinstance(identifier, str) or not identifier.replace("-", "").replace("_", "").isalnum()):
+        return None
+    if pane and identifier and pane.id == identifier and agent_id in (None, pane.provider.agent_id):
+        return pane
+    if not identifier and not isinstance(run.get("startedAt"), (int, float)):
+        return None
+    choices: dict[Path, Session] = {}
+    for provider in PROVIDERS.values():
+        if agent_id and provider.agent_id != agent_id:
+            continue
+        paths = list(provider.id_paths(identifier, home) if identifier else provider.paths(Path(workspace), home))
+        paths.extend(path for path in recorded if path.is_file()
+                     and path.name.startswith("rollout-") == bool(provider.input_history))
+        if pane and pane.provider == provider:
+            paths.append(pane.path)
+        for path in {path.resolve(): path for path in paths}.values():
+            if identifier:
+                matches = provider.session_id(path) == identifier
+            else:
+                text, timestamp = provider.first_prompt(path)
+                at = scan_sessions.parse_time(timestamp)
+                matches = (at is not None and is_hourly_prompt(text)
+                           and -5000 <= at.timestamp() * 1000 - run["startedAt"] <= 300000)
+            if matches:
+                choices[path.resolve()] = Session(provider, provider.session_id(path), path)
+    return next(iter(choices.values())) if len(choices) == 1 else None
