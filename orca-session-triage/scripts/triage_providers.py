@@ -117,6 +117,16 @@ def adapter(agent_id: str) -> Provider:
         raise ValueError(f"no triage adapter registered for Orca agent {agent_id!r}") from None
 
 
+def lead_source(orca: str, workspace: str, agent_id: str | None) -> tuple[Provider, dict]:
+    page = scan_sessions.orca_payload(orca, ["worktree", "ps"])
+    row = next((row for row in page["worktrees"] if Path(row["path"]) == Path(workspace)), None)
+    if row is None:
+        raise LookupError(f"lead worktree is missing from Orca: {workspace}")
+    agents = {agent.get("agentType") for agent in row.get("agents") or []
+              if agent.get("agentType") in PROVIDERS and not agent.get("restoredUnconfirmed")}
+    return adapter(agent_id or (next(iter(agents)) if len(agents) == 1 else "claude")), row
+
+
 @dataclass(frozen=True)
 class Session:
     provider: Provider

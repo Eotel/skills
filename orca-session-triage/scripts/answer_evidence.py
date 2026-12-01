@@ -311,10 +311,13 @@ def input_providers(roles: dict[str, triage_roles.Role], claims: dict[str, inbox
         if not any(ask_state.same_workspace(claim.by, workspace) for claim in claims.values()):
             continue
         agent_id = role.agent_id
-        if name == "hourly" and agent_id is None:
+        if agent_id is None:
             try:
-                agent_id = hourly_runtime.triage_automation(orca, workspace).get("agentId")
-            except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+                if name == "lead":
+                    agent_id = triage_providers.lead_source(orca, workspace, None)[0].agent_id
+                else:
+                    agent_id = hourly_runtime.triage_automation(orca, workspace).get("agentId")
+            except (OSError, subprocess.SubprocessError, ValueError, LookupError):
                 continue
         if agent_id and (provider := triage_providers.adapter(agent_id)).input_history:
             sources.add((role.workspace, provider))

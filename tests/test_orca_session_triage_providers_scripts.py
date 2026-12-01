@@ -80,6 +80,9 @@ class TriageProviderTests(unittest.TestCase):
         self.cursor.write_text("0")
 
     def orca(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[0] == "fixture-notify":
+            self.sent = args[-1]
+            return subprocess.CompletedProcess(args, 0)
         self.assertEqual(args[0], "fixture-orca")
         command = tuple(arg for arg in args[1:] if arg != "--json")
         self.assertIn(command, self.pages)
@@ -239,6 +242,43 @@ class TriageProviderTests(unittest.TestCase):
             self.assertEqual(inbox_read.main(["open-asks", "--json"]), 0)
         [pending] = json.loads(out.getvalue())
         self.assertEqual([question["number"] for question in pending["open_questions"]], [1])
+        self.assertEqual(inbox_read.answer_records(self.answers)[key]["note"], "B")
+
+    def test_workspace_only_lead_uses_orca_for_handoffs_unseen_asks_and_answers(self) -> None:
+        self.roles.write_text(json.dumps({"lead": {"workspace": str(self.lead)}}))
+        self.pages = {("worktree", "ps"): {"worktrees": [
+            {"path": str(self.lead), "worktreeId": f"repo::{self.lead}",
+             "agents": [{"agentType": "codex", "state": "done", "paneKey": "lead:leaf"}]},
+        ]}, ("terminal", "list"): {"terminals": []}}
+        unseen_id = "deadbeef-1234-4321-4321-123456789abc"
+        claude = self.session(self.lead, "claude", "old-lead")
+        write_lines(claude, {"type": "assistant", "timestamp": FINISHED, "message": {"role": "assistant",
+                    "content": [{"type": "text", "text": f"Old Claude saw {unseen_id}"}]}})
+        question = {"question": "Second?", "header": "Second"}
+        write_lines(self.inbox,
+                    {"kind": "ask", "id": ASK, "ts": ISSUED, "worktree": "lane", "questions": [question]},
+                    {"kind": "ask", "id": unseen_id, "ts": ISSUED, "worktree": "lane", "text": "Unread request"})
+        key = f"{ASK}:1"
+        write_lines(self.claims, {"id": key, "by": str(self.lead), "ts": CLAIMED})
+        write_lines(self.codex_path("current-lead"),
+                    rollout("session_meta", ISSUED, cwd=str(self.lead), id="current-lead"),
+                    tool_call("call", [{"id": key, "question": "Second?"}]), tool_output("call", **{key: ["B"]}),
+                    rollout("response_item", FINISHED, type="message", role="assistant",
+                            content=[{"type": "output_text", "text": "Current Codex lead"}]))
+        body = self.home / "handoff.txt"
+        body.write_text("Handoff", encoding="utf-8")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(handoff.main(["send", "--state-file", str(self.state), "--since", str(self.inbox.stat().st_size),
+                                           "--inbox", str(self.inbox), "--body-file", str(body), "--notify", "fixture-notify",
+                                           "--handoffs-dir", str(self.home / "handoffs"),
+                                           "--claude-projects", str(self.projects)]), 0)
+        self.assertIn("Current Codex lead", self.sent)
+        self.assertIn(unseen_id[:8], self.sent)
+        self.assertNotIn("Old Claude", self.sent)
+        self.assertEqual([ask["id"] for ask in handoff.lead_unseen_asks(self.projects, str(self.lead))], [unseen_id])
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(inbox_read.main(["open-asks", "--json"]), 0)
+        self.assertEqual([ask["id"] for ask in json.loads(out.getvalue())], [unseen_id])
         self.assertEqual(inbox_read.answer_records(self.answers)[key]["note"], "B")
 
     def test_cleanup_keeps_a_partial_codex_turn(self) -> None:

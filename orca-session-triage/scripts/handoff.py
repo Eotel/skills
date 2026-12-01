@@ -371,17 +371,14 @@ def lead_transcripts(projects: Path, worktree: str, claude: dict | None) -> list
                                *answer_evidence.transcripts_of(projects, [Path(worktree)])]))
 
 
-def lead_unseen_asks(projects: Path, worktree: str) -> list[dict]:
+def lead_unseen_asks(projects: Path, worktree: str, orca: str | None = None) -> list[dict]:
     """unseen_asks against the lead's own newest message."""
-    if (role := triage_roles.role_for("lead", worktree)) and role.agent_id:
-        provider = triage_providers.adapter(role.agent_id)
+    if (role := triage_roles.role_for("lead", worktree)) and role.agent_id != "claude":
+        provider, row = triage_providers.lead_source(orca or os.environ.get("ORCA_CLI_COMMAND", "orca"),
+                                                    worktree, role.agent_id)
         if provider.input_history:
-            paths = triage_providers.transcript_paths(provider, role.workspace, Path.home())
-            if paths:
-                newest = max(paths, key=lambda path: path.stat().st_mtime_ns)
-                final = codex_final(provider.input_history(newest).events)
-                return unseen_asks(paths, scan_sessions.parse_time(final.get("at")))
-            return []
+            details, _ = input_lead(provider, row, worktree, None)
+            return details["unseen_asks"]
     claude = lead_claude(projects, worktree)
     if claude is None:
         return []
@@ -396,9 +393,11 @@ def unseen_lines(asks: list[dict]) -> str:
 
 
 def lead_state(projects: Path, worktree: str, orca: str | None = None) -> str:
-    if (role := triage_roles.role_for("lead", worktree)) and role.agent_id:
-        if triage_providers.adapter(role.agent_id).input_history:
-            details = lead_details(projects, worktree, orca or os.environ.get("ORCA_CLI_COMMAND", "orca"), HANDOFFS)
+    if (role := triage_roles.role_for("lead", worktree)) and role.agent_id != "claude":
+        provider, row = triage_providers.lead_source(orca or os.environ.get("ORCA_CLI_COMMAND", "orca"),
+                                                    worktree, role.agent_id)
+        if provider.input_history:
+            details, _ = input_lead(provider, row, worktree, last_sent_at(HANDOFFS))
             final = cast(dict, details["final"])
             pending = cast(list[dict], details["pending_questions"])
             said = " ".join((final.get("text") or "").split())
@@ -428,7 +427,8 @@ def lead_state(projects: Path, worktree: str, orca: str | None = None) -> str:
             + latest
             + "".join(f"\n未配信の指示（{item['enqueued_at'] or '-'}、{item['minutes']} 分経過）: {item['text']}"
                       for item in queued if not item.get("handled_at"))
-            + unseen_lines(lead_unseen_asks(projects, worktree)))
+            + unseen_lines(unseen_asks(lead_transcripts(projects, worktree, claude), scan_sessions.parse_time(
+                last_said(scan_sessions.load_jsonl(transcript))["at"]))))
 
 
 def last_said(entries: list[dict]) -> dict[str, str | None]:
@@ -644,10 +644,8 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
                  state: dict | None = None, grep: str | None = None, since: datetime | None = None) -> dict[str, object]:
     """The lead's Orca state, newest transcript, unanswered questions, questions closed unanswered since the
     newest handoff kept in `handoffs`, and rendered tab tails."""
-    page = scan_sessions.orca_payload(orca, ["worktree", "ps"])
-    row = next((row for row in page["worktrees"] if Path(row["path"]) == Path(worktree)), None)
-    if row is None:
-        raise LookupError(f"lead worktree is missing from Orca: {worktree}")
+    role = triage_roles.role_for("lead", worktree)
+    provider, row = triage_providers.lead_source(orca, worktree, role.agent_id if role else None)
     terminals = scan_sessions.orca_payload(orca, ["terminal", "list"])["terminals"]
     tabs = []
     screens: scan_sessions.Screens = {}
@@ -658,11 +656,6 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
         screen = result.get("terminal") or result
         screens[(None, term["handle"])] = screen
         tabs.append({"handle": term["handle"], "screen_tail": scan_sessions.screen_tail(screen)})
-    role = triage_roles.role_for("lead", worktree)
-    agent_ids = {agent.get("agentType") for agent in row.get("agents") or []
-                 if agent.get("agentType") in triage_providers.PROVIDERS and not agent.get("restoredUnconfirmed")}
-    selected = (role.agent_id if role else None) or (next(iter(agent_ids)) if len(agent_ids) == 1 else "claude")
-    provider = triage_providers.adapter(selected)
     handoff_since = last_sent_at(handoffs)
     agents = [{"type": agent.get("agentType"), "state": agent.get("state"),
                "state_started_at": scan_sessions.iso_time(agent.get("stateStartedAt")),

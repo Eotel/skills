@@ -2339,8 +2339,8 @@ def main(argv: list[str] | None = None) -> int:
             if lead := appointed_lead(data):
                 try:
                     unseen = {item["id"] for item in handoff.lead_unseen_asks(args.claude_projects.expanduser(),
-                                                                              str(lead))}
-                except READ_ERRORS as error:
+                                                                              str(lead), args.orca)}
+                except (*READ_ERRORS, LookupError) as error:
                     print(f"hourly state: 指揮が未読の ask を確かめていない: {error}", file=sys.stderr)
             for item in result:
                 if (item.get("ask") or {}).get("id") in unseen:
