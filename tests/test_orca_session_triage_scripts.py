@@ -2675,7 +2675,11 @@ class NextStepFactTests(unittest.TestCase):
             self.assertEqual(scan.git_state(str(work)),
                              {"branch": "main", "head": git(work, "rev-parse", "HEAD"),
                               "head_at": git(work, "log", "-1", "--format=%cI"),
-                              "dirty": 1, "unpushed": 1, "github": "acme/app"})
+                              "dirty": 1, "tracked_dirty": 0, "unpushed": 1, "github": "acme/app"})
+            (work / "b.txt").write_text("edited")
+            changed = scan.git_state(str(work)) or {}
+            self.assertEqual((changed["dirty"], changed["tracked_dirty"]), (2, 1))
+            (work / "b.txt").write_text("b.txt")
             git(work, "update-ref", "refs/remotes/origin/already-published", "HEAD")
             self.assertEqual((scan.git_state(str(work)) or {})["unpushed"], 0)
             git(work, "branch", "--unset-upstream")

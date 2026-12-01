@@ -507,6 +507,9 @@ def summarize_rollout(path: str | Path, *, worktree_paths: set[str] | None = Non
     cwd, asks, outputs, last_user, last_role = None, {}, set(), None, None
     last_assistant = last_assistant_at = api_error = api_error_at = None
     interrupted_at = turn_started_at = None
+    interactive = False
+    turn_id = None
+    completed = None
     for row in iter_jsonl(path):
         payload = row.get("payload")
         if not isinstance(payload, dict):
@@ -516,11 +519,17 @@ def summarize_rollout(path: str | Path, *, worktree_paths: set[str] | None = Non
             if cwd and worktree_paths is not None and cwd not in worktree_paths:
                 return None, {}
         kind = payload.get("type")
+        if row.get("type") == "session_meta":
+            interactive = payload.get("source") == "cli" and payload.get("originator") == "codex-tui"
         if row.get("type") == "event_msg":
             if kind == "turn_aborted" and payload.get("reason") == "interrupted":
                 interrupted_at = row.get("timestamp")
             elif kind in ("task_started", "turn_started"):
                 turn_started_at = row.get("timestamp")
+                turn_id, completed = payload.get("turn_id"), None
+            elif (kind == "task_complete" and interactive and turn_id and payload.get("turn_id") == turn_id
+                  and not payload.get("error") and payload.get("last_agent_message")):
+                completed = {"turn_id": turn_id, "started_at": turn_started_at, "completed_at": row.get("timestamp")}
         if row.get("type") == "event_msg" and kind in ("error", "stream_error"):
             message = payload.get("message") or payload.get("error")
             if isinstance(message, str) and API_FAILURE.search(message):
@@ -567,6 +576,8 @@ def summarize_rollout(path: str | Path, *, worktree_paths: set[str] | None = Non
         **({"api_error_at": api_error_at} if api_error_at else {}),
         **({"interrupted_at": interrupted_at} if interrupted_at else {}),
         **({"turn_started_at": turn_started_at} if turn_started_at else {}),
+        **({"interactive_tui": True} if interactive else {}),
+        **({"completed_turn": completed} if completed else {}),
         "pending_requests": pending,
     }
 
@@ -2142,6 +2153,7 @@ def git_state(path: str, *, refresh_stale: bool = False) -> dict | None:
     return {
         "branch": branch, "head": head or None, "head_at": head_at or None,
         "dirty": len(status.stdout.splitlines()),
+        "tracked_dirty": sum(not line.startswith("?? ") for line in status.stdout.splitlines()),
         "unpushed": int(ahead.stdout) if ahead.returncode == 0 else None,
         **({"unpushed_content": 0} if same_tree else {}),
         "github": github_slug(origin),
