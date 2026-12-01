@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 import hourly_runtime
+import hourly_shells
 import triage_roles
 
 
@@ -76,15 +77,22 @@ def main(argv: list[str] | None = None) -> int:
                 print("skip: could not identify the scheduled runs")
                 return 2
             scheduled_panes = {run.get("terminalPaneKey"): run.get("status") for run in runs
-                               if run.get("status") in ("dispatched", "completed") and
+                               if run.get("status") in ("dispatched", "completed", "dispatch_failed") and
                                run.get("trigger") == "scheduled" and
                                hourly_runtime.workspace_path(run.get("workspaceId")) ==
                                os.path.realpath(args.workspace) and run.get("terminalPaneKey")}
         except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError) as error:
             print(f"skip: could not read scheduled turns: {error}")
             return 2
-        if any(scheduled_turn_working(agent, scheduled_panes) for agent in active):
+        background_panes = {pane for agent in active if (agent.get("mainAgent") or {}).get("state") == "done"
+                            and (pane := agent.get("parentPaneKey") or agent.get("paneKey")) in scheduled_panes}
+        background = {pane: (run.get("usage") or {}).get("providerSessionId") for run in runs
+                      if isinstance(pane := run.get("terminalPaneKey"), str) and pane in background_panes}
+        reason = hourly_shells.precheck_reason(args.orca, args.workspace, background) if background else None
+        if reason or any(scheduled_turn_working(agent, scheduled_panes) for agent in active):
             print(f"skip: a scheduled turn in {args.workspace} is working")
+            if reason:
+                print(reason)
             return 1
     print(f"run: start a fresh session in {args.workspace}")
     return 0
