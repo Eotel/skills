@@ -150,9 +150,9 @@ When an improvement has both evidence references, submit it during the run
 as `references/retro.md` describes.
 For a retrospective on completed Codex hourly or lead turns, use the
 completion sources in `references/retro.md`.
-A shell in this scheduled tab that waits on its own `pgrep -f` match keeps
-the turn open. Send the PID and command to the lead. Verify the process
-belongs to this run before addressing the wait. When a previous turn ended
+A `pgrep -f` loop that matches only wait shells in this scheduled tab keeps
+the turn open. Send the PIDs and commands to the lead. Verify the processes
+belong to this run before addressing the wait. When a previous turn ended
 and Orca still counts its shell as working, precheck includes the same
 diagnostic.
 The chezmoi-managed Claude Code settings register `scripts/stop_check.py` as

@@ -633,7 +633,7 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
         return None
     notices: list[str] = []
     pending = [reason for reason in (unread_ask_reason(hook_input.get("cwd"), orca, notices),
-                                    hourly_shells.stop_reason(orca)) if reason]
+                                    hourly_shells.stop_reason(orca, hook_input["session_id"])) if reason]
     message = {"systemMessage": "\n".join(notices)} if notices else {}
     if hook_input.get("stop_hook_active"):
         try:

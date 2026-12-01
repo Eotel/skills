@@ -101,8 +101,10 @@ def main(argv: list[str] | None = None) -> int:
         blocked = [agent for agent in active if scheduled_turn_working(agent, scheduled_panes)]
         if blocked:
             print(f"skip: a scheduled turn in {args.workspace} is working")
-            background = {pane for agent in blocked if (agent.get("mainAgent") or {}).get("state") == "done"
-                          and (pane := agent.get("parentPaneKey") or agent.get("paneKey"))}
+            completed_panes = {pane for agent in blocked if (agent.get("mainAgent") or {}).get("state") == "done"
+                               and (pane := agent.get("parentPaneKey") or agent.get("paneKey"))}
+            background = {pane: (run.get("usage") or {}).get("providerSessionId") for run in runs
+                          if isinstance(pane := run.get("terminalPaneKey"), str) and pane in completed_panes}
             if background and (reason := hourly_shells.precheck_reason(args.orca, args.workspace, background)):
                 print(reason)
             return 1

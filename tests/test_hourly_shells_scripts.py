@@ -16,7 +16,8 @@ import precheck
 import stop_check
 
 WORKSPACE = "/w/triage-hourly"
-COMMAND = """ /bin/zsh -c eval 'until [ "$(pgrep -f '"'"'asana_pr.py ensure'"'"' | wc -l)" -eq 0 ]; do sleep 3; done'""".strip()
+SESSION = "aa23963b-3996-4aa8-a7e6-d55cf1d852f2"
+COMMAND = f"""/bin/zsh -c export CODEX_COMPANION_SESSION_ID='{SESSION}'; eval 'until [ "$(pgrep -f '"'"'asana_pr.py ensure'"'"' | wc -l)" -eq 0 ]; do sleep 3; done'"""
 TABLE = {1592: (200, COMMAND), 62441: (200, COMMAND), 62442: (62441, "sleep 3"),
          912: (1, "/usr/bin/python3 monitor.py")}
 OWNED = {1592, 62441}
@@ -41,13 +42,13 @@ class HourlyShellsTests(unittest.TestCase):
             ps_file.write_text(json.dumps({"worktrees": [{"path": WORKSPACE, "agents": [agent]}]}))
             runs = root / "runs.json"
             runs.write_text(json.dumps({"runs": [{"status": "dispatch_failed", "trigger": "scheduled",
-                                                 "terminalPaneKey": "old-pane", "workspaceId": f"r::{WORKSPACE}"}]}))
+                                                 "terminalPaneKey": "old-pane", "workspaceId": f"r::{WORKSPACE}",
+                                                 "usage": {"providerSessionId": SESSION}}]}))
             output = io.StringIO()
             with (patch.object(hourly_shells.hourly_runtime, "orca_result", return_value={
                       "terminals": [{"recordedPaneKey": "old-pane", "handle": "term_hourly"}]}),
                   patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE),
-                  patch.object(hourly_shells.rm_check, "process_handles",
-                               return_value=dict.fromkeys(OWNED, "term_hourly")),
+                  patch.object(hourly_shells.rm_check, "process_handles", return_value={}),
                   redirect_stdout(output)):
                 result = precheck.main(["--workspace", WORKSPACE, "--ps-json", str(ps_file), "--runs-json", str(runs)])
             self.assertEqual(result, 1)
@@ -62,8 +63,8 @@ class HourlyShellsTests(unittest.TestCase):
               patch.object(stop_check.runpy, "run_path", return_value={}),
               patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE),
               patch.object(hourly_shells.rm_check, "process_handles",
-                           return_value=dict.fromkeys(OWNED, "term_hourly")) as handles):
-            stop = {"session_id": "hourly-fixture", "stop_hook_active": True}
+                           return_value={}) as handles):
+            stop = {"session_id": SESSION, "stop_hook_active": True}
             decision = stop_check.decide(stop, tmp)
             self.assertIsNotNone(decision)
             assert decision is not None

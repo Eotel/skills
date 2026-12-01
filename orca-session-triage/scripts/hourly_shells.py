@@ -37,11 +37,19 @@ def self_waits(table: dict[int, tuple[int, str]], pids: set[int]) -> list[tuple[
     return found
 
 
-def blockers(handle: str) -> list[tuple[int, str]]:
+def blockers(handle: str | None, session: str | None = None, caller: int | None = None) -> list[tuple[int, str]]:
     table = rm_check.process_table() or {}
     candidates = [pid for pid, (_, command) in table.items() if wait_pattern(command)]
     owners = rm_check.process_handles(candidates)
-    return self_waits(table, {pid for pid, terminal in owners.items() if terminal == handle})
+    root = rm_check.tab_root(caller, table) if caller is not None else None
+    tag = (re.compile(rf"""\bCODEX_COMPANION_SESSION_ID=['"]?{re.escape(session)}(?:['"]|\s|;|$)""")
+           if session else None)
+    pids = {pid for pid in candidates
+            if owners.get(pid) == handle and handle is not None
+            or pid not in owners and (
+                root is not None and rm_check.tab_root(pid, table) == root
+                or tag is not None and tag.search(table[pid][1]))}
+    return self_waits(table, pids)
 
 
 def describe(jobs: list[tuple[int, str]]) -> str | None:
@@ -52,11 +60,11 @@ def describe(jobs: list[tuple[int, str]]) -> str | None:
                       *lines, "指揮へ PID と命令行を送り、この定時が起動した shell を確認してください。"])
 
 
-def stop_reason(orca: str) -> str | None:
+def stop_reason(orca: str, session: str | None) -> str | None:
     handle = os.environ.get("ORCA_TERMINAL_HANDLE")
     if not handle or not os.environ.get("ORCA_PANE_KEY"):
         return None
-    jobs = blockers(handle)
+    jobs = blockers(handle, session, os.getpid())
     if not jobs:
         return None
     try:
@@ -65,11 +73,11 @@ def stop_reason(orca: str) -> str | None:
         return None
 
 
-def precheck_reason(orca: str, workspace: str, panes: set[str]) -> str | None:
+def precheck_reason(orca: str, workspace: str, panes: dict[str, str | None]) -> str | None:
     try:
         terminals = hourly_runtime.orca_result(orca, "terminal", "list", "--worktree", f"path:{Path(workspace)}")
-        jobs = [job for term in terminals["terminals"] if hourly_runtime.pane_key(term) in panes
-                and term.get("handle") for job in blockers(term["handle"])]
+        jobs = [job for term in terminals["terminals"] if (pane := hourly_runtime.pane_key(term)) in panes
+                and term.get("handle") for job in blockers(term["handle"], panes[pane])]
         return describe(jobs)
     except (OSError, ValueError, LookupError, TypeError, subprocess.SubprocessError):
         return None

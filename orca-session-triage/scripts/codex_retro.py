@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "capture":
             event = json.load(sys.stdin)
             if event.get("hook_event_name") == "Stop" and (
-                reason := stop_reason(os.environ.get("ORCA_CLI_COMMAND", "orca"))
+                reason := stop_reason(os.environ.get("ORCA_CLI_COMMAND", "orca"), event.get("session_id"))
             ):
                 print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
             else:
