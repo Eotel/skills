@@ -11,3 +11,7 @@
 - 帳票・画面の見た目を選ぶ問いは、文だけで伺わない。担当に、全体の中の位置を枠で示し案を同じ文字列で描いたページを作らせ、open を確かめてから AskUserQuestion で伺う。 <!-- triage-retro:278f9552-ece6-581b-9afe-e47aaf716582 -->
 - AskUserQuestion の答えで、選んだ選択肢（投稿・merge など外へ出す操作）とメモが食い違うときは、許可として担当へ渡す前に読みを 1 問で確かめる。先にメモ付きのまま渡したら、確かめた答えで上書きを送る <!-- triage-retro:a39ef175-0051-5f45-a8c5-12ae7f2a7eb5 -->
 - 組織の secret が repo に渡っているかは、gh secret list --org（組織の管理者以外は 403）ではなく、gh api repos/<o>/<r>/actions/organization-secrets で読む。repo の secret は gh secret list -R で読む。 <!-- triage-retro:4974278a-ada9-57d1-8614-a51d99d22fa1 -->
+- 投稿の下書きに「分かりやすく」と回答された場合は、定時の担当が修正する。確認する点に番号を付け、各項目の用途を説明し、修正した全文をプレビューに添えて改めて確認する。 <!-- triage-retro:e82f8cc6-aa1e-545e-b840-2d2b77e33520 -->
+- `review-pr` の結果を担当へ中継するときは、Asana のレビュー状態は人の正式レビューと PR コメントに基づくことを伝える。独立レビューだけが届いた段階では「レビュー待ち」を維持する。 <!-- triage-retro:dcb16535-cf96-5c79-9e02-2a8278fca50a -->
+- `gh search prs --reviewed-by USER --updated ">=DATE"` は PR の更新日で絞り込み、結果は `--limit` 件まで返す。当日のレビューを確認するときは、各 PR の `gh pr view --json latestReviews` で対象 reviewer の `submittedAt` を照合する。 <!-- triage-retro:26a1db41-087b-5450-a933-6ed595c5df3f -->
+- UTF-8 の途中で切れたデータを macOS の `cut -c` に渡すと `Illegal byte sequence` で終了する。長い行を抜粋するときは、Python で `errors="replace"` を指定して UTF-8 としてデコードし、文字単位で切り詰める。 <!-- triage-retro:b2f1732c-d719-58ff-85ee-3293a001773c -->
