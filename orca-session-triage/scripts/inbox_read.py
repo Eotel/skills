@@ -838,6 +838,8 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
             gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca)
         if reason := gate.recent_send(sources):
             permissions[key] = ClaimPermission(False, reason)
+        elif gate.stopped_watch and ask_id in gate.unseen:
+            permissions[key] = ClaimPermission(True, gate.stopped_watch)
         elif not gate.refusal:
             permissions[key] = ClaimPermission(True, gate.stopped_reason)
         else:
@@ -896,7 +898,7 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
                                          if any(claim.id.startswith(f"{claimed}:") for claimed in ids))])
         lines = []
         for claimed in written:
-            previous = held.get(claimed)
+            previous = held.get(claimed) or held.get(claimed.partition(":")[0])
             lead = expected[0].by if expected else previous.lead_takeover if previous and previous.by == by else None
             record = {"id": claimed, "by": by, "ts": stamp}
             if lead:

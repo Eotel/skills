@@ -271,6 +271,8 @@ class LeadGate:
     unseen: frozenset[str] = frozenset()
     stopped_reason: str = ""
     sends: tuple[tuple[datetime, dict, frozenset[str]], ...] = ()
+    stopped_watch: str | None = None
+    unseen_sources: frozenset[str] = frozenset()
 
     def recent_send(self, targets: set[str]) -> str | None:
         wanted = targets | {Path(target).name for target in targets}
@@ -297,37 +299,44 @@ def lead_gate(since: str | None = None, *, allow_lead: str | None = None,
                                HANDOFFS.expanduser(), state=state)
     except (argparse.ArgumentTypeError, LookupError, subprocess.SubprocessError) as error:
         raise ValueError(str(error)) from error
+    unread = frozenset(str(item["id"]) for item in cast(list[dict], details.get("unseen_asks", [])))
+    stopped_watch = (f"指揮 {lead.name} の inbox watch が停止し、未読の ask が {len(unread)} 件あります"
+                     if unread and cast(dict, details.get("watch", {})).get("active") is False else None)
+    inbox, _ = inbox_read.paths()
+    reports = inbox_read.inbox_entries(inbox) if (cutoff is not None or stopped_watch) and inbox.is_file() else []
+    unseen_sources = frozenset(str(source) for report in reports if report.get("id") in unread
+                               for source in (report.get("handle"), report.get("worktree"), inbox_read.source_of(report))
+                               if source) if stopped_watch else frozenset()
     sends = []
     if cutoff is not None:
         board = timeline.entries(Path(os.environ.get("ORCA_BOARD_EVENTS") or timeline.BOARD_EVENTS).expanduser())
         sources = {tab["handle"] for tab in cast(list[dict], details["terminals"])}
-        inbox, _ = inbox_read.paths()
-        names = timeline.recorded_names(inbox_read.inbox_entries(inbox) if inbox.is_file() else [], board)
+        names = timeline.recorded_names(reports, board)
         sends = [(at, event, frozenset((to, names.get(to, to)))) for event in board
                  if event.get("type") == "send" and event.get("source") == "send"
                  and (event.get("from") in sources or event.get("worktree") == lead.name)
                  and (to := event.get("to"))
                  and (at := scan_sessions.parse_time(event.get("ts"))) is not None and at >= cutoff]
         sends.sort(key=lambda item: item[0], reverse=True)
-    unread = frozenset(str(item["id"]) for item in cast(list[dict], details.get("unseen_asks", [])))
-    if unread and cast(dict, details.get("watch", {})).get("active") is False:
-        return LeadGate(lead, unseen=unread, sends=tuple(sends),
-                        stopped_reason=f"指揮 {lead.name} の inbox watch が停止し、未読の ask が {len(unread)} 件あります")
     if (details.get("api_error")
             or any(not question.get("answered_elsewhere") for call in cast(list[dict], details["pending_questions"])
                    for question in call.get("questions") or [])
             or any(not item.get("handled_at") for item in cast(list[dict], details["queued_input"]))):
-        return LeadGate(lead, unseen=unread, sends=tuple(sends),
+        return LeadGate(lead, unseen=unread, sends=tuple(sends), stopped_watch=stopped_watch, unseen_sources=unseen_sources,
                         stopped_reason=f"指揮 {lead.name} に未回答の質問・未配信の入力・API エラーがあります")
     return LeadGate(lead, f"指揮 {lead.name} に未回答の質問・未配信の入力・API エラーがありません",
-                    unread, sends=tuple(sends))
+                    unread, sends=tuple(sends), stopped_watch=stopped_watch, unseen_sources=unseen_sources)
 
 
 def require_lead_stopped(targets: set[str], since: str | None = None, *, allow_lead: str | None = None,
                          state_file: Path | None = None, projects: Path | None = None,
                          orca: str | None = None) -> str | None:
     gate = lead_gate(since, allow_lead=allow_lead, state_file=state_file, projects=projects, orca=orca)
-    return gate.recent_send(targets) or gate.refusal
+    if reason := gate.recent_send(targets):
+        return reason
+    if gate.stopped_watch and gate.unseen_sources & (targets | {Path(target).name for target in targets}):
+        return None
+    return gate.refusal
 
 
 def search(directory: Path, words: list[str], since: datetime | None) -> int:

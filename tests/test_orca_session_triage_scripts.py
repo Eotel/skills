@@ -9478,6 +9478,13 @@ class HourlyStateTests(unittest.TestCase):
                               "handed_off_at": (at - timedelta(minutes=1)).isoformat()}])
         write_jsonl(self.root / "inbox.jsonl", [{"id": ask_id, "kind": "ask", "text": "Start here?"}])
         write_jsonl(self.root / "answers.jsonl", [{"id": ask_id, "how": "send", "note": "Start", "ts": at.isoformat()}])
+        covered_key = "spawn:acme/app#10"
+        state = hourly_state.read(self.state)
+        state["questions"]["answered-batch"] = {
+            "row": "/w/hourly", "decision": "assign-batch", "covers": [covered_key], "answer": "Start",
+            "asked_at": (at - timedelta(minutes=1)).isoformat(), "answered_at": at.isoformat(),
+        }
+        hourly_state.save(self.state, state)
         write_jsonl(answers, [{"id": str(index), "decision": key, "answer": "Start",
                                "decided_at": (at + timedelta(seconds=index == 1)).isoformat()}
                               for index, key in enumerate(keys)])
@@ -9492,7 +9499,7 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([(item["id"], item["answered_at"], item["age_minutes"]) for item in result],
                          [(keys[0], at.isoformat(), 120), (keys[-1], at.isoformat(), 120),
-                          (bound_key, at.isoformat(), 120)])
+                          (bound_key, at.isoformat(), 120), (covered_key, at.isoformat(), 120)])
         self.assertIn("回答済み・作業場なし", output)
         self.assertIn("age_minutes=120", output)
 
@@ -12600,7 +12607,9 @@ class InboxReadTests(unittest.TestCase):
             now = datetime.now(timezone.utc)
             lead = "/w/lead"
             ids = ["a" * 8, "b" * 8, "c" * 8]
-            entries = [{"id": ident, "kind": "ask", "worktree": f"lane-{index}"} for index, ident in enumerate(ids)]
+            entries: list[dict] = [{"id": ident, "kind": "ask", "worktree": f"lane-{index}"}
+                                   for index, ident in enumerate(ids)]
+            entries[0]["questions"] = [{"question": "First?"}, {"question": "Second?"}]
             write_jsonl(inbox, entries)
             write_jsonl(claims, [{"id": ident, "by": lead, "ts": (now - timedelta(minutes=age)).isoformat()}
                                  for ident, age in zip(ids, (25, 5, 25), strict=True)])
@@ -12619,17 +12628,24 @@ class InboxReadTests(unittest.TestCase):
                     patch.object(handoff, "last_sent_at", return_value=None), \
                     redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 self.assertIsNone(handoff.require_lead_stopped({"lane-0"}))
+                self.assertIsNotNone(handoff.require_lead_stopped({"lane-2"}))
+                permissions = inbox_read.claim_permissions(ids, entries, "/w/hourly")
+                self.assertEqual([permission.allowed for permission in permissions.values()], [True, True, False])
                 with cursor.with_name(cursor.name + ".lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.assertEqual(inbox_read.watch_status(cursor), {"active": True, "last_exit_at": last_exit})
                     self.assertIsNotNone(handoff.require_lead_stopped({"lane-0"}))
                     code = inbox_read.main(["claim", ",".join(ids), "--by", "/w/hourly", "--take-over"])
+                    part = ids[0] + ":1"
+                    self.assertEqual(inbox_read.main(["claim", part, "--by", "/w/hourly"]), 0)
                     saved_claims = inbox_read.read_claims(claims)
-                    inbox_read.check_claim_lead([ids[0]], entries, "/w/hourly", claims=saved_claims,
-                                               open_keys=frozenset(ids))
+                    self.assertEqual(saved_claims[part].lead_takeover, lead)
+                    open_keys = frozenset((*ids, part, ids[0] + ":2"))
+                    inbox_read.check_claim_lead([ids[0], part], entries, "/w/hourly", claims=saved_claims,
+                                               open_keys=open_keys)
                     with self.assertRaisesRegex(ValueError, ids[0]):
                         inbox_read.check_claim_lead([ids[0]], entries, "/w/other", claims=saved_claims,
-                                                   open_keys=frozenset(ids))
+                                                   open_keys=open_keys)
             self.assertEqual(code, 2)
             self.assertIn(f"claim 記録 {ids[0]}", out.getvalue())
             self.assertIn("25 分経過", out.getvalue())
@@ -12854,7 +12870,9 @@ class InboxReadTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(hourly_state.main(["--state-file", str(base / "state.json"), "stale-asks",
                         "--from", str(saved), "--orca", "test-orca", "--claude-projects", str(base / "projects"),
-                        "--decisions-file", str(base / "decisions.jsonl")]), 0)
+                        "--decisions-file", str(base / "decisions.jsonl"),
+                        "--handed-off-file", str(base / "handed-off.jsonl"),
+                        "--handoffs-dir", str(base / "handoffs")]), 0)
                 self.assertGreater(json.loads(out.getvalue())[0]["ask"]["claimed"]["inactive_minutes"], 15)
 
     def test_a_filtered_read_gives_no_offset_to_acknowledge(self) -> None:

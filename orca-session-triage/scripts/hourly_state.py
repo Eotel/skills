@@ -2031,11 +2031,13 @@ def stalled_spawns(rows: list[dict], state: dict, decided: Mapping[str, list[lea
                     and lead_decisions.genuine_answer(answer) and (at := delivered_answer_at(answer))):
                 answered[key] = at.isoformat()
     for question in state["questions"].values():
-        key, stamp = question.get("decision") or "", question.get("answered_at")
-        if (key.startswith("spawn:") and not question.get("withdrawn_at")
-                and question.get("answer") and (at := lead_decisions.moment(stamp))
-                and at > (lead_decisions.moment(answered.get(key)) or datetime.min.replace(tzinfo=timezone.utc))):
-            answered[key] = stamp
+        stamp = question.get("answered_at")
+        if question.get("withdrawn_at") or not question.get("answer") or not (at := lead_decisions.moment(stamp)):
+            continue
+        for key in (question.get("decision") or "", *(question.get("covers") or ())):
+            previous = lead_decisions.moment(answered.get(key))
+            if key.startswith("spawn:") and (previous is None or at > previous):
+                answered[key] = at.isoformat()
     due = {key: (stamp, int((now - at).total_seconds() // 60)) for key, stamp in answered.items()
            if (at := lead_decisions.moment(stamp)) and now - at >= timedelta(hours=2)}
     if not due:
