@@ -108,15 +108,20 @@ class Checkout:
     issues: frozenset[int]
     prs: frozenset[int]
     issue_urls: frozenset[str] = frozenset()
+    pr_refs: frozenset[tuple[str, int]] = frozenset()
 
     def works_on(self, issue: Issue) -> bool:
-        if issue.url.casefold() in self.issue_urls:
-            return True
-        explicit = any(url.endswith(f"/issues/{issue.number}") for url in self.issue_urls)
         repo = self.repo.casefold()
         target = issue.repo.casefold()
+        if f"https://github.com/{target}/issues/{issue.number}" in self.issue_urls:
+            return True
+        if any(pr_repo == target and number in issue.closing_prs for pr_repo, number in self.pr_refs):
+            return True
+        explicit_issue = any(url.endswith(f"/issues/{issue.number}") for url in self.issue_urls)
+        explicit_prs = {number for _, number in self.pr_refs}
         same_repo = repo == target or ("/" not in repo and repo == target.split("/")[1])
-        return same_repo and ((not explicit and issue.number in self.issues) or bool(self.prs & issue.closing_prs))
+        return same_repo and ((not explicit_issue and issue.number in self.issues) or
+                              bool((self.prs - explicit_prs) & issue.closing_prs))
 
 
 class WorktreeHost(Protocol):
@@ -164,6 +169,7 @@ class Intake:
     complete: frozenset[str]  # lowercased owner/name of each repository whose whole open list gh returned
     checkouts: tuple[Checkout, ...]
     without_open_pr: frozenset[str] = frozenset()
+    unverified_prs: frozenset[str] = frozenset()
 
     @cached_property
     def open_urls(self) -> frozenset[str]:
@@ -245,6 +251,7 @@ def checkout_of(row: dict) -> Checkout:
     if not slug and not row.get("environment"):
         slug = origin_slug(row["path"])
     items = [item for item in row.get("linked_items") or [] if isinstance(item, dict)]
+    pr_links = [linked, row.get("pr") or {}, *(item for item in items if item.get("type") == "pr")]
     return Checkout(
         identity=scan_sessions.row_identity(row),
         repo=slug or row.get("repo") or "",
@@ -253,7 +260,9 @@ def checkout_of(row: dict) -> Checkout:
         prs=frozenset([*(pr["number"] for pr in (linked, row.get("pr") or {}) if pr.get("number")),
                        *(item.get("number") for item in items if item.get("type") == "pr")]),
         issue_urls=frozenset(url.casefold() for item in items if item.get("type") == "issue"
-                             and isinstance(url := item.get("url"), str) and ISSUE_URL.fullmatch(url)))
+                             and isinstance(url := item.get("url"), str) and ISSUE_URL.fullmatch(url)),
+        pr_refs=frozenset((ref[1].casefold(), int(ref[2])) for pr in pr_links
+                          if (ref := scan_sessions.PR_URL.fullmatch(pr.get("url") or ""))))
 
 
 def issue_intake(state: Path, host: WorktreeHost) -> Intake | None:
@@ -271,16 +280,23 @@ def issue_intake(state: Path, host: WorktreeHost) -> Intake | None:
         return None
     read = {repo: open_issues(repo) for repo in repos}
     listed = {repo: issues for repo, issues in read.items() if issues is not None}
-    without_open_pr = set()
+    without_open_pr: set[str] = set()
+    unverified_prs: set[str] = set()
     for repo, issues in listed.items():
-        candidates = [issue.number for issue in issues if issue.labels & {"needs-triage", "ready-for-agent"}]
+        candidates = {issue.number: issue.url.casefold() for issue in issues
+                      if issue.labels & {"needs-triage", "ready-for-agent"}}
+        unverified_prs.update(candidates.values())
         try:
-            without_open_pr.update(url.casefold() for url, prs in issue_open_prs(repo, candidates).items() if not prs)
+            related = issue_open_prs(repo, list(candidates))
         except ValueError as error:
             print(f"hourly state: {error}", file=sys.stderr)
+            continue
+        unverified_prs.difference_update(url.casefold() for url in related)
+        without_open_pr.update(url.casefold() for url, prs in related.items() if not prs)
     return Intake(issues=tuple(issue for issues in listed.values() for issue in issues),
                   complete=frozenset(repo.lower() for repo, issues in listed.items() if len(issues) < ISSUE_LIMIT),
-                  checkouts=checkouts, without_open_pr=frozenset(without_open_pr))
+                  checkouts=checkouts, without_open_pr=frozenset(without_open_pr),
+                  unverified_prs=frozenset(unverified_prs))
 
 
 def import_issues(data: dict, intake: Intake) -> None:
@@ -317,6 +333,8 @@ def owner_report(data: dict, live: frozenset[str], intake: Intake | None) -> dic
             source = request.get("source") or {}
             if labels := triage_labels.get(source.get("url")):
                 request["source"] = {**source, "triage_labels": labels}
+            elif (source.get("url") or "").casefold() in intake.unverified_prs:
+                request["source"] = {**source, "triage_prs_unverified": True}
     return {
         "needs_owner": needs_owner,
         "closed_issues": [{"id": key, **request,
@@ -1372,8 +1390,10 @@ def question_references(questions: dict[str, dict]) -> dict[str, list[dict]]:
             for key, refs in wanted.items()}
 
 
-LINKED_PRS = ("closedByPullRequestsReferences(first: {n}, includeClosedPrs: true) {{ nodes {{ ...Linked }} }} "
-              "timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 50) {{ nodes {{ "
+LINKED_PRS = ("closedByPullRequestsReferences(first: {n}, includeClosedPrs: true) "
+              "{{ pageInfo {{ hasNextPage }} nodes {{ ...Linked }} }} "
+              "timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 50) "
+              "{{ pageInfo {{ hasPreviousPage }} nodes {{ "
               "... on CrossReferencedEvent {{ source {{ ... on PullRequest {{ ...Linked }} }} }} }} }}")
 LINKED = "fragment Linked on PullRequest { number title url mergedAt repository { nameWithOwner } }"
 OPEN_PRS = ("fragment Linked on PullRequest { url state isDraft updatedAt headRefName "
@@ -1395,11 +1415,14 @@ def issue_open_prs(repo: str, numbers: list[int]) -> dict[str, list[dict]]:
             issue = document.get(f"i{number}") or {}
             if issue.get("state") != "OPEN" or not issue.get("url"):
                 continue
-            closed_by = (issue.get("closedByPullRequestsReferences") or {}).get("nodes") or []
-            mentioned = ((event or {}).get("source")
-                         for event in (issue.get("timelineItems") or {}).get("nodes") or [])
-            references[issue["url"]] = [pr for pr in [*closed_by, *mentioned]
-                                        if isinstance(pr, dict) and pr.get("state") == "OPEN" and pr.get("url")]
+            closing = issue.get("closedByPullRequestsReferences") or {}
+            timeline = issue.get("timelineItems") or {}
+            mentioned = ((event or {}).get("source") for event in timeline.get("nodes") or [])
+            open_prs = [pr for pr in [*(closing.get("nodes") or []), *mentioned]
+                        if isinstance(pr, dict) and pr.get("state") == "OPEN" and pr.get("url")]
+            incomplete = closing.get("pageInfo", {}).get("hasNextPage") or timeline.get("pageInfo", {}).get("hasPreviousPage")
+            if open_prs or not incomplete:
+                references[issue["url"]] = open_prs
     return references
 
 
