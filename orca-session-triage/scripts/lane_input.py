@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -12,6 +13,7 @@ import subprocess
 from typing import Any
 import unicodedata
 
+import codex_inputs
 import hourly_runtime
 import inbox_read
 import orca_agent_status
@@ -34,10 +36,16 @@ def user_prompt(row: dict[str, Any]) -> str:
         text = scan_sessions.user_text(row) or ""
     else:
         payload = row.get("payload")
-        if not isinstance(payload, dict) or payload.get("type") != "message" or payload.get("role") != "user":
+        if not isinstance(payload, dict):
             return ""
-        text = scan_sessions.message_text(payload)
-        if text.lstrip().startswith("# AGENTS.md instructions"):
+        if row.get("type") == "event_msg" and payload.get("type") == "user_message":
+            text = payload.get("message")
+        elif row.get("type") == "response_item":
+            parts = list(codex_inputs.native_user_input(payload))
+            text = parts[0] if len(parts) == 1 else None
+        else:
+            text = None
+        if not isinstance(text, str) or text.lstrip().startswith(("# AGENTS.md instructions", codex_inputs.REPLY_OPEN)):
             return ""
     clean = INJECTED.sub("", text)
     if command := CLAUDE_SHIP.fullmatch(clean):
@@ -61,13 +69,20 @@ def lane_prompts(ask: dict[str, Any], after: datetime, panes: dict[str, dict[str
     if not path:
         return set(), []
     targets = {target for target in (handles.get(pane) or handle or lane,) if target}
-    prompts = []
+    inputs = []
     for row in retro.transcript_rows(Path(path).expanduser()):
         if (not isinstance(row, dict) or not (at := scan_sessions.parse_time(row.get("timestamp")))
                 or at <= after - QUEUED_WITHIN):
             continue
         if prompt := user_prompt(row):
-            prompts.append((prompt, at.astimezone(timezone.utc)))
+            inputs.append(((prompt, at.astimezone(timezone.utc)), row["type"]))
+    represented = Counter(pair for pair, kind in inputs if kind == "event_msg")
+    prompts = []
+    for pair, kind in inputs:
+        if kind == "response_item" and represented[pair]:
+            represented[pair] -= 1
+        else:
+            prompts.append(pair)
     return targets, prompts
 
 

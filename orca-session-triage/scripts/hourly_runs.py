@@ -2,7 +2,7 @@
 """List a triage workspace's scheduled hourly runs, newest first, one line each.
 
 Each line gives when the run was scheduled and started (local time), Orca's status,
-what the precheck printed when it skipped the run, the run's tab pane, and its Claude
+what the precheck printed when it skipped the run, the run's tab pane, and its provider's
 transcript, so neither Orca's automation records nor transcript paths that contain
 spaces have to be read by hand. `--json` prints the same fields as a list.
 
@@ -20,13 +20,15 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from typing import Any
 
-import cleanup_hourly_tabs
 import hourly_runtime
 import scan_sessions
+import triage_providers
+import triage_roles
 
 
 @dataclass
@@ -39,6 +41,7 @@ class Question:
     result_received: bool = False
     header: str = ""
     selector: str | None = None
+    question_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,8 +54,15 @@ class Conversation:
         return any(not question.result_received for question in self.questions)
 
 
-def conversation(path: Path) -> Conversation:
+def conversation(path: Path, provider: triage_providers.Provider | None = None) -> Conversation:
     """The last utterance and each AskUserQuestion, matched to its tool_result by id."""
+    if provider and provider.input_history:
+        history = provider.input_history(path)
+        last = next((event for event in reversed(history.events) if event["kind"] in ("user", "assistant")), None)
+        return Conversation({"role": last["kind"], "at": last["at"], "text": last["text"]} if last else {}, [
+            Question(call.id, question.wording, call.at, question.answered_at or None, question.answer or None,
+                     bool(question.answered_at), question.header, question_id=question.id)
+            for call in history.calls.values() for question in call.questions])
     tail: dict[str, str] = {}
     asked: dict[str, list[Question]] = {}
     with path.open(encoding="utf-8") as stream:
@@ -99,6 +109,7 @@ class Run:
     precheck: str
     pane: str
     transcript: str
+    provider: str | None
 
     def line(self) -> str:
         return " | ".join((self.scheduled or "-", self.status, f"started {self.started or '-'}",
@@ -111,13 +122,16 @@ def local_time(epoch_ms: object) -> str:
     return datetime.fromtimestamp(epoch_ms / 1000).astimezone().isoformat(timespec="seconds")
 
 
-def run_of(record: dict[str, Any], home: Path) -> Run:
+def run_of(record: dict[str, Any], home: Path, sessions: dict[str, triage_providers.Session] | None = None) -> Run:
     said = ((record.get("precheckResult") or {}).get("stdout") or "").strip()
-    transcript = cleanup_hourly_tabs.transcript_for(record, home)
+    sessions = sessions or {}
+    session = triage_providers.scheduled_session(record, home, sessions.get(record.get("terminalPaneKey") or ""),
+                                                 tuple(item.path for item in sessions.values()))
     return Run(scheduled=local_time(record.get("scheduledFor")), status=str(record.get("status") or ""),
                started=local_time(record.get("startedAt")),
                precheck=said.splitlines()[0] if record.get("status") == "skipped_precheck" and said else "",
-               pane=record.get("terminalPaneKey") or "", transcript=str(transcript) if transcript else "")
+               pane=record.get("terminalPaneKey") or "", transcript=str(session.path) if session else "",
+               provider=session.provider.agent_id if session else (record.get("usage") or {}).get("provider"))
 
 
 def selector_headers(screen: dict, pane: str) -> set[str] | None:
@@ -132,7 +146,7 @@ def selector_headers(screen: dict, pane: str) -> set[str] | None:
 
 
 def locate_selectors(orca: str, runs: list[Run], conversations: list[Conversation | None]) -> None:
-    pending = [(run.pane, question) for run, found in zip(runs, conversations)
+    pending = [(run.pane, question) for run, found in zip(runs, conversations) if run.provider == "claude"
                for question in (found.questions if found else []) if not question.result_received]
     if not pending:
         return
@@ -162,28 +176,12 @@ def locate_selectors(orca: str, runs: list[Run], conversations: list[Conversatio
                              else "表示中" if question.header in visible else "消えた")
 
 
-def triage_automation(orca: str, workspace: str) -> dict[str, Any]:
-    """The workspace's one scheduled triage automation; ValueError names the workspaces that have one instead."""
-    found = hourly_runtime.hourly_automations(orca)
-    here = os.path.realpath(workspace)
-    mine = [automation for automation in found if hourly_runtime.workspace_path(automation.get("workspaceId")) == here]
-    if len(mine) == 1:
-        return mine[0]
-    if mine:
-        raise ValueError(f"{len(mine)} scheduled triage automations run in {here}: "
-                         + ", ".join(str(automation.get("id")) for automation in mine))
-    elsewhere = sorted({hourly_runtime.workspace_path(automation.get("workspaceId")) or "-" for automation in found})
-    raise ValueError(f"no scheduled triage automation runs in {here}"
-                     + (f"; pass --workspace with one of: {', '.join(elsewhere)}" if elsewhere else ""))
-
-
 def set_prompt(orca: str, workspace: str, path: Path) -> int:
     """Replace the triage automation's prompt with the file's text, then compare what Orca reads back."""
     prompt = path.read_text(encoding="utf-8").removesuffix("\n")
-    if not prompt.startswith(hourly_runtime.HOURLY_PROMPT):
-        raise ValueError(f"{path} does not start with {hourly_runtime.HOURLY_PROMPT!r}: the scheduled-run tools "
-                         "find the automation by it")
-    automation_id = str(triage_automation(orca, workspace)["id"])
+    if not hourly_runtime.is_hourly_prompt(prompt):
+        raise ValueError(f"{path} must start with {hourly_runtime.HOURLY_PROMPT_TEXT!r} (optional leading slash)")
+    automation_id = str(hourly_runtime.triage_automation(orca, workspace)["id"])
     hourly_runtime.orca_result(orca, "automations", "edit", automation_id, "--prompt", prompt)
     saved = next((str(automation.get("prompt") or "")
                   for automation in hourly_runtime.orca_result(orca, "automations", "list")["automations"]
@@ -197,34 +195,78 @@ def set_prompt(orca: str, workspace: str, path: Path) -> int:
     return 0
 
 
+def automation_command(orca: str, workspace: str) -> list[str]:
+    automation = hourly_runtime.triage_automation(orca, workspace)
+    role = triage_roles.role_for("hourly", workspace)
+    current = str(automation.get("agentId") or "claude")
+    provider = triage_providers.adapter((role.agent_id if role else None) or current)
+    root = Path(__file__).absolute().parents[1]
+    body = (root / "references/hourly-prompt.md").read_text(encoding="utf-8").strip()
+    prefix = hourly_runtime.HOURLY_PROMPT if provider.slash_command else hourly_runtime.HOURLY_PROMPT_TEXT
+    prompt = f"{prefix}\n\n{body}"
+    precheck = [str(root / "scripts/precheck.py"), "--workspace", workspace]
+    if role_file := os.environ.get("ORCA_TRIAGE_ROLES"):
+        path = Path(role_file).expanduser().resolve()
+        precheck[:0] = ["env", f"ORCA_TRIAGE_ROLES={path}"]
+        instruction = f"スクリプトの実行時は ORCA_TRIAGE_ROLES={shlex.quote(str(path))} を設定する。"
+        if instruction not in prompt:
+            prompt += "\n\n" + instruction
+    command = [orca, "automations", "edit", automation["id"], "--prompt", prompt, "--precheck", shlex.join(precheck)]
+    if timeout := (automation.get("precheck") or {}).get("timeoutSeconds"):
+        command.extend(["--precheck-timeout", str(timeout)])
+    if provider.agent_id != current:
+        command.extend(["--provider", provider.agent_id])
+    if role and role.model:
+        args = shlex.split(automation.get("extraAgentArgs") or "") if provider.agent_id == current else []
+        indexes = {index for index, arg in enumerate(args) if arg == "--model"}
+        args = [arg for index, arg in enumerate(args) if not arg.startswith("--model=")
+                and index not in indexes and index - 1 not in indexes]
+        command.append("--extra-agent-args=" + shlex.join([*args, *provider.model_args(role.model)]))
+    elif provider.agent_id != current:
+        command.append("--extra-agent-args=")
+    return command
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--workspace", default=hourly_runtime.workspace_path(
-        os.environ.get("ORCA_WORKTREE_ID") or os.environ.get("ORCA_WORKTREE_PATH")),
-        help="triage workspace path (default: this Orca worktree)")
+    parser.add_argument("--workspace", help="triage workspace path (default: this Orca worktree)")
     parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"),
                         help="Orca CLI executable (default: $ORCA_CLI_COMMAND or orca)")
     parser.add_argument("--limit", type=int, default=12, help="newest runs to list (default: %(default)s)")
     parser.add_argument("--json", action="store_true", help="print the runs as a JSON list")
     parser.add_argument("--tail", action="store_true",
-                        help="include each run's last utterance and whether AskUserQuestion has no tool_result")
+                        help="include each run's last utterance and whether a question remains unanswered")
     parser.add_argument("--questions", action="store_true",
-                        help="include each AskUserQuestion, its answer, and when each was recorded")
+                        help="include each question, its answer, and when each was recorded")
     prompt = parser.add_mutually_exclusive_group()
     prompt.add_argument("--prompt", action="store_true",
                         help="print the prompt of the workspace's scheduled triage automation instead of its runs")
+    prompt.add_argument("--automation-command", action="store_true",
+                        help="print an edit command for the existing automation with the common prompt and precheck")
     prompt.add_argument("--set-prompt", type=Path, metavar="FILE",
                         help="replace that prompt with FILE's whole text (less its final newline; it must start "
-                             f"with {hourly_runtime.HOURLY_PROMPT}), read it back, and exit 1 printing the "
+                             f"with {hourly_runtime.HOURLY_PROMPT_TEXT}, optionally with a leading slash), "
+                             "read it back, and exit 1 printing the "
                              "difference when Orca keeps another")
     args = parser.parse_args(argv)
+    if args.automation_command and not args.workspace:
+        try:
+            if role := triage_roles.load_roles().get("hourly"):
+                args.workspace = str(role.workspace)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    args.workspace = args.workspace or hourly_runtime.workspace_path(
+        os.environ.get("ORCA_WORKTREE_ID") or os.environ.get("ORCA_WORKTREE_PATH"))
     if not args.workspace:
         parser.error("--workspace or ORCA_WORKTREE_ID is required")
-    if args.prompt or args.set_prompt:
+    if args.prompt or args.set_prompt or args.automation_command:
         try:
             if args.set_prompt:
                 return set_prompt(args.orca, args.workspace, args.set_prompt)
-            print(triage_automation(args.orca, args.workspace)["prompt"])
+            if args.automation_command:
+                print(shlex.join(automation_command(args.orca, args.workspace)))
+                return 0
+            print(hourly_runtime.triage_automation(args.orca, args.workspace)["prompt"])
             return 0
         except subprocess.CalledProcessError as error:
             print(f"hourly runs: orca {' '.join(error.cmd[1:3])} failed: "
@@ -238,8 +280,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"hourly runs: could not read Orca's automation runs: {error}", file=sys.stderr)
         return 1
     try:
-        runs = [run_of(record, Path.home()) for record in records]
-        conversations = ([conversation(Path(run.transcript)) if run.transcript else None for run in runs]
+        sessions = triage_providers.agent_sessions(Path(args.workspace).resolve())
+        runs = [run_of(record, Path.home(), sessions) for record in records]
+        conversations = ([conversation(Path(run.transcript), triage_providers.adapter(run.provider or "claude"))
+                          if run.transcript else None for run in runs]
                          if args.tail or args.questions else [None] * len(runs))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"hourly runs: could not read a transcript: {error}", file=sys.stderr)
@@ -259,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.tail:
             tail = found.tail if found else {}
             print(f"  tail {tail.get('at') or '-'} {tail.get('role') or '-'}: {tail.get('text') or '-'}")
-            print(f"  AskUserQuestion waiting: {found.waiting if found else None}")
+            print(f"  waiting for an answer: {found.waiting if found else None}")
         for question in found.questions if found and args.questions else []:
             print(f"  asked {question.asked_at or '-'}: {question.question}")
             print(f"  answered {question.answered_at or '-'}: {question.answer or '-'}")

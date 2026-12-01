@@ -31,10 +31,15 @@ from operator import attrgetter, itemgetter
 import os
 from pathlib import Path
 import re
+import subprocess
 
+import ask_state
 import lead_decisions
 import inbox_read
+import retro
 import scan_sessions
+import triage_providers
+import triage_roles
 
 # How ask-answers.jsonl records an answer send delivered to the ask, with and without --decision.
 DELIVERED = ("send --decision", "send")
@@ -50,6 +55,7 @@ QUESTION_WORD = re.compile(r"[一-龯々]{2,}|[ァ-ヺー]{2,}|[A-Za-z0-9_]{2,}"
 NOT_ANSWERS = ("remove:",)
 # The toolUseResult Claude Code writes when the user closes a tool's prompt, an AskUserQuestion's included.
 REJECTED = "User rejected tool use"
+CODEX_ASK_REF = re.compile(r"\[ask ([\w-]+(?::[1-9]\d*)?)\]")
 
 
 @dataclass(frozen=True)
@@ -274,6 +280,100 @@ def answered_questions(transcripts: Iterable[Path], since: datetime | None) -> l
 def transcripts_of(projects: Path, worktrees: Iterable[Path]) -> Iterator[Path]:
     for worktree in dict.fromkeys(worktrees):
         yield from sorted(scan_sessions.find_claude_dir(projects, str(worktree)).glob("*.jsonl"))
+
+
+@dataclass(frozen=True)
+class InputAnswer:
+    key: str
+    at: str
+    answer: str
+    workspace: Path
+    session: str
+
+
+def input_reference(identifier: str, wording: str, entries: list[dict]) -> tuple[str, frozenset[int]] | None:
+    refs = CODEX_ASK_REF.findall(wording)
+    if len(refs) > 1:
+        return None
+    declared = ask_state.reference(refs[0], entries) if refs else None
+    named = ask_state.reference(identifier, entries) if len(identifier.partition(":")[0]) >= ID_PREFIX else None
+    if refs and (not declared or named and named != declared):
+        return None
+    return declared or named
+
+
+def input_providers(roles: dict[str, triage_roles.Role], claims: dict[str, inbox_read.Claim], orca: str,
+                    ) -> set[tuple[Path, triage_providers.Provider]]:
+    sources = set()
+    for name, role in roles.items():
+        workspace = str(role.workspace)
+        if not any(ask_state.same_workspace(claim.by, workspace) for claim in claims.values()):
+            continue
+        if (provider := triage_providers.provider_for_role(name, role, orca)) and provider.input_history:
+            sources.add((role.workspace, provider))
+    return sources
+
+
+def provider_answers(entries: list[dict], claims: dict[str, inbox_read.Claim],
+                     recorded: dict[str, dict], *,
+                     sources: set[tuple[Path, triage_providers.Provider]] | None = None) -> Iterator[InputAnswer]:
+    withdrawn = inbox_read.withdrawal_times(entries)
+    pending = {ask.report["id"]: ask for ask in inbox_read.open_asks(entries, frozenset(recorded) | set(withdrawn))}
+    if sources is None:
+        sources = input_providers(triage_roles.load_roles(), claims, os.environ.get("ORCA_CLI_COMMAND", "orca"))
+    for workspace, provider in sources:
+        if (read := provider.input_history) is None:
+            continue
+        for path in triage_providers.transcript_paths(provider, workspace, Path.home()):
+            for call in read(path).calls.values():
+                for question in call.questions:
+                    if not question.answered_at:
+                        continue
+                    ref = input_reference(question.id, question.wording, entries)
+                    if ref is None or not (ask := pending.get(ref[0])) or inbox_read.is_handoff(ask.report):
+                        continue
+                    numbers = ref[1]
+                    if inbox_read.questions_of(ask.report):
+                        if len(numbers) != 1 or not numbers.issubset(ask.open_questions):
+                            continue
+                        key = f"{ref[0]}:{next(iter(numbers))}"
+                    elif numbers:
+                        continue
+                    else:
+                        key = ref[0]
+                    claim = claims.get(key) or claims.get(ref[0])
+                    if (claim is None or not ask_state.same_workspace(claim.by, str(workspace))
+                            or not (issued := scan_sessions.parse_time(claim.at))
+                            or not (asked := scan_sessions.parse_time(call.at)) or ask.at is None
+                            or not (confirmed := scan_sessions.parse_time(question.answered_at))
+                            or not ask.at <= issued <= asked <= confirmed):
+                        continue
+                    yield InputAnswer(key, question.answered_at, question.answer, workspace, provider.session_id(path))
+
+
+def reconcile_provider_answers(inbox: Path, log: Path, orca: str) -> None:
+    if not (roles := triage_roles.load_roles()):
+        return
+    claims_path = inbox_read.claims_path()
+    sources = input_providers(roles, inbox_read.read_claims(claims_path), orca)
+    if not sources:
+        return
+    with retro.locked(claims_path.with_name(claims_path.name + ".lock")):
+        entries = inbox_read.inbox_entries(inbox)
+        claims = inbox_read.read_claims(claims_path)
+        recorded = inbox_read.answer_records(log)
+        proofs: dict[str, list[InputAnswer]] = {}
+        for proof in provider_answers(entries, claims, recorded, sources=sources):
+            proofs.setdefault(proof.key, []).append(proof)
+        for key, candidates in proofs.items():
+            if len({proof.answer for proof in candidates}) != 1:
+                continue
+            proof = min(candidates, key=lambda item: datetime.fromisoformat(item.at))
+            current = inbox_read.answer_records(log)
+            if key in current or key.partition(":")[0] in current:
+                continue
+            inbox_read.record_answers(log, [key], inbox_read.PROVIDER_ANSWER, proof.answer, at=proof.at,
+                                      sender={"worktree": str(proof.workspace), "session": proof.session})
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

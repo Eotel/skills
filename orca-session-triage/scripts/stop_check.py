@@ -96,15 +96,16 @@ def question_decision(hook_input: dict[str, Any], orca: str, state_dir: Path,
     if hook_input.get("tool_name") != "AskUserQuestion" or not hook_input.get("cwd"):
         return None
     workspace = hook_input["cwd"]
-    state = read_json(state_dir / "hourly-state.json")
-    lead = (state.get("lead") or {}).get("worktree") if isinstance(state, dict) else None
+    document = read_json(state_dir / "hourly-state.json")
+    state = document if isinstance(document, dict) else {}
+    lead = hourly_state.appointed_lead(state)
     bindings: dict[int, list[str]] = {}
-    if isinstance(state, dict) and lead and ask_state.same_workspace(lead, workspace):
+    if lead and ask_state.same_workspace(str(lead), workspace):
         entries = hourly_state.inbox_entries()
         return duplicate_question(hook_input, state, state_dir, orca, bindings, entries=entries) or claim_call(
             hook_input, state_dir, bindings, entries, orca)
     try:
-        if not any((automation.get("prompt") or "").startswith("/orca-session-triage hourly")
+        if not any(hourly_runtime.is_hourly_prompt(automation.get("prompt") or "")
                    for automation in triage_automations(orca, workspace)):
             return None
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
@@ -116,12 +117,11 @@ def question_decision(hook_input: dict[str, Any], orca: str, state_dir: Path,
     questions = (hook_input.get("tool_input") or {}).get("questions") or []
     reasons = []
     entries = hourly_state.inbox_entries()
-    if duplicated := duplicate_question(hook_input, state if isinstance(state, dict) else {}, state_dir, orca,
-                                        bindings, entries=entries):
+    if duplicated := duplicate_question(hook_input, state, state_dir, orca, bindings, entries=entries):
         reasons.append(duplicated["hookSpecificOutput"]["permissionDecisionReason"])
     if not all(in_japanese(question) for question in questions):
         reasons.append("問いごとに、問い・選択肢・説明は、仮名か漢字を含む日本語で書いてください。")
-    if not (isinstance(state, dict) and (state.get("lead") or {}).get("worktree")):
+    if lead is None:
         return deny(reasons) or claim_call(hook_input, state_dir, bindings, entries, orca)
     pane = os.environ.get("ORCA_PANE_KEY")
     started = next((run.get("startedAt") for run in runs
