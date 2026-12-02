@@ -4918,7 +4918,6 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     import close_tabs  # It imports this module.
 
     saved = saved_rows(args.from_file)
-    drift = rm_check.scan_topic_blockers(Path(args.from_file))
     host = close_tabs.OrcaTabs(args.orca)
     caller = close_tabs.Caller.from_environment()
     projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
@@ -4937,8 +4936,7 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
             *([f"指揮の回答: {' '.join(str(decision.get('answer') or '').split())[:80]}"]
               if decision and not decision.get("allows_removal") else []),
             *([row["automation_blocker"]] if row.get("automation_blocker") else []),
-            *(["未配信の約束の送り先"] if row.get("pending_handoffs") else []),
-            *close_tabs.drift_holds(drift, row)])
+            *(["未配信の約束の送り先"] if row.get("pending_handoffs") else [])])
         for handle in tabs:
             if held:
                 print(f"{name}: {handle}: KEPT -> {held}")
