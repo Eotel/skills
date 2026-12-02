@@ -4943,7 +4943,9 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
             if held:
                 print(f"{name}: {handle}: KEPT -> {held}")
             elif handle in closable:
-                _, line = close_tabs.close_one(saved, handle, host, projects, inbox, caller,
+                own = [kept for kept in saved
+                       if kept.get("environment") == row.get("environment") and kept["path"] == row["path"]]
+                _, line = close_tabs.close_one(own, handle, host, projects, inbox, caller,
                                                args.state_file.expanduser())
                 refused = refused or ": NOT CLOSED -> " in line
                 print(f"{name}: {line}")
