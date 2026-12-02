@@ -300,10 +300,11 @@ final message and classed it.
 Every hourly run closes the `closable` tabs of `finished` worktrees (the
 verdict's class, else the scan's) without a question: `hourly_read.py` runs
 `scan_sessions.py --from SCAN_JSON --close-finished`, which closes each through
-`close_tabs.py` and prints one `NAME: HANDLE: CLOSED` or `KEPT -> why` line per
+`close_tabs.py` (which keeps a shell whose screen no longer ends at a bare
+prompt) and prints one `NAME: HANDLE: CLOSED` or `KEPT -> why` line per
 tab of those worktrees. A worktree with cleanup blockers, a lead's removal
-answer that keeps it, or an automation's workspace keeps its tabs, named with
-that reason. Report what closed, and read the row of each tab kept for a
+answer that keeps it, an automation's workspace, an undelivered handoff, or a
+topic-check hold keeps its tabs, named with that reason. Report what closed, and read the row of each tab kept for a
 reason other than unsent input. In other worktrees, shells close on the
 user's choice; agent sessions follow "Clearing done cards".
 

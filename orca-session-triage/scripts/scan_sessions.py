@@ -3933,7 +3933,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                             "the scan's) through close_tabs.py, which reads each tab again just before closing it, "
                             "and name each other tab such a row keeps, with why: one `NAME: HANDLE: CLOSED|KEPT -> "
                             "why` line per tab. A row with cleanup blockers, one the lead's removal answer keeps, "
-                            "and an automation's workspace keep their tabs. Exits 1 only when Orca refused to close a tab")
+                            "an automation's workspace, an undelivered handoff's destination, and a row "
+                            "the topic check holds keep their tabs. Exits 1 only when Orca refused to close a tab")
     views.add_argument("--wake", action="store_true",
                        help="with --from, print one line per row an API failure or interruption stopped: name | its agent's tab | "
                             "what it needs (通信断: wake it, 利用上限: wait until it resets, ログイン切れ: a person "
@@ -4917,6 +4918,7 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     import close_tabs  # It imports this module.
 
     saved = saved_rows(args.from_file)
+    drift = rm_check.scan_topic_blockers(Path(args.from_file))
     host = close_tabs.OrcaTabs(args.orca)
     caller = close_tabs.Caller.from_environment()
     projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
@@ -4926,22 +4928,27 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
             continue
         name = row_name(row)
         closable = row.get("closable") or []
-        others = [handle for handle in dict.fromkeys(
-            [*(tab.get("handle") for tab in row.get("terminals") or []),
-             *(card.get("handle") for card in row.get("done_cards") or [])]) if handle and handle not in closable]
+        tabs = [handle for handle in dict.fromkeys(
+            [*closable, *(tab.get("handle") for tab in row.get("terminals") or []),
+             *(card.get("handle") for card in row.get("done_cards") or [])]) if handle]
         decision = row.get("removal_decision") or {}
-        held = ("。".join(row.get("cleanup_blockers") or [])
-                or (f"指揮の回答: {' '.join(str(decision.get('answer') or '').split())[:80]}"
-                    if decision and not decision.get("allows_removal") else row.get("automation_blocker")))
-        for handle in closable:
+        held = "。".join([
+            *(row.get("cleanup_blockers") or []),
+            *([f"指揮の回答: {' '.join(str(decision.get('answer') or '').split())[:80]}"]
+              if decision and not decision.get("allows_removal") else []),
+            *([row["automation_blocker"]] if row.get("automation_blocker") else []),
+            *(["未配信の約束の送り先"] if row.get("pending_handoffs") else []),
+            *close_tabs.drift_holds(drift, row)])
+        for handle in tabs:
             if held:
                 print(f"{name}: {handle}: KEPT -> {held}")
-                continue
-            _, line = close_tabs.close_one(saved, handle, host, projects, inbox, caller, args.state_file.expanduser())
-            refused = refused or ": NOT CLOSED -> " in line
-            print(f"{name}: {line}")
-        for handle in others:
-            print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
+            elif handle in closable:
+                _, line = close_tabs.close_one(saved, handle, host, projects, inbox, caller,
+                                               args.state_file.expanduser())
+                refused = refused or ": NOT CLOSED -> " in line
+                print(f"{name}: {line}")
+            else:
+                print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
     return 1 if refused else 0
 
 

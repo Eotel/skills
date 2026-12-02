@@ -3218,11 +3218,13 @@ class ScanCommandTests(unittest.TestCase):
                     "closable": closable, "meaningful_tabs": [h for h, _ in tabs if h not in closable], **extra}
 
         saved.write_text(json.dumps([
-            row("merged", "finished", ["term_shell"], ("term_shell", None), ("term_draft", "claude"),
-                draft_tabs=["term_draft"]),
+            row("merged", "finished", ["term_shell", "term_busy"], ("term_shell", None), ("term_busy", None),
+                ("term_draft", "claude"), draft_tabs=["term_draft"]),
             row("kept", "finished", ["term_kept"], ("term_kept", None)),
             row("asking", "waiting", ["term_idle"], ("term_idle", None)),
+            row("daily", "finished", ["term_auto"], ("term_auto", None), automation_blocker="自動実行『日報』の作業場"),
         ]))
+        screens = {"term_shell": ["~/w/app/merged", "❯"], "term_busy": ["~/w/app/merged", "❯ just test"]}
         write_jsonl(decisions, [{"id": "1", "decision": "remove:/w/app/kept", "answer": "残す（配備の確認まで）",
                                  "decided_at": "2026-12-01T04:00:00Z"}])
         closed: list[str] = []
@@ -3230,8 +3232,12 @@ class ScanCommandTests(unittest.TestCase):
         def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if argv[1:3] == ["worktree", "ps"]:
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"worktrees": []}}), "")
+            handle = argv[argv.index("--terminal") + 1]
+            if argv[1:3] == ["terminal", "read"]:
+                screen = {"terminal": {"source": "screen", "tail": screens[handle]}}
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": screen}), "")
             self.assertEqual(argv[1:3], ["terminal", "close"])
-            closed.append(argv[argv.index("--terminal") + 1])
+            closed.append(handle)
             return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
 
         with patch.object(close_tabs.subprocess, "run", side_effect=orca), redirect_stdout(io.StringIO()) as out:
@@ -3241,8 +3247,10 @@ class ScanCommandTests(unittest.TestCase):
         self.assertEqual((code, closed), (0, ["term_shell"]))
         lines = out.getvalue().splitlines()
         self.assertIn("merged: term_shell: CLOSED", lines)
+        self.assertIn("merged: term_busy: KEPT -> シェルがプロンプトで止まっていない（走査の後の入力か実行）", lines)
         self.assertIn("merged: term_draft: KEPT -> 未送信の入力", lines)
         self.assertTrue(any(line.startswith("kept: term_kept: KEPT -> 指揮の回答: 残す") for line in lines), lines)
+        self.assertIn("daily: term_auto: KEPT -> 自動実行『日報』の作業場", lines)
         self.assertFalse(any("asking" in line for line in lines), lines)
 
     def test_removal_specs_use_structured_approval_even_with_meaningful_tabs(self) -> None:
