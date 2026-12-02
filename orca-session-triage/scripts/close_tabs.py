@@ -290,16 +290,20 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
     try:
         agents = [tab.get("agent") for source in ("terminals", "done_cards") for tab in row.get(source) or []
                   if tab.get("handle") == handle and tab.get("agent")]
-        if isinstance(host, OrcaTabs) and agents:
+        shell = not agents and any(tab.get("handle") == handle for tab in row.get("terminals") or [])
+        if isinstance(host, OrcaTabs) and (agents or shell):
             environment = row.get("environment")
             key = environment, handle
             frames = scan_sessions.read_screens(host.orca, [{"_environment": environment, "handle": handle}])
             frame = scan_sessions.rendered(frames.get(key))
             if frame is None:
                 return False, f"{handle}: KEPT -> 画面を確認できない"
-            agent = "codex" if "codex" in agents else agents[0]
-            empty = scan_sessions.composer_empty(frame, agent)
-            if scan_sessions.has_draft(frame) or empty is False:
+            lines = [line.strip() for line in scan_sessions.screen_lines(frame) if line.strip()]
+            agent = "codex" if "codex" in agents else (agents or [None])[0]
+            empty = scan_sessions.composer_empty(frame, agent) if agent else None
+            if shell and (not lines or lines[-1] not in scan_sessions.BARE_PROMPTS):
+                return False, f"{handle}: KEPT -> シェルがプロンプトで止まっていない（走査の後の入力か実行）"
+            if agent and (scan_sessions.has_draft(frame) or empty is False):
                 return False, f"{handle}: KEPT -> 未送信の入力"
             if agent == "codex" and empty is None:
                 return False, f"{handle}: KEPT -> 入力欄を確認できない"
@@ -309,6 +313,14 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
     except (OSError, sqlite3.Error, subprocess.SubprocessError, RuntimeError, ValueError, KeyError) as error:
         return False, f"{handle}: NOT CLOSED -> {error}"
     return True, f"{handle}: CLOSED"
+
+
+def drift_holds(drift: dict[Path, list[str]], row: dict | None) -> list[str]:
+    """The topic-check reasons that keep a row's tabs (`rm_check.scan_topic_blockers`)."""
+    path = Path(row["path"]) if row else None
+    return [reason for target, reasons in drift.items() if path and
+            (target == path if row and row.get("environment") else target.resolve() == path.resolve())
+            for reason in reasons]
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -354,10 +366,7 @@ def main(argv: Sequence[str] | None = None, host: TabHost | None = None) -> int:
     caller = Caller.from_environment()
     results = []
     for row, handle in unique.values():
-        path = Path(row["path"]) if row else None
-        held = [reason for target, reasons in drift.items() if path and
-                (target == path if row and row.get("environment") else target.resolve() == path.resolve())
-                for reason in reasons]
+        held = drift_holds(drift, row)
         if held:
             results.append((False, f"{handle}: KEPT -> {'・'.join(held)}"))
         else:

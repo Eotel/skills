@@ -286,15 +286,27 @@ then `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>`.
 
 A worktree's `closable` list names the tabs it can lose while the checkout stays:
 shells whose last line is a bare prompt (`❯`, `➜`, `✗`, `$`, `%`) with no
-output for `--shell-idle-minutes` (a finished `Setup` tab, a spare shell; on
+output for `--shell-idle-minutes` (a finished `Setup` tab, a spare shell, the
+shell a finished lane leaves; Orca keeps output times in its app's memory, so a
+local shell without one counts from the Orca app's start; on
 another Mac, where Orca lists most shells without output or its time, a
 rendered screen ending at a bare prompt, whatever direnv printed above it),
 and, once the worktree is `finished` or `stalled`, its agent sessions, unless the final
 message says work continues: a background job may still run in that tab. A
 helper agent in a `working` or `waiting` worktree stays: its lead may send it
 the next round. An `unsure` worktree keeps its agents until you have read the
-final message and classed it. Shells close on the user's choice; agent sessions
-follow "Clearing done cards".
+final message and classed it.
+
+Every hourly run closes the `closable` tabs of `finished` worktrees (the
+verdict's class, else the scan's) without a question: `hourly_read.py` runs
+`scan_sessions.py --from SCAN_JSON --close-finished`, which closes each through
+`close_tabs.py` (which keeps a shell whose screen no longer ends at a bare
+prompt) and prints one `NAME: HANDLE: CLOSED` or `KEPT -> why` line per
+tab of those worktrees. A worktree with cleanup blockers, a lead's removal
+answer that keeps it, an automation's workspace, an undelivered handoff, or a
+topic-check hold keeps its tabs, named with that reason. Report what closed, and read the row of each tab kept for a
+reason other than unsent input. In other worktrees, shells close on the
+user's choice; agent sessions follow "Clearing done cards".
 
 1. `scripts/close_tabs.py --from SCAN_JSON <handle> ...` with the approved
    handles and the scan that listed them (`--cards` with `--from` prints this

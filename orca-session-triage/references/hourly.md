@@ -213,7 +213,10 @@ At the start, run
 `~/.claude/skills/orca-session-triage/scripts/hourly_read.py`.
 It runs cleanup, lead-state, open-asks, unanswered decisions, pending hourly
 state, the last handoff, scan, backlog-watch, Asana status, topic checks, and
-tracker gaps in parallel. After a successful scan it runs stale-asks against that scan. Each
+tracker gaps in parallel. After a successful scan it runs stale-asks against that scan,
+and `close-finished`, which closes the closable tabs of finished worktrees and
+names each tab they keep (`references/cleanup.md`, "Closing tabs in a kept
+worktree"). Each
 invocation prints its unique directory under `~/.cache/orca-session-triage/reads`
 and writes `results.json` there; its last line prints that path and shape.
 `results.json` is a JSON array (not an object) with one record per command,

@@ -75,6 +75,8 @@ class TriageProviderTests(unittest.TestCase):
             "TRIAGE_READ_OFFSET": str(self.cursor), "ORCA_CLI_COMMAND": "fixture-orca",
             "TRIAGE_HOST": "fixture", "ORCA_BOARD_EVENTS": str(self.home / "events.jsonl"),
         }))
+        for key in ("ORCA_PANE_KEY", "ORCA_WORKTREE_ID", "ORCA_WORKTREE_PATH"):
+            os.environ.pop(key, None)
         self.enterContext(patch.object(Path, "home", return_value=self.home))
         self.enterContext(patch.object(inbox_read, "LEAD_WATCH_CURSOR", self.home / "watch.offset"))
         self.enterContext(patch.object(scan_sessions, "running_claude_transcripts", return_value={}))

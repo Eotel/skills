@@ -379,6 +379,11 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
             display.setdefault(worktree, label)
         for line in display.values():
             emit(line)
+    if name == "close-finished" and result.get("stdout"):
+        lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
+        closed = [line for line in lines if line.endswith(": CLOSED")]
+        emit(f"{name}: finished の作業場のタブ 閉じた {len(closed)} | 残した {len(lines) - len(closed)}")
+        print_preview(name, [*closed, *(line for line in lines if line not in closed)], Path(result["stdout"]), emit)
     if result["exit_code"] != 0 or name not in ("open-asks", "stale-asks", "pr-followups"):
         return
     path = Path(result["result"])
@@ -575,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         retry_network(tasks, finished, directory, timeout, backlog_before, reachable, emit)
         results = [inbox, *(finished[task.name] for task in tasks)]
         scan = next(item for item in results if item["name"] == "scan")
-        dependent = ("stale-asks", "requests-needing-owner", "pr-followups")
+        dependent = ("stale-asks", "requests-needing-owner", "pr-followups", "close-finished")
         if scan["exit_code"] == 0:
             stale_file = directory / "stale-asks.partial.json"
             command = [str(Path(__file__).with_name("hourly_state.py")), "--state-file", str(args.state_file.expanduser())]
@@ -584,6 +589,8 @@ def main(argv: list[str] | None = None) -> int:
                 ReadTask("stale-asks", [*command, "stale-asks", *common, "--out", str(stale_file)], True, stale_file),
                 ReadTask("requests-needing-owner", [*command, "requests-needing-owner", *common], True),
                 ReadTask("pr-followups", [str(Path(__file__)), "--scan-prs", str(scan["result"])], True),
+                ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")), *common,
+                                            "--state-file", str(args.state_file.expanduser()), "--close-finished"]),
             ]
             with ThreadPoolExecutor(max_workers=len(followups)) as pool:
                 after_scan = {}
@@ -601,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
                 results.append(skipped)
         compare_reads(results, history)
         json_output.emit(results, results_path)
-        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch"}
+        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch", "close-finished"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
             print_read(result, now, emit)
         if scan["exit_code"] == 0:

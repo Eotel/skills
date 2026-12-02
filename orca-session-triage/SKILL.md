@@ -278,7 +278,11 @@ Before assigning new work or sending additional instructions to a lane, apply
   row's `closable`, `meaningful_tabs`, and done-card handles): closes tabs the saved
   scan listed, and keeps each one whose worktree's transcripts, triage inbox
   reports, or agent states in Orca, other than the calling session's own,
-  changed after the scan started. Close tabs through it.
+  changed after the scan started, and each shell whose screen no longer ends at
+  a bare prompt. Close tabs through it.
+  `scripts/scan_sessions.py --from SCAN_JSON --close-finished` runs it for
+  every finished row's `closable` tabs and names each tab such a row keeps;
+  `hourly_read.py` runs it after each scan (`references/cleanup.md`).
 - `scripts/stall_watch.py run`: judges the newest saved scan, with this Mac's
   transcripts, rollouts, and background jobs read again, by seven fixed rules
   (its `--help`): a wait loop
