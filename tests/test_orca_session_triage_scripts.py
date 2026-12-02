@@ -3223,7 +3223,10 @@ class ScanCommandTests(unittest.TestCase):
             row("kept", "finished", ["term_kept"], ("term_kept", None)),
             row("asking", "waiting", ["term_idle"], ("term_idle", None)),
             row("daily", "finished", ["term_auto"], ("term_auto", None), automation_blocker="自動実行『日報』の作業場"),
+            row("drifted", "finished", ["term_drift"], ("term_drift", None)),
         ]))
+        fixer = {"pr": "https://github.com/acme/app/pull/9", "worktree": "/w/app/drifted", "commands": ["asana_sync.py"]}
+        (self.dir / "topic-check.stdout").write_text(f"{close_tabs.rm_check.TOPIC_FIXER_JSON}{json.dumps(fixer)}\n")
         screens = {"term_shell": ["~/w/app/merged", "❯"], "term_busy": ["~/w/app/merged", "❯ just test"]}
         write_jsonl(decisions, [{"id": "1", "decision": "remove:/w/app/kept", "answer": "残す（配備の確認まで）",
                                  "decided_at": "2026-12-01T04:00:00Z"}])
@@ -3251,6 +3254,8 @@ class ScanCommandTests(unittest.TestCase):
         self.assertIn("merged: term_draft: KEPT -> 未送信の入力", lines)
         self.assertTrue(any(line.startswith("kept: term_kept: KEPT -> 指揮の回答: 残す") for line in lines), lines)
         self.assertIn("daily: term_auto: KEPT -> 自動実行『日報』の作業場", lines)
+        self.assertIn("drifted: term_drift: KEPT -> topic check で修正担当に指定されています"
+                      "（https://github.com/acme/app/pull/9、asana_sync.py）", lines)
         self.assertFalse(any("asking" in line for line in lines), lines)
 
     def test_removal_specs_use_structured_approval_even_with_meaningful_tabs(self) -> None:
