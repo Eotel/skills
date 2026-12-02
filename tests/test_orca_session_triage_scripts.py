@@ -907,6 +907,20 @@ class ClassifyTests(unittest.TestCase):
 
         self.assertEqual(result["/w/a"], ["term_shell", "term_setup"])
 
+    def test_a_shell_without_an_output_time_is_quiet_since_the_orca_app_started(self) -> None:
+        # 2026-12-02: 13 of the 15 tabs the lead closed by hand were such shells left by finished lanes.
+        merged = worktree("/w/left", pr={"number": 1, "state": "merged"})
+        shell = {**terminal("/w/left", None, "term_left", title=None, preview=PROMPT, orphaned=True),
+                 "connected": True, "lastOutputAt": None}
+
+        def closable(app_started: float | None) -> list[str]:
+            [row] = scan.build_inventory([merged], [shell], self.projects, {}, "要判断", now=NOW,
+                                         app_started=app_started)
+            return row["closable"]
+
+        self.assertEqual((closable(NOW - 90 * 60), closable(NOW - 5 * 60), closable(None)),
+                         (["term_left"], [], []))
+
     def test_another_macs_shells_without_output_close_when_their_screen_ends_at_a_bare_prompt(self) -> None:
         # MBP16 lists 23 of its 24 shell tabs with neither preview nor output time.
         remote: dict = {**worktree("/remote/shells", "working"), "_environment": "macbook-pro-16"}
@@ -3193,6 +3207,44 @@ class ScanCommandTests(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines(),
                          [f"/w/app/{name} {9 if name == 'named-by-pr' else '-'}" for name in names])
 
+    def test_close_finished_closes_finished_rows_tabs_and_names_each_tab_it_keeps(self) -> None:
+        # 2026-12-02: no hourly run closed the tabs of lanes whose PR had merged; the lead closed them by hand.
+        saved, decisions = self.dir / "scan.json", self.dir / "decisions.jsonl"
+
+        def row(name: str, kind: str, closable: list[str], *tabs: tuple[str, str | None], **extra: object) -> dict:
+            return {"path": f"/w/app/{name}", "repo": "app", "class": kind, "scanned_at": "2026-12-02T01:00:00Z",
+                    "agent_ownership_observed": True,
+                    "terminals": [{"handle": handle, "agent": agent} for handle, agent in tabs],
+                    "closable": closable, "meaningful_tabs": [h for h, _ in tabs if h not in closable], **extra}
+
+        saved.write_text(json.dumps([
+            row("merged", "finished", ["term_shell"], ("term_shell", None), ("term_draft", "claude"),
+                draft_tabs=["term_draft"]),
+            row("kept", "finished", ["term_kept"], ("term_kept", None)),
+            row("asking", "waiting", ["term_idle"], ("term_idle", None)),
+        ]))
+        write_jsonl(decisions, [{"id": "1", "decision": "remove:/w/app/kept", "answer": "残す（配備の確認まで）",
+                                 "decided_at": "2026-12-01T04:00:00Z"}])
+        closed: list[str] = []
+
+        def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv[1:3] == ["worktree", "ps"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"worktrees": []}}), "")
+            self.assertEqual(argv[1:3], ["terminal", "close"])
+            closed.append(argv[argv.index("--terminal") + 1])
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        with patch.object(close_tabs.subprocess, "run", side_effect=orca), redirect_stdout(io.StringIO()) as out:
+            code = scan.main(["--from", str(saved), "--close-finished", "--decisions-file", str(decisions),
+                              "--claude-projects", str(self.dir / "projects")])
+
+        self.assertEqual((code, closed), (0, ["term_shell"]))
+        lines = out.getvalue().splitlines()
+        self.assertIn("merged: term_shell: CLOSED", lines)
+        self.assertIn("merged: term_draft: KEPT -> 未送信の入力", lines)
+        self.assertTrue(any(line.startswith("kept: term_kept: KEPT -> 指揮の回答: 残す") for line in lines), lines)
+        self.assertFalse(any("asking" in line for line in lines), lines)
+
     def test_removal_specs_use_structured_approval_even_with_meaningful_tabs(self) -> None:
         saved, decisions = self.dir / "scan.json", self.dir / "decisions"
         saved.write_text(json.dumps([{"path": f"/w/app/{name}", "class": "stalled", "repo": "app",
@@ -3417,6 +3469,7 @@ class ScanCommandTests(unittest.TestCase):
               patch.object(scan, "running_claude_transcripts", return_value={}),
               patch.object(scan, "process_table", return_value={}),
               patch.object(scan.rm_check, "process_table", return_value={}),
+              patch.object(scan, "orca_app_started", return_value=None),
               redirect_stdout(io.StringIO()) as out):
             self.assertEqual(scan.main(["--orca", "orca", "--codex-sessions", str(rollouts), "--since-hours", "0",
                                         "--claude-projects", str(self.dir / "claude"), "--only", "other/codex-lane",
@@ -4330,7 +4383,8 @@ class ScanCommandTests(unittest.TestCase):
         replies = [{"terminals": [terminal(path, "claude")]},
                    {"terminal": {"source": "screen",
                                  "tail": ["変更を適用しますか？", "❯ 1. 適用する", "2. 保留する",
-                                          "Enter to select · Tab/Arrow keys to navigate · Esc to cancel"]}}]
+                                          "Enter to select · Tab/Arrow keys to navigate · Esc to cancel"]}},
+                   {"app": {}}]
         with patch.object(hourly_runtime, "worktree_page", return_value={"worktrees": [worktree(path, "waiting")]}), \
                 patch.object(scan, "orca_payload", side_effect=replies), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(scan.main(["--from", str(saved), "--recheck", "app/lane",
@@ -12074,7 +12128,7 @@ class HourlyReadTests(unittest.TestCase):
 
             def run(args: list[str], *, stdout: TextIO, stderr: TextIO,
                     text: bool, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-                command = Path(args[0]).name
+                command = Path(args[0]).name + (" --close-finished" if "--close-finished" in args else "")
                 calls.append((command, timeout))
                 if args[1:2] == ["read"]:
                     stdout.write("NEXT_OFFSET=0\n")
@@ -12157,7 +12211,8 @@ class HourlyReadTests(unittest.TestCase):
                 if args[1:2] == ["read"]:
                     stdout.write("NEXT_OFFSET=0\n")
                     return subprocess.CompletedProcess(args, 0)
-                dependent = any(arg in args for arg in ("stale-asks", "requests-needing-owner", "--scan-prs"))
+                dependent = any(arg in args for arg in ("stale-asks", "requests-needing-owner", "--scan-prs",
+                                                        "--close-finished"))
                 reads_answers = any(command in args for command in ("lead-state", "unanswered", "pending", "--review-out"))
                 if reads_answers:
                     self.assertTrue((directory / "current" / "open-asks.json").is_file())
@@ -12177,6 +12232,9 @@ class HourlyReadTests(unittest.TestCase):
                 if "requests-needing-owner" in args:
                     stdout.seek(0)
                     stdout.write('{"needs_owner":[],"closed_issues":[]}\n')
+                if "--close-finished" in args:
+                    stdout.seek(0)
+                    stdout.write("merged: term_a: KEPT -> 未送信の入力\nmerged: term_b: CLOSED\n")
                 if "--review-out" in args:
                     Path(args[args.index("--review-out") + 1]).write_text(json.dumps({"rows": [{"path": "/w/a"}]}))
                 return subprocess.CompletedProcess(args, 0)
@@ -12186,18 +12244,20 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(code, 1)
             run_dir = (directory / "current").resolve()
             result = json.loads((run_dir / "results.json").read_text())
-            self.assertEqual(len(seen), 15)
+            self.assertEqual(len(seen), 16)
             self.assertEqual({item["name"]: item["exit_code"] for item in result}, {
                 "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
                 "pending": 0, "handoff-last": 0, "scan": 0, "backlog-watch": 124,
                 "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "stale-asks": 0,
-                "requests-needing-owner": 0, "pr-followups": 0})
+                "requests-needing-owner": 0, "pr-followups": 0, "close-finished": 0})
             self.assertEqual(json.loads((run_dir / "scan.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "lead-state.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "asana99-status.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "tracker-gaps.json").read_text()), {"gaps": [], "new": [], "gone": []})
             self.assertIn("topic unavailable", (run_dir / "topic-check.stderr").read_text())
             self.assertIn("topic-check: exit 7", out.getvalue())
+            self.assertIn("close-finished: finished の作業場のタブ 閉じた 1 | 残した 1\nmerged: term_b: CLOSED\n",
+                          out.getvalue())
             self.assertIn(str(run_dir), out.getvalue())
             self.assertIn(f"review queue: {run_dir.resolve() / 'review-queue.json'}（1 行）／分類: orca-row-classify {run_dir.resolve()}",
                           out.getvalue())
@@ -12218,7 +12278,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual({tuple(item) for item in result},
                              {("name", "command", "exit_code", "stdout", "stderr", "result", "error",
                                "retry", "compared_to", "changes", "read_at", "next_offset")})
-            self.assertEqual({item["error"] for item in result[-3:]}, {"skipped: scan failed"})
+            self.assertEqual({item["error"] for item in result[-4:]}, {"skipped: scan failed"})
 
 
 class HourlyTabCleanupTests(unittest.TestCase):

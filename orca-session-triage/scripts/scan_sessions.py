@@ -993,14 +993,21 @@ def classify(row: dict, decision_marker: str) -> tuple[str, list[str]]:
     return "stalled", [state] if state else []
 
 
-def shell_is_idle(term: dict, now: float, idle_minutes: float, screen: dict | None = None) -> bool:
-    """A quiet shell at a bare prompt; remote shells without output metadata use their rendered screen."""
+def shell_is_idle(term: dict, now: float, idle_minutes: float, screen: dict | None = None,
+                  app_started: float | None = None) -> bool:
+    """A quiet shell at a bare prompt; remote shells without output metadata use their rendered screen.
+
+    Orca keeps a tab's output time in its app's memory from the app's start (`app_started`, this Mac's), so a local
+    shell without one has been quiet since then.
+    """
     last_output = term.get("lastOutputAt")
     if term.get("_environment") and not term.get("preview") and last_output is None:
         lines = [line.strip() for line in screen_lines(rendered(screen) or {}) if line.strip()]
         return bool(lines) and lines[-1] in BARE_PROMPTS
     lines = [line.strip() for line in (term.get("preview") or "").splitlines() if line.strip()]
-    quiet = last_output is not None and now - last_output / 1000 >= idle_minutes * 60
+    quiet_since = last_output / 1000 if last_output is not None else (
+        None if term.get("_environment") else app_started)
+    quiet = quiet_since is not None and now - quiet_since >= idle_minutes * 60
     return bool(lines) and lines[-1] in BARE_PROMPTS and quiet
 
 
@@ -1017,11 +1024,11 @@ def agents_done(row: dict) -> bool:
 
 
 def closable_terminals(agents_closable: bool, terms: list[dict], now: float, idle_minutes: float,
-                       screens: Screens) -> list[str]:
+                       screens: Screens, app_started: float | None = None) -> list[str]:
     """Handles to close in a kept worktree: idle shells, plus agents once nothing is pending."""
     return [t["handle"] for t in terms if t.get("handle")
             and (agents_closable if t.get("agentIdentity") else shell_is_idle(
-                t, now, idle_minutes, screens.get((t.get("_environment"), t["handle"]))))]
+                t, now, idle_minutes, screens.get((t.get("_environment"), t["handle"])), app_started))]
 
 
 def iso_time(epoch_ms: float | None) -> str | None:
@@ -1828,7 +1835,7 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
                     live_sessions: dict[str, list[dict]] | None = None,
                     interruption_times: dict[str, StopReason] | None = None,
                     interruption_observations: dict[str, str] | None = None,
-                    include_inactive_main: bool = False) -> list[dict]:
+                    include_inactive_main: bool = False, app_started: float | None = None) -> list[dict]:
     """Join Orca worktrees with their terminals and transcripts and classify each one.
 
     `judge(message)` returns Jev's verdict on the newest final message, a dict of
@@ -1841,7 +1848,8 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
     Mac's worktree whose agents Orca keeps no message of takes the agent and
     last reply its tabs show. `live_transcripts` maps a local worktree to the transcripts of Claude sessions
     running under it elsewhere (see running_claude_transcripts). `processes` maps a local worktree to the
-    processes working in it (see worktree_processes and with_processes).
+    processes working in it (see worktree_processes and with_processes). `app_started` is when this Mac's Orca app
+    started (see orca_app_started): a local shell without an output time has been quiet since then.
     A repository's main checkout is read only while it hosts an agent (`main`).
     """
     screens = screens or {}
@@ -2073,7 +2081,8 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
                   and (has_draft(frame) or composer_empty(frame, term.get("agentIdentity")) is False)]
         if drafts:
             row["draft_tabs"] = drafts
-        row["closable"] = [handle for handle in closable_terminals(agents_done(row), terms, now, shell_idle_minutes, screens)
+        row["closable"] = [handle for handle in closable_terminals(agents_done(row), terms, now, shell_idle_minutes, screens,
+                                                                   app_started)
                            if handle not in drafts and handle not in updates]
         row["meaningful_tabs"] = [t.get("handle") or NO_HANDLE + (t.get("title") or "")
                                   for t in terms if t.get("handle") not in row["closable"]]
@@ -3648,6 +3657,24 @@ def orca_payload(orca: str, args: list[str], json_file: str | None = None, timeo
     return result
 
 
+def orca_app_started(orca: str, now: float) -> float | None:
+    """When this Mac's Orca app started (Unix seconds), from its pid in `orca status` and the process's elapsed time;
+    None when either cannot be read."""
+    try:
+        pid = (orca_payload(orca, ["status"]).get("app") or {}).get("pid")
+        if not isinstance(pid, int):
+            return None
+        elapsed = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=ORCA_TIMEOUT, env={**os.environ, "LC_ALL": "C"}).stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    match = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)", elapsed)
+    if not match:
+        return None
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return now - (((days * 24 + hours) * 60 + minutes) * 60 + seconds)
+
+
 def orca_result(orca: str, args: list[str], key: str, json_file: str | None, timeout: float | None = None) -> list[dict]:
     rows = orca_payload(orca, args, json_file, timeout)[key]
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
@@ -3895,11 +3922,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "lines of each named row")
     views.add_argument("--rm-specs", action="store_true",
                        help="with --from, print <path> <PR|-> for this Mac's open_pr_cleanup rows and finished "
-                            "rows without meaningful tabs, for rm-check-batch; another Mac's rows are counted on "
+                            "rows without meaningful tabs, for rm-check-batch; a finished row whose tabs remain is "
+                            "named on stderr with its tabs, another Mac's rows are counted on "
                             "stderr, and --summary prints their rm-check-batch --host commands. With --row NAME "
                             "(repeatable), only the named rows, a finished one also while its tabs remain; a row "
                             "left out is named on stderr with why, and the exit status is 1. After the specs, "
                             "stderr prints the full rm-check-batch --from command with --remove-ok --summary")
+    views.add_argument("--close-finished", action="store_true",
+                       help="with --from, close the closable tabs of every finished row (the verdict's class, else "
+                            "the scan's) through close_tabs.py, which reads each tab again just before closing it, "
+                            "and name each other tab such a row keeps, with why: one `NAME: HANDLE: CLOSED|KEPT -> "
+                            "why` line per tab. A row with cleanup blockers, one the lead's removal answer keeps, "
+                            "and an automation's workspace keep their tabs. Exits 1 only when Orca refused to close a tab")
     views.add_argument("--wake", action="store_true",
                        help="with --from, print one line per row an API failure or interruption stopped: name | its agent's tab | "
                             "what it needs (通信断: wake it, 利用上限: wait until it resets, ログイン切れ: a person "
@@ -3937,6 +3971,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--rm-specs needs --from")
     if args.wake and not args.from_file:
         parser.error("--wake needs --from")
+    if args.close_finished and (not args.from_file or args.row or args.only):
+        parser.error("--close-finished needs --from without --row or --only")
     if args.recheck and (not args.from_file or args.row or args.only or args.ps_json or args.terminals_json):
         parser.error("--recheck needs --from without --row, --only, --ps-json or --terminals-json")
     if args.classes and not args.rows:
@@ -4485,7 +4521,8 @@ def read_live_row(args: argparse.Namespace, path: str, environment: str | None, 
                                               since, worktree_paths={path})
     row, = build_inventory(worktrees, terminals, Path(args.claude_projects).expanduser(), codex,
                            args.decision_marker, shell_idle_minutes=args.shell_idle_minutes, screens=screens,
-                           include_inactive_main=True)
+                           include_inactive_main=True,
+                           app_started=None if environment else orca_app_started(args.orca, time.time()))
     if inactive_main_only:
         row["class"], row["reasons"] = "unstarted", ["main checkout: no agent in Orca"]
     return row
@@ -4658,13 +4695,15 @@ def main(argv: list[str] | None = None) -> int:
                               if isinstance(entry, dict) and (stop := entry.get("stop"))
                               and isinstance(stop.get("stopped_at"), str)}
     interruption_observations: dict[str, str] = {}
+    app_started = None if args.ps_json else orca_app_started(args.orca, time.time())
     rows = add_next_step_facts(build_inventory(worktrees, terminals, claude_root,
                                                codex, args.decision_marker,
                                                shell_idle_minutes=args.shell_idle_minutes, judge=judge,
                                                mail=read_mail(args), screens=screens, live_transcripts=live,
                                                processes=processes, live_sessions=live_sessions,
                                                interruption_times=interruption_times,
-                                               interruption_observations=interruption_observations),
+                                               interruption_observations=interruption_observations,
+                                               app_started=app_started),
                                pr_lookup=partial(gh_prs, cache_dir=Path(args.pr_cache).expanduser(), reach=reach),
                                git_lookup=partial(git_state, refresh_stale=not args.ps_json),
                                verdicts=verdicts, proposals=ledger_proposals)
@@ -4862,6 +4901,50 @@ def print_rm_specs(specs: list[str], scan_file: Path, decisions_file: Path) -> N
                           "--remove-ok", "--summary", *specs]), file=sys.stderr)
 
 
+def kept_tab_reason(row: dict, handle: str) -> str:
+    """Why the scan did not list a finished row's tab as closable."""
+    if handle in (row.get("draft_tabs") or []):
+        return "未送信の入力"
+    if handle in (row.get("codex_updates") or []):
+        return "Codex の更新の確認"
+    if any(tab.get("handle") == handle and tab.get("agent")
+           for tab in [*(row.get("terminals") or []), *(row.get("done_cards") or [])]):
+        return "agent のタブ（走査で閉じてよいと判定できない）"
+    return "シェル（プロンプトで止まっていないか、出力から --shell-idle-minutes 経っていない）"
+
+
+def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
+    import close_tabs  # It imports this module.
+
+    saved = saved_rows(args.from_file)
+    host = close_tabs.OrcaTabs(args.orca)
+    caller = close_tabs.Caller.from_environment()
+    projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
+    refused = False
+    for row in rows:
+        if ((row.get("verdict") or {}).get("class") or row["class"]) != "finished":
+            continue
+        name = row_name(row)
+        closable = row.get("closable") or []
+        others = [handle for handle in dict.fromkeys(
+            [*(tab.get("handle") for tab in row.get("terminals") or []),
+             *(card.get("handle") for card in row.get("done_cards") or [])]) if handle and handle not in closable]
+        decision = row.get("removal_decision") or {}
+        held = ("。".join(row.get("cleanup_blockers") or [])
+                or (f"指揮の回答: {' '.join(str(decision.get('answer') or '').split())[:80]}"
+                    if decision and not decision.get("allows_removal") else row.get("automation_blocker")))
+        for handle in closable:
+            if held:
+                print(f"{name}: {handle}: KEPT -> {held}")
+                continue
+            _, line = close_tabs.close_one(saved, handle, host, projects, inbox, caller, args.state_file.expanduser())
+            refused = refused or ": NOT CLOSED -> " in line
+            print(f"{name}: {line}")
+        for handle in others:
+            print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
+    return 1 if refused else 0
+
+
 def print_rows(args: argparse.Namespace, rows: list[dict], verdicts: dict) -> int:
     if args.row and args.rm_specs:
         return named_rm_specs(rows, args.row, Path(args.from_file).expanduser().absolute(), args.decisions_file)
@@ -4897,10 +4980,15 @@ def print_rows(args: argparse.Namespace, rows: list[dict], verdicts: dict) -> in
                     remote += 1
                 else:
                     specs.append(rm_spec(row))
+            elif finished:
+                print(f"{row_name(row)}: left out: tabs remain: {', '.join(row['meaningful_tabs'])} "
+                      "(--close-finished names why each stays)", file=sys.stderr)
         print_rm_specs(specs, Path(args.from_file).expanduser().absolute(), args.decisions_file)
         if remote:
             print(f"{remote} rows on another Mac left out: --summary prints their rm-check-batch --host commands",
                   file=sys.stderr)
+    elif args.close_finished:
+        return close_finished(rows, args)
     elif args.wake:
         for row in rows:
             where = ["--environment", row["environment"]] if row.get("environment") else []
