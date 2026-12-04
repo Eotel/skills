@@ -50,7 +50,8 @@ an unreviewed source. Review them oldest first:
 1. `scripts/retro_sources.py sources DATE` lists the date's sources with
    their `provider`, `session`, and transcript `path`, the labels already
    recorded, and the `unreviewed` labels. A run under `absent` started no
-   session and needs no review.
+   session and needs no review. A run under `running` has not finished: leave
+   it out of this review, and a later review reads it whole.
 2. Read each unreviewed source with `scripts/retro_evidence.py PATH
    --provider PROVIDER`, as **Historical evidence** describes. Read an hourly
    run whole, even past midnight, and add `--date DATE` for a lead session,

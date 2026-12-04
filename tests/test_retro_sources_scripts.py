@@ -79,6 +79,9 @@ class RetroSourcesTests(unittest.TestCase):
              "workspaceId": workspace},
             {"trigger": "scheduled", "status": "skipped_precheck", "scheduledFor": ms(8), "workspaceId": workspace},
             {"trigger": "manual", "status": "completed", "scheduledFor": ms(9), "workspaceId": workspace},
+            {"trigger": "scheduled", "status": "dispatched", "scheduledFor": ms(10), "startedAt": ms(10),
+             "workspaceId": workspace,
+             "usage": {"provider": "claude", "providerSessionId": "cccccccc-0000-4000-8000-000000000002"}},
             {"trigger": "scheduled", "status": "completed", "scheduledFor": ms(5, date(2026, 12, 3)),
              "workspaceId": workspace},
         ]
@@ -132,24 +135,28 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         self.assertEqual([(source["label"], bool(source["path"])) for source in report["sources"]], [
             ("hourly triage-hourly 2026-12-02 05:00", True),
             ("hourly triage-hourly 2026-12-02 06:00", False),
+            ("hourly triage-hourly 2026-12-02 10:00", False),
             ("hourly triage-hourly-b 2026-12-02 05:00", False),
             ("lead claude:bbbbbbbb-0000-4000-8000-000000000001", True),
             (f"lead claude:{UNREADABLE}", False),
         ])
         self.assertEqual(report["absent"],
                          {"hourly triage-hourly 2026-12-02 07:00": "dispatch_failed: no session started"})
-        self.assertEqual(report["unreviewed"], ["hourly triage-hourly-b 2026-12-02 05:00",
+        self.assertEqual(report["running"], ["hourly triage-hourly 2026-12-02 10:00"])
+        self.assertEqual(report["unreviewed"], ["hourly triage-hourly 2026-12-02 10:00",
+                                                "hourly triage-hourly-b 2026-12-02 05:00",
                                                 "lead claude:bbbbbbbb-0000-4000-8000-000000000001",
                                                 f"lead claude:{UNREADABLE}"])
 
     def test_due_names_dates_with_unreviewed_sources_from_since_and_exits_1_when_none(self) -> None:
         code, out = self.run_cli("due", "--since", DAY.isoformat(), "--today", "2026-12-04")
         self.assertEqual((code, out.splitlines()), (0, [
-            "2026-12-02: 5 of 5 sources unreviewed", "2026-12-03: 3 of 3 sources unreviewed"]))
+            "2026-12-02: 6 of 6 sources unreviewed", "2026-12-03: 3 of 3 sources unreviewed"]))
         unreadable = [f"lead claude:{UNREADABLE}: not UTF-8"]
         self.reviews.write_text(json.dumps({
             "2026-12-02": {"sources": ["hourly triage-hourly 2026-12-02 05:00",
                                        "hourly triage-hourly 2026-12-02 06:00",
+                                       "hourly triage-hourly 2026-12-02 10:00",
                                        "hourly triage-hourly-b 2026-12-02 05:00",
                                        "lead claude:bbbbbbbb-0000-4000-8000-000000000001"],
                            "missing": unreadable},

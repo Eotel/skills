@@ -6,7 +6,8 @@ every lead session with its transcript, the labels `adoption-submit review`
 already recorded, and the labels still unreviewed. A run that started no
 session is listed under `absent`; a started run whose transcript is gone, or a
 lead transcript that cannot be read, keeps its label with an empty path, to be
-recorded as missing.
+recorded as missing. A run still in progress is also named under `running`; it
+stays unreviewed until a review after it finishes records it.
 
 `due` prints each date of the last `--days` days before today, from `--since`
 on, that still has an unreviewed source and exits 0, or exits 1 when none is
@@ -53,6 +54,7 @@ class Day:
     absent: dict[str, str] = field(default_factory=dict)
     recorded: list[str] = field(default_factory=list)
     recorded_missing: list[str] = field(default_factory=list)
+    running: list[str] = field(default_factory=list)
 
     @property
     def unreviewed(self) -> list[str]:
@@ -63,7 +65,7 @@ class Day:
 
     def report(self) -> dict[str, Any]:
         return {"date": self.date, "sources": [asdict(source) for source in self.sources],
-                "absent": self.absent, "recorded": self.recorded,
+                "absent": self.absent, "running": self.running, "recorded": self.recorded,
                 "recorded_missing": self.recorded_missing, "unreviewed": self.unreviewed}
 
 
@@ -173,6 +175,8 @@ def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, ho
             continue
         label = run_label(run)
         started = status in hourly_runtime.STARTED
+        if status == "dispatched":
+            result.running.append(label)
         session = (triage_providers.scheduled_session(run, home)
                    if resolve or not started else None)
         usage = run.get("usage") or {}
