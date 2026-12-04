@@ -15,3 +15,5 @@
 - `review-pr` の結果を担当へ中継するときは、Asana のレビュー状態は人の正式レビューと PR コメントに基づくことを伝える。独立レビューだけが届いた段階では「レビュー待ち」を維持する。 <!-- triage-retro:dcb16535-cf96-5c79-9e02-2a8278fca50a -->
 - `gh search prs --reviewed-by USER --updated ">=DATE"` は PR の更新日で絞り込み、結果は `--limit` 件まで返す。当日のレビューを確認するときは、各 PR の `gh pr view --json latestReviews` で対象 reviewer の `submittedAt` を照合する。 <!-- triage-retro:26a1db41-087b-5450-a933-6ed595c5df3f -->
 - UTF-8 の途中で切れたデータを macOS の `cut -c` に渡すと `Illegal byte sequence` で終了する。長い行を抜粋するときは、Python で `errors="replace"` を指定して UTF-8 としてデコードし、文字単位で切り詰める。 <!-- triage-retro:b2f1732c-d719-58ff-85ee-3293a001773c -->
+- 定時のタブが作業場のコメント（要判断・回の結果）を書くときは orca worktree set --worktree path:<作業場のパス> --comment "<文>" を使う。orca worktree --help には comment が出ないので、命令は orca --help で引く <!-- triage-retro:ea956139-2a62-5106-9cd3-71aca0de687d -->
+- taihei-cvm-server の dry-run・照合の JSON は contract_id（または会社事業所コードと工番の組）で抽出・集計する。工番（contract_number）は会社事業所の間で重複する（例: 1060 と 1080 の M230167）。 <!-- triage-retro:0b14a9c1-f81c-5378-9275-e4bb16b7f2d6 -->
