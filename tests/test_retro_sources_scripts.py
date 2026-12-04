@@ -1,0 +1,231 @@
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import date, datetime, timedelta, timezone
+import io
+import json
+import os
+import sqlite3
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "orca-session-triage/scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import retro_evidence  # noqa: E402
+import retro_sources  # noqa: E402
+import scan_sessions  # noqa: E402
+
+JST = timezone(timedelta(hours=9))
+DAY = date(2026, 12, 2)
+HOURLY = "/tmp/triage-hourly"
+UNREADABLE = "bbbbbbbb-0000-4000-8000-000000000004"
+BROKEN_CODEX = "dddddddd-0000-4000-8000-000000000001"
+
+
+def ms(hour: int, day: date = DAY) -> int:
+    return int(datetime(day.year, day.month, day.day, hour, tzinfo=JST).timestamp() * 1000)
+
+
+def utc(hour: int, day: date = DAY) -> str:
+    return datetime(day.year, day.month, day.day, hour, tzinfo=JST).astimezone(timezone.utc).isoformat()
+
+
+def executable(path: Path, body: str) -> str:
+    path.write_text(f"#!{sys.executable}\n{body}")
+    path.chmod(0o755)
+    return str(path)
+
+
+def claude_transcript(path: Path, first: str, last: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{"type": "user", "timestamp": first, "message": {"content": "Continue coordination"}},
+            {"type": "assistant", "timestamp": last, "message": {"content": [{"type": "text", "text": "done"}]}}]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+class RetroSourcesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name).resolve()
+        self.home = root / "home"
+        self.lead = root / "triage-lead"
+        self.lead.mkdir()
+        projects = self.home / ".claude/projects"
+        hourly_dir = scan_sessions.claude_project_dir(projects, HOURLY)
+        claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000001.jsonl", utc(5), utc(5))
+        claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000002.jsonl", utc(22, date(2026, 12, 1)), utc(1))
+        with (hourly_dir / "aaaaaaaa-0000-4000-8000-000000000002.jsonl").open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "timestamp": utc(23, date(2026, 12, 1)),
+                                     "message": {"content": [{"type": "text", "text": "late"}]}}) + "\n")
+        rollouts = self.home / ".codex/sessions/2026/12/01"
+        rollouts.mkdir(parents=True)
+        (rollouts / f"rollout-2026-12-01T21-00-00-{BROKEN_CODEX}.jsonl").write_bytes(b'{"type": "session_meta", "payload": "\xff"}\n')
+        claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000003.jsonl", utc(20, date(2026, 12, 1)),
+                          utc(21, date(2026, 12, 1)))
+        lead_dir = scan_sessions.claude_project_dir(projects, str(self.lead))
+        for name, first, last in (("bbbbbbbb-0000-4000-8000-000000000001", utc(9, date(2026, 11, 30)), utc(10)),
+                                  ("bbbbbbbb-0000-4000-8000-000000000002", utc(9, date(2026, 11, 30)),
+                                   utc(23, date(2026, 12, 1))),
+                                  ("bbbbbbbb-0000-4000-8000-000000000003", utc(1, date(2026, 12, 3)),
+                                   utc(2, date(2026, 12, 3)))):
+            claude_transcript(lead_dir / f"{name}.jsonl", first, last)
+        (lead_dir / f"{UNREADABLE}.jsonl").write_bytes(b'{"type": "user", "message": "\xff"}\n')
+        written = ms(23, date(2026, 12, 3)) / 1000
+        for path in lead_dir.iterdir():
+            os.utime(path, (written, written))
+        workspace = f"repo::{HOURLY}"
+        runs = [
+            *({"trigger": "scheduled", "status": status, "scheduledFor": ms(hour, date(2026, 12, 1)),
+               "startedAt": ms(hour, date(2026, 12, 1)), "dispatchedAt": ms(hour, date(2026, 12, 1)),
+               "workspaceId": workspace,
+               "usage": {"provider": "claude", "providerSessionId": f"aaaaaaaa-0000-4000-8000-00000000000{n}"}}
+              for hour, status, n in ((20, "completed", 3), (22, "dispatch_failed", 2))),
+            {"trigger": "scheduled", "status": "completed", "scheduledFor": ms(21, date(2026, 12, 1)),
+             "startedAt": ms(21, date(2026, 12, 1)), "workspaceId": workspace,
+             "usage": {"provider": "codex", "providerSessionId": BROKEN_CODEX}},
+            {"trigger": "scheduled", "status": "completed", "scheduledFor": ms(5), "startedAt": ms(5),
+             "workspaceId": workspace,
+             "usage": {"provider": "claude", "providerSessionId": "aaaaaaaa-0000-4000-8000-000000000001"}},
+            {"trigger": "scheduled", "status": "completed", "scheduledFor": ms(6), "startedAt": ms(6),
+             "workspaceId": workspace,
+             "usage": {"provider": "claude", "providerSessionId": "cccccccc-0000-4000-8000-000000000001"}},
+            {"trigger": "scheduled", "status": "dispatch_failed", "scheduledFor": ms(7), "startedAt": ms(7),
+             "workspaceId": workspace},
+            {"trigger": "scheduled", "status": "skipped_precheck", "scheduledFor": ms(8), "workspaceId": workspace},
+            {"trigger": "manual", "status": "completed", "scheduledFor": ms(9), "workspaceId": workspace},
+            {"trigger": "scheduled", "status": "dispatch_failed", "scheduledFor": ms(11), "startedAt": ms(11),
+             "dispatchedAt": ms(11), "workspaceId": workspace},
+            {"trigger": "scheduled", "status": "dispatched", "scheduledFor": ms(10), "startedAt": ms(10),
+             "workspaceId": workspace,
+             "usage": {"provider": "claude", "providerSessionId": "cccccccc-0000-4000-8000-000000000002"}},
+            {"trigger": "scheduled", "status": "completed", "scheduledFor": ms(5, date(2026, 12, 3)),
+             "workspaceId": workspace},
+        ]
+        other = f"repo::{HOURLY}-b"
+        fixture = root / "orca.json"
+        fixture.write_text(json.dumps({
+            "automations": [{"id": "hourly", "prompt": "/orca-session-triage hourly", "workspaceId": workspace},
+                            {"id": "hourly-b", "prompt": "/orca-session-triage hourly", "workspaceId": other},
+                            {"id": "other", "prompt": "daily work log", "workspaceId": workspace}],
+            "runs": {"hourly": [runs[::-1]],
+                     "hourly-b": [[{"trigger": "scheduled", "status": "completed", "scheduledFor": ms(23, date(2026, 12, 1)),
+                                    "createdAt": ms(6), "workspaceId": other}],
+                                  [{"trigger": "scheduled", "status": "completed", "scheduledFor": ms(5),
+                                    "createdAt": ms(5), "workspaceId": other}]]}}))
+        self.orca = executable(root / "orca", f"""
+import json, sys
+data = json.load(open({str(fixture)!r}))
+args = sys.argv[1:]
+if args[:2] == ["automations", "list"]:
+    print(json.dumps({{"ok": True, "result": {{"automations": data["automations"]}}}}))
+elif args[:2] == ["automations", "runs"] and args[3] in data["runs"]:
+    pages = data["runs"][args[3]]
+    page = int(args[args.index("--cursor") + 1]) if "--cursor" in args else 0
+    following = str(page + 1) if page + 1 < len(pages) else None
+    print(json.dumps({{"ok": True, "result": {{"runs": pages[page], "nextCursor": following}}}}))
+else:
+    sys.exit(1)
+""")
+        self.reviews = root / "reviews.json"
+        self.reviews.write_text("{}")
+        self.adoption_submit = executable(root / "adoption-submit", f"""
+import json, sys
+review = json.load(open({str(self.reviews)!r})).get(sys.argv[2], {{}})
+print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "missing": review.get("missing", [])}}))
+""")
+        environment = {key: value for key, value in os.environ.items() if key != "CODEX_HOME"}
+        environment["HOME"] = str(self.home)
+        patcher = patch.dict(os.environ, environment, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_cli(self, *args: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = retro_sources.main(["--orca", self.orca, "--adoption-submit", self.adoption_submit,
+                                       "--lead-workspace", str(self.lead), *args])
+        return code, out.getvalue()
+
+    def test_sources_lists_the_days_runs_and_lead_sessions_with_their_review_state(self) -> None:
+        self.reviews.write_text(json.dumps({DAY.isoformat(): {
+            "sources": ["hourly triage-hourly 2026-12-02 05:00"],
+            "missing": ["hourly triage-hourly 2026-12-02 06:00: transcript removed"]}}))
+        code, out = self.run_cli("sources", DAY.isoformat())
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual([(source["label"], bool(source["path"])) for source in report["sources"]], [
+            ("hourly triage-hourly 2026-12-01 21:00", False),
+            ("hourly triage-hourly 2026-12-01 22:00", True),
+            ("hourly triage-hourly 2026-12-02 05:00", True),
+            ("hourly triage-hourly 2026-12-02 06:00", False),
+            ("hourly triage-hourly 2026-12-02 10:00", False),
+            ("hourly triage-hourly 2026-12-02 11:00", False),
+            ("hourly triage-hourly-b 2026-12-02 05:00", False),
+            ("lead claude:bbbbbbbb-0000-4000-8000-000000000001", True),
+            (f"lead claude:{UNREADABLE}", False),
+        ])
+        self.assertEqual(report["absent"],
+                         {"hourly triage-hourly 2026-12-02 07:00": "dispatch_failed: no session started"})
+        self.assertEqual(report["running"], [])
+        self.assertEqual(json.loads(self.run_cli("--today", DAY.isoformat(), "sources", DAY.isoformat())[1])["running"],
+                         ["hourly triage-hourly 2026-12-02 10:00"])
+        self.assertEqual(report["unreviewed"], ["hourly triage-hourly 2026-12-01 21:00",
+                                                "hourly triage-hourly 2026-12-01 22:00",
+                                                "hourly triage-hourly 2026-12-02 10:00",
+                                                "hourly triage-hourly 2026-12-02 11:00",
+                                                "hourly triage-hourly-b 2026-12-02 05:00",
+                                                "lead claude:bbbbbbbb-0000-4000-8000-000000000001",
+                                                f"lead claude:{UNREADABLE}"])
+
+    def test_due_names_dates_with_unreviewed_sources_from_since_and_exits_1_when_none(self) -> None:
+        code, out = self.run_cli("--today", "2026-12-04", "due")
+        self.assertEqual((code, out.splitlines()), (0, [
+            "2026-12-02: 9 of 9 sources unreviewed", "2026-12-03: 4 of 4 sources unreviewed"]))
+        unreadable = [f"lead claude:{UNREADABLE}: not UTF-8", "hourly triage-hourly 2026-12-01 21:00: not UTF-8"]
+        self.reviews.write_text(json.dumps({
+            "2026-12-02": {"sources": ["hourly triage-hourly 2026-12-01 22:00",
+                                       "hourly triage-hourly 2026-12-02 05:00",
+                                       "hourly triage-hourly 2026-12-02 06:00",
+                                       "hourly triage-hourly 2026-12-02 10:00",
+                                       "hourly triage-hourly 2026-12-02 11:00",
+                                       "hourly triage-hourly-b 2026-12-02 05:00",
+                                       "lead claude:bbbbbbbb-0000-4000-8000-000000000001"],
+                           "missing": unreadable},
+            "2026-12-03": {"sources": ["hourly triage-hourly 2026-12-03 05:00",
+                                       "lead claude:bbbbbbbb-0000-4000-8000-000000000003"],
+                           "missing": unreadable}}))
+        code, out = self.run_cli("--today", "2026-12-04", "due")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.run_cli("--today", "2026-12-04", "due", "--since", "2026-12-04")[0], 1)
+
+    def test_due_lets_the_review_start_when_sources_cannot_be_read(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        with patch.object(retro_sources.hourly_state, "read", side_effect=locked), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(retro_sources.main(["--orca", self.orca, "--adoption-submit", self.adoption_submit,
+                                                 "--today", "2026-12-04", "due"]), 0)
+        self.orca = executable(Path(self.tmp.name) / "broken-orca", "import sys\nsys.exit(3)\n")
+        self.assertEqual(self.run_cli("--today", "2026-12-04", "due")[0], 0)
+        self.assertEqual(self.run_cli("sources", DAY.isoformat())[0], 2)
+
+
+class EvidenceDateTests(unittest.TestCase):
+    def test_date_keeps_only_records_written_on_that_jst_date(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            rows = [(utc(23, date(2026, 12, 1)), "before failed"), (utc(0), "first failed"),
+                    (utc(23), "last failed"), (utc(0, date(2026, 12, 3)), "after failed")]
+            path.write_text("".join(json.dumps({"type": "assistant", "timestamp": at,
+                                                "message": {"content": [{"type": "text", "text": text}]}}) + "\n"
+                                    for at, text in rows))
+            page = retro_evidence.evidence_page(path, "claude", day=DAY)
+            self.assertEqual([row["excerpt"] for row in page["rows"]], ["first failed", "last failed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

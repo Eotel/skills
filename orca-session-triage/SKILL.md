@@ -316,7 +316,8 @@ Before assigning new work or sending additional instructions to a lane, apply
   setting up the Orca automation that starts it, or ending a turn of the
   session the automation runs in.
 - `references/retro.md`: submit an evidenced proposal during work, review
-  historical evidence, or reconcile legacy decisions.
+  historical evidence, run the daily review started as
+  `/orca-session-triage retro-review`, or reconcile legacy decisions.
 
 ## Done
 

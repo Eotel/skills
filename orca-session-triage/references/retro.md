@@ -23,8 +23,10 @@ labels to reasons. The inventory may include worker sessions as well.
 
 Use `scripts/retro_evidence.py PATH --provider claude` or `--provider codex`
 to get a bounded page. Use `--match` for a symptom or identifier and `--line`
-for a known source reference. Pass the `next` value as `--cursor` to resume
-the same source and query. Inspect additional references until the failed
+for a known source reference. To resume the same source and query, save the
+`next` value as JSON in a file and pass the file's path as `--cursor`. When a
+page returns no rows, the same `next`, and `"remaining": true`, the source
+cannot be read further; record it as missing with that reason. Inspect additional references until the failed
 attempt and correction can be verified. If a source is unavailable or still
 needs review, record it as missing in the daily receipt.
 
@@ -39,6 +41,50 @@ hourly queue with bounded evidence in a fresh context. For a transcript
 that needs more than one bounded page, select the relevant references and
 submit directly. The service continues to reconcile previous adoption and
 revocation decisions.
+
+## Daily review
+
+A run started as `/orca-session-triage retro-review` reviews every
+scheduled hourly run and lead session of each due JST date. Its precheck,
+`scripts/retro_sources.py due`, prints the dates before today, from
+2026-12-02 on, that still have an unreviewed source. The run does not receive
+that output: run `due` again first, and review the dates it prints, oldest
+first. Record only dates before today, whose records are final. When `due` or
+`sources` prints an error, send it with `triage-notify --kind info` and go on
+with the dates that can be read.
+
+1. `scripts/retro_sources.py sources DATE` lists the date's sources with
+   their `provider`, `session`, `worktree`, and transcript `path`, the labels
+   already recorded, and the `unreviewed` labels. The sources are the runs
+   scheduled on DATE, runs of the three days before whose transcripts continue
+   into DATE, and lead sessions with records on DATE. A run under `absent` started no session
+   and needs no review. A run under `running`, listed only on today's date,
+   has not finished: leave it out, and a later review reads it.
+2. Read each unreviewed source with `scripts/retro_evidence.py PATH
+   --provider PROVIDER --date DATE`, as **Historical evidence** describes.
+   A run that continues past midnight is read again on each later date for
+   that date's records. When a failure's correction, or a correction's
+   failure, lies on the neighbouring date, read that part with `--line` or
+   `--match` and no `--date`. Hand a source with many pages to a subagent of
+   its own, so that its excerpts do not crowd out the other sources.
+3. Write each verified failure and correction as adoption-triage's
+   `references/submission.md` describes, with the source's `provider`,
+   `session`, and `worktree`, and submit it with `adoption-submit submit FILE
+   --date DATE`.
+4. Record the date with `adoption-submit review DATE`: `--source LABEL` for
+   each label in `recorded` and each source read, and `--missing "LABEL:
+   reason"` for each source with no readable transcript and each
+   `recorded_missing` entry still unread. The record replaces the date's
+   earlier one, so it lists them all. When every source left is `running`,
+   record nothing for the date.
+5. Check that `adoption-submit status DATE` shows `"coverage": "reviewed"`
+   or names only those missing sources, and that `delivery_errors` is empty.
+   Send one `triage-notify --kind info` with each date's proposal count, any
+   missing source, any `running` run left for a later review, and any
+   delivery error.
+
+A date reviewed before it ended is due again for the runs that came later;
+read only those and record the whole list again.
 
 ## Existing decision execution
 
@@ -136,6 +182,19 @@ If the skill source checkout has a different path, set
 Use the adoption-policy dashboard for morning decisions. `retro.py status`
 shows queue and proposal counts. `retro.py process-once`
 processes at most one pending session when the load permits.
+
+The daily review runs on the same Mac, in a workspace of its own beside the
+hourly one, so its turns never count as hourly turns. Create its automation
+once with that workspace's path. `due` leaves out the dates before
+2026-12-02, when the historical hourly queue still received the runs:
+
+```bash
+orca automations create --name "adoption daily review" --provider claude \
+  --workspace path:WORKSPACE --fresh-session \
+  --trigger daily --time 05:30 --timezone Asia/Tokyo \
+  --precheck '~/.claude/skills/orca-session-triage/scripts/retro_sources.py due' \
+  --precheck-timeout 120 --prompt '/orca-session-triage retro-review 報告は日本語で。'
+```
 
 Automatic changes in the skill source checkout require the normal Eotel/skills
 PR, merge, and Mac-family installation before all Macs receive them. Review
