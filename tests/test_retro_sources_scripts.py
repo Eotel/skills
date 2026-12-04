@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import io
 import json
 import os
+import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -178,6 +179,11 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         self.assertEqual(self.run_cli("due", "--since", "2026-12-04", "--today", "2026-12-04")[0], 1)
 
     def test_due_lets_the_review_start_when_sources_cannot_be_read(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        with patch.object(retro_sources.hourly_state, "read", side_effect=locked), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(retro_sources.main(["--orca", self.orca, "--adoption-submit", self.adoption_submit,
+                                                 "due", "--today", "2026-12-04"]), 0)
         self.orca = executable(Path(self.tmp.name) / "broken-orca", "import sys\nsys.exit(3)\n")
         self.assertEqual(self.run_cli("due", "--today", "2026-12-04")[0], 0)
         self.assertEqual(self.run_cli("sources", DAY.isoformat())[0], 2)

@@ -24,7 +24,9 @@ labels to reasons. The inventory may include worker sessions as well.
 Use `scripts/retro_evidence.py PATH --provider claude` or `--provider codex`
 to get a bounded page. Use `--match` for a symptom or identifier and `--line`
 for a known source reference. To resume the same source and query, save the
-`next` value as JSON in a file and pass the file's path as `--cursor`. Inspect additional references until the failed
+`next` value as JSON in a file and pass the file's path as `--cursor`. When a
+page returns no rows and the same `next`, the source cannot be read further;
+record it as missing with that reason. Inspect additional references until the failed
 attempt and correction can be verified. If a source is unavailable or still
 needs review, record it as missing in the daily receipt.
 
@@ -66,11 +68,13 @@ first:
    each label in `recorded` and each source read, and `--missing "LABEL:
    reason"` for each source with no readable transcript and each
    `recorded_missing` entry still unread. The record replaces the date's
-   earlier one, so it lists them all.
+   earlier one, so it lists them all. When every source left is `running`,
+   record nothing for the date.
 5. Check that `adoption-submit status DATE` shows `"coverage": "reviewed"`
    or names only those missing sources, and that `delivery_errors` is empty.
    Send one `triage-notify --kind info` with each date's proposal count, any
-   missing source, and any delivery error.
+   missing source, any `running` run left for a later review, and any
+   delivery error.
 
 A date reviewed before it ended is due again for the runs that came later;
 read only those and record the whole list again.

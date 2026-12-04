@@ -25,6 +25,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from typing import Any
@@ -32,6 +33,7 @@ from typing import Any
 import hourly_runtime
 import hourly_state
 import triage_providers
+import triage_roles
 
 JST = timezone(timedelta(hours=9))
 FIRST_REVIEWED = date(2026, 12, 2)
@@ -113,6 +115,8 @@ def scheduled_runs(orca: str, start: datetime, end: datetime) -> Iterator[dict[s
 def lead_workspace(configured: Path | None) -> Path | None:
     if configured:
         return configured.expanduser().resolve()
+    if role := triage_roles.load_roles().get("lead"):
+        return role.workspace
     lead = hourly_state.appointed_lead(hourly_state.read(Path(hourly_state.DEFAULT_STATE).expanduser()))
     return lead.expanduser().resolve() if lead else None
 
@@ -241,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
         if not found:
             print(f"no date from {first} to yesterday has an unreviewed source")
         return 0 if found else 1
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"retro-sources: {error}", file=sys.stderr)
         return 0 if args.command == "due" else 2
 
