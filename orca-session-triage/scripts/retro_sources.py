@@ -1,0 +1,238 @@
+#!/usr/bin/env -S uv run --no-project --no-config --python >=3.12
+"""List the sources a daily adoption review covers, and the dates still due.
+
+`sources DATE` prints, for that JST date, every scheduled hourly triage run and
+every lead session with its transcript, the labels `adoption-submit review`
+already recorded, and the labels still unreviewed. A run that started no
+session is listed under `absent`; a started run whose transcript is gone keeps
+its label with an empty path, to be recorded as missing.
+
+`due` prints each date of the last `--days` days before today, from `--since`
+on, that still has an unreviewed source and exits 0, or exits 1 when none is
+due, so it serves as the daily review automation's precheck. When it cannot
+read the sources it also exits 0, since Orca records a failed precheck only as
+a skipped run: the review starts and reports the error.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import hourly_runtime
+import triage_providers
+import triage_roles
+
+JST = timezone(timedelta(hours=9))
+DEFAULT_HOURLY_STATE = "~/.cache/orca-session-triage/hourly-state.json"
+RUN_PAGE = 100
+
+
+@dataclass(frozen=True)
+class Source:
+    label: str
+    role: str
+    provider: str
+    session: str
+    path: str
+
+
+@dataclass
+class Day:
+    date: str
+    sources: list[Source] = field(default_factory=list)
+    absent: dict[str, str] = field(default_factory=dict)
+    recorded: list[str] = field(default_factory=list)
+    recorded_missing: list[str] = field(default_factory=list)
+
+    @property
+    def unreviewed(self) -> list[str]:
+        def settled(label: str) -> bool:
+            return label in self.recorded or any(
+                entry == label or entry.startswith(f"{label}:") for entry in self.recorded_missing)
+        return [source.label for source in self.sources if not settled(source.label)]
+
+    def report(self) -> dict[str, Any]:
+        return {"date": self.date, "sources": [asdict(source) for source in self.sources],
+                "absent": self.absent, "recorded": self.recorded,
+                "recorded_missing": self.recorded_missing, "unreviewed": self.unreviewed}
+
+
+def day_bounds(day: date) -> tuple[datetime, datetime]:
+    start = datetime.combine(day, time(), JST)
+    return start, start + timedelta(days=1)
+
+
+def epoch_ms(moment: datetime) -> int:
+    return int(moment.timestamp() * 1000)
+
+
+def run_label(run: dict[str, Any]) -> str:
+    at = datetime.fromtimestamp((run.get("scheduledFor") or run["startedAt"]) / 1000, JST)
+    return f"hourly {at:%Y-%m-%d %H:%M}"
+
+
+def scheduled_runs(orca: str, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:
+    """Scheduled hourly triage runs in [start, end), newest first, read a page at a time."""
+    low, high = epoch_ms(start), epoch_ms(end)
+    for automation in hourly_runtime.hourly_automations(orca):
+        cursor: str | None = None
+        while True:
+            page = hourly_runtime.orca_result(orca, "automations", "runs", "--id", automation["id"],
+                                              "--limit", str(RUN_PAGE), *(["--cursor", cursor] if cursor else []))
+            runs = page.get("runs") or []
+            for run in runs:
+                at = run.get("scheduledFor") or run.get("startedAt")
+                if run.get("trigger") == "scheduled" and isinstance(at, (int, float)) and low <= at < high:
+                    yield run
+            cursor = page.get("nextCursor")
+            oldest = min((run.get("scheduledFor") or run.get("startedAt") or 0 for run in runs), default=0)
+            if not cursor or not runs or oldest < low:
+                break
+
+
+def lead_workspace(configured: Path | None) -> Path | None:
+    if configured:
+        return configured.expanduser().resolve()
+    if role := triage_roles.load_roles().get("lead"):
+        return role.workspace
+    state = Path(os.environ.get("TRIAGE_HOURLY_STATE") or DEFAULT_HOURLY_STATE).expanduser()
+    if not state.is_file():
+        return None
+    worktree = (json.loads(state.read_text(encoding="utf-8")).get("lead") or {}).get("worktree")
+    return Path(worktree).expanduser().resolve() if worktree else None
+
+
+def parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+def last_time(path: Path, window: int = 1 << 18) -> datetime | None:
+    """The timestamp of the last complete record in the file's final window."""
+    with path.open("rb") as stream:
+        stream.seek(max(0, path.stat().st_size - window))
+        lines = stream.read().split(b"\n")[1:]
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and (moment := parse_time(row.get("timestamp"))):
+            return moment
+    return None
+
+
+def lead_sources(workspace: Path, day: date, home: Path) -> Iterator[Source]:
+    """Root sessions of the lead workspace whose records span part of the day."""
+    start, end = day_bounds(day)
+    for provider in triage_providers.PROVIDERS.values():
+        paths = {path.resolve(): path for path in provider.paths(workspace, home, start.timestamp())}
+        for path in sorted(paths.values()):
+            try:
+                begun = parse_time(provider.first_prompt(path)[1])
+                ended = last_time(path)
+                identifier = provider.session_id(path)
+            except (OSError, UnicodeError, ValueError):
+                continue
+            if (begun and begun >= end) or (ended and ended < start):
+                continue
+            yield Source(f"lead {provider.agent_id}:{identifier}", "lead", provider.agent_id, identifier, str(path))
+
+
+def recorded(adoption_submit: str, day: date) -> tuple[list[str], list[str]]:
+    out = subprocess.run([adoption_submit, "status", day.isoformat()], capture_output=True, text=True,
+                         check=True, timeout=60).stdout
+    status = json.loads(out)
+    return list(status.get("sources") or []), list(status.get("missing") or [])
+
+
+def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, home: Path,
+            resolve: bool = True) -> Day:
+    """The day's sources; with resolve=False only runs that may have started no session are resolved."""
+    result = Day(day.isoformat())
+    for run in scheduled_runs(orca, *day_bounds(day)):
+        status = run.get("status") or ""
+        if status == "skipped_precheck":
+            continue
+        label = run_label(run)
+        started = status in hourly_runtime.STARTED
+        session = (triage_providers.scheduled_session(run, home)
+                   if resolve or not started else None)
+        usage = run.get("usage") or {}
+        if session:
+            result.sources.append(Source(label, "hourly", session.provider.agent_id, session.id, str(session.path)))
+        elif started:
+            result.sources.append(Source(label, "hourly", usage.get("provider") or "",
+                                         usage.get("providerSessionId") or "", ""))
+        else:
+            result.absent[label] = f"{status}: no session started"
+    if lead:
+        result.sources.extend(lead_sources(lead, day, home))
+    result.sources.sort(key=lambda source: source.label)
+    result.recorded, result.recorded_missing = recorded(adoption_submit, day)
+    return result
+
+
+def default_adoption_submit() -> str:
+    briefs_bin = os.environ.get("ORCA_BRIEFS_BIN")
+    base = Path(briefs_bin) if briefs_bin else Path.home() / ".local/share/eotel-harness/current/bin"
+    return str(base / "adoption-submit")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND") or "orca",
+                        help="Orca CLI executable (default: $ORCA_CLI_COMMAND or orca)")
+    parser.add_argument("--adoption-submit", default=default_adoption_submit(),
+                        help="adoption-submit executable (default: $ORCA_BRIEFS_BIN or the current Harness release)")
+    parser.add_argument("--lead-workspace", type=Path,
+                        help="lead workspace (default: the lead role, else the appointed lead in hourly-state.json)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    listing = commands.add_parser("sources", help="list one JST date's sources and their review state")
+    listing.add_argument("date", type=date.fromisoformat)
+    due = commands.add_parser("due", help="list the dates with an unreviewed source; exit 1 when none")
+    due.add_argument("--days", type=int, default=7, help="dates before today to check (default: 7)")
+    due.add_argument("--since", type=date.fromisoformat,
+                     help="first date the daily review covers; earlier dates are never due")
+    due.add_argument("--today", type=date.fromisoformat, default=datetime.now(JST).date(),
+                     help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    home = Path.home()
+    try:
+        lead = lead_workspace(args.lead_workspace)
+        if args.command == "sources":
+            day = collect(args.date, orca=args.orca, adoption_submit=args.adoption_submit, lead=lead, home=home)
+            print(json.dumps(day.report(), ensure_ascii=False))
+            return 0
+        first = max(args.today - timedelta(days=args.days), args.since or date.min)
+        found = False
+        for offset in range((args.today - first).days, 0, -1):
+            day = collect(args.today - timedelta(days=offset), orca=args.orca,
+                          adoption_submit=args.adoption_submit, lead=lead, home=home, resolve=False)
+            if pending := day.unreviewed:
+                found = True
+                print(f"{day.date}: {len(pending)} of {len(day.sources)} sources unreviewed")
+        if not found:
+            print(f"no date from {first} to yesterday has an unreviewed source")
+        return 0 if found else 1
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"retro-sources: {error}", file=sys.stderr)
+        return 0 if args.command == "due" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

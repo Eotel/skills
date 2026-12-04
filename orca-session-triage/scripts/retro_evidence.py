@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
 import re
 import sys
+
+JST = timezone(timedelta(hours=9))
 
 SIGNALS = re.compile(r"failed|error|denied|not found|missing|失敗|拒否|修正|再試行|重複|完了|不足|止ま", re.I)
 
@@ -44,9 +47,17 @@ def visible_text(row: dict, provider: str) -> str:
     return ""
 
 
+def on_day(row: dict, day: date) -> bool:
+    try:
+        moment = datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return moment.tzinfo is not None and moment.astimezone(JST).date() == day
+
+
 def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
                   terms: tuple[str, ...] = (), lines: frozenset[int] = frozenset(),
-                  limit: int = 24) -> dict:
+                  limit: int = 24, day: date | None = None) -> dict:
     rows = []
     pattern = re.compile("|".join(map(re.escape, terms)), re.I) if terms else SIGNALS
     with path.open("rb") as stream:
@@ -71,6 +82,8 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
                     break
                 continue
             row = json.loads(line)
+            if day and not on_day(row, day):
+                continue
             content = re.sub(r"\s+", " ", visible_text(row, provider)).strip()
             match = pattern.search(content)
             if not content or (match is None and not lines):
@@ -96,11 +109,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cursor", type=Path, help="read the prior response's next object")
     parser.add_argument("--match", action="append", default=[])
     parser.add_argument("--line", type=int, action="append", default=[])
+    parser.add_argument("--date", type=date.fromisoformat, help="only records written on this JST date")
     args = parser.parse_args(argv)
     try:
         cursor = json.loads(args.cursor.read_text(encoding="utf-8")) if args.cursor else None
         print(json.dumps(evidence_page(args.path, args.provider, cursor, terms=tuple(args.match),
-                                       lines=frozenset(args.line)),
+                                       lines=frozenset(args.line), day=args.date),
                          ensure_ascii=False))
     except (OSError, KeyError, ValueError, TypeError) as exc:
         print(f"retro-evidence: {exc}", file=sys.stderr)
