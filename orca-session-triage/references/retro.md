@@ -25,8 +25,8 @@ Use `scripts/retro_evidence.py PATH --provider claude` or `--provider codex`
 to get a bounded page. Use `--match` for a symptom or identifier and `--line`
 for a known source reference. To resume the same source and query, save the
 `next` value as JSON in a file and pass the file's path as `--cursor`. When a
-page returns no rows and the same `next`, the source cannot be read further;
-record it as missing with that reason. Inspect additional references until the failed
+page returns no rows, the same `next`, and `"remaining": true`, the source
+cannot be read further; record it as missing with that reason. Inspect additional references until the failed
 attempt and correction can be verified. If a source is unavailable or still
 needs review, record it as missing in the daily receipt.
 
@@ -47,21 +47,26 @@ revocation decisions.
 A run started as `/orca-session-triage retro-review` reviews every
 scheduled hourly run and lead session of each due JST date. Its precheck,
 `scripts/retro_sources.py due`, prints the dates before today, from
-2026-12-02 on, that still have an unreviewed source. Review them oldest
-first:
+2026-12-02 on, that still have an unreviewed source. The run does not receive
+that output: run `due` again first, and review the dates it prints, oldest
+first. Record only dates before today, whose records are final. When `due` or
+`sources` prints an error, send it with `triage-notify --kind info` and go on
+with the dates that can be read.
 
 1. `scripts/retro_sources.py sources DATE` lists the date's sources with
    their `provider`, `session`, `worktree`, and transcript `path`, the labels
    already recorded, and the `unreviewed` labels. The sources are the runs
-   scheduled on DATE, earlier runs whose transcripts continue into DATE, and
-   lead sessions with records on DATE. A run under `absent` started no session
+   scheduled on DATE, runs of the three days before whose transcripts continue
+   into DATE, and lead sessions with records on DATE. A run under `absent` started no session
    and needs no review. A run under `running`, listed only on today's date,
    has not finished: leave it out, and a later review reads it.
 2. Read each unreviewed source with `scripts/retro_evidence.py PATH
    --provider PROVIDER --date DATE`, as **Historical evidence** describes.
    A run that continues past midnight is read again on each later date for
-   that date's records. Hand a source with many pages to a subagent of its
-   own, so that its excerpts do not crowd out the other sources.
+   that date's records. When a failure's correction, or a correction's
+   failure, lies on the neighbouring date, read that part with `--line` or
+   `--match` and no `--date`. Hand a source with many pages to a subagent of
+   its own, so that its excerpts do not crowd out the other sources.
 3. Write each verified failure and correction as adoption-triage's
    `references/submission.md` describes, with the source's `provider`,
    `session`, and `worktree`, and submit it with `adoption-submit submit FILE

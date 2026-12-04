@@ -4,10 +4,11 @@
 `sources DATE` prints, for that JST date, every hourly triage run scheduled on
 it, every earlier run whose transcript continues into it, and every lead
 session with records on it, each with its transcript; then the labels
-`adoption-submit review` already recorded and the labels still unreviewed. A
-run that started no session is listed under `absent`; a started run whose
-transcript is gone, or a lead transcript that cannot be read, keeps its label
-with an empty path, to be recorded as missing. On today's date a run still in
+`adoption-submit review` already recorded and the labels still unreviewed.
+Earlier runs are looked up as far back as three days. A run that started no
+session is listed under `absent`; a started run whose transcript is gone, or a
+run or lead transcript that cannot be read, keeps its label with an empty path,
+to be recorded as missing. On today's date a run still in
 progress is also named under `running`; it stays unreviewed until a review
 after it finishes records it.
 
@@ -41,6 +42,7 @@ JST = timezone(timedelta(hours=9))
 FIRST_REVIEWED = date(2026, 12, 2)
 RUN_PAGE = 100
 LONGEST_RUN = timedelta(days=3)
+UNREADABLE = object()
 
 
 @dataclass(frozen=True)
@@ -134,19 +136,21 @@ def parse_time(value: object) -> datetime | None:
     return moment if moment.tzinfo else None
 
 
-def last_time(path: Path, window: int = 1 << 18) -> datetime | None:
-    """The timestamp of the last complete record in the file's final window."""
+def latest_time(path: Path, window: int = 1 << 18) -> datetime | None:
+    """The latest timestamp among the complete records of the file's final window; records are not always
+    written in time order."""
     with path.open("rb") as stream:
         stream.seek(max(0, path.stat().st_size - window))
         lines = stream.read().split(b"\n")[1:]
-    for line in reversed(lines):
+    moments = []
+    for line in lines:
         try:
             row = json.loads(line)
         except ValueError:
             continue
         if isinstance(row, dict) and (moment := parse_time(row.get("timestamp"))):
-            return moment
-    return None
+            moments.append(moment)
+    return max(moments, default=None)
 
 
 def lead_sources(workspace: Path, day: date, home: Path) -> Iterator[Source]:
@@ -156,8 +160,11 @@ def lead_sources(workspace: Path, day: date, home: Path) -> Iterator[Source]:
         paths = {path.resolve(): path for path in provider.paths(workspace, home, start.timestamp())}
         for path in sorted(paths.values()):
             try:
+                origin = triage_providers.codex_meta(path).get("source") if provider.agent_id == "codex" else None
+                if isinstance(origin, dict) and "subagent" in origin:
+                    continue
                 begun = parse_time(provider.first_prompt(path)[1])
-                ended = last_time(path)
+                ended = latest_time(path)
                 identifier = provider.session_id(path)
             except (OSError, UnicodeError, ValueError):
                 yield Source(f"lead {provider.agent_id}:{path.stem}", "lead", provider.agent_id, "", workspace.name, "")
@@ -177,7 +184,7 @@ def recorded(adoption_submit: str, day: date) -> tuple[list[str], list[str]]:
 
 def continues_into(path: Path, start: datetime) -> bool:
     try:
-        return path.stat().st_mtime >= start.timestamp() and (last_time(path) or start) >= start
+        return path.stat().st_mtime >= start.timestamp() and (latest_time(path) or start) >= start
     except OSError:
         return False
 
@@ -197,12 +204,17 @@ def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, ho
         earlier = (run.get("scheduledFor") or run["startedAt"]) < epoch_ms(start)
         started = status in hourly_runtime.STARTED or bool(run.get("dispatchedAt"))
         session = None
+        unreadable = False
         if earlier or resolve or not started:
             key = run.get("id") or label
             if key not in sessions:
-                sessions[key] = triage_providers.scheduled_session(run, home)
-            session = sessions[key]
-        if earlier and not (session and continues_into(session.path, start)):
+                try:
+                    sessions[key] = triage_providers.scheduled_session(run, home)
+                except (OSError, UnicodeError, ValueError):
+                    sessions[key] = UNREADABLE
+            unreadable = sessions[key] is UNREADABLE
+            session = None if unreadable else sessions[key]
+        if earlier and not unreadable and not (session and continues_into(session.path, start)):
             continue
         if status == "dispatched" and day >= today:
             result.running.append(label)
@@ -210,7 +222,7 @@ def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, ho
         if session:
             result.sources.append(Source(label, "hourly", session.provider.agent_id, session.id,
                                          run_workspace(run), str(session.path)))
-        elif started:
+        elif started or unreadable:
             result.sources.append(Source(label, "hourly", usage.get("provider") or "",
                                          usage.get("providerSessionId") or "", run_workspace(run), ""))
         else:

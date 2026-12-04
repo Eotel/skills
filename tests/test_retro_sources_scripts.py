@@ -23,6 +23,7 @@ JST = timezone(timedelta(hours=9))
 DAY = date(2026, 12, 2)
 HOURLY = "/tmp/triage-hourly"
 UNREADABLE = "bbbbbbbb-0000-4000-8000-000000000004"
+BROKEN_CODEX = "dddddddd-0000-4000-8000-000000000001"
 
 
 def ms(hour: int, day: date = DAY) -> int:
@@ -58,6 +59,12 @@ class RetroSourcesTests(unittest.TestCase):
         hourly_dir = scan_sessions.claude_project_dir(projects, HOURLY)
         claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000001.jsonl", utc(5), utc(5))
         claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000002.jsonl", utc(22, date(2026, 12, 1)), utc(1))
+        with (hourly_dir / "aaaaaaaa-0000-4000-8000-000000000002.jsonl").open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "timestamp": utc(23, date(2026, 12, 1)),
+                                     "message": {"content": [{"type": "text", "text": "late"}]}}) + "\n")
+        rollouts = self.home / ".codex/sessions/2026/12/01"
+        rollouts.mkdir(parents=True)
+        (rollouts / f"rollout-2026-12-01T21-00-00-{BROKEN_CODEX}.jsonl").write_bytes(b'{"type": "session_meta", "payload": "\xff"}\n')
         claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000003.jsonl", utc(20, date(2026, 12, 1)),
                           utc(21, date(2026, 12, 1)))
         lead_dir = scan_sessions.claude_project_dir(projects, str(self.lead))
@@ -78,6 +85,9 @@ class RetroSourcesTests(unittest.TestCase):
                "workspaceId": workspace,
                "usage": {"provider": "claude", "providerSessionId": f"aaaaaaaa-0000-4000-8000-00000000000{n}"}}
               for hour, status, n in ((20, "completed", 3), (22, "dispatch_failed", 2))),
+            {"trigger": "scheduled", "status": "completed", "scheduledFor": ms(21, date(2026, 12, 1)),
+             "startedAt": ms(21, date(2026, 12, 1)), "workspaceId": workspace,
+             "usage": {"provider": "codex", "providerSessionId": BROKEN_CODEX}},
             {"trigger": "scheduled", "status": "completed", "scheduledFor": ms(5), "startedAt": ms(5),
              "workspaceId": workspace,
              "usage": {"provider": "claude", "providerSessionId": "aaaaaaaa-0000-4000-8000-000000000001"}},
@@ -149,6 +159,7 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         self.assertEqual(code, 0)
         report = json.loads(out)
         self.assertEqual([(source["label"], bool(source["path"])) for source in report["sources"]], [
+            ("hourly triage-hourly 2026-12-01 21:00", False),
             ("hourly triage-hourly 2026-12-01 22:00", True),
             ("hourly triage-hourly 2026-12-02 05:00", True),
             ("hourly triage-hourly 2026-12-02 06:00", False),
@@ -163,7 +174,8 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         self.assertEqual(report["running"], [])
         self.assertEqual(json.loads(self.run_cli("--today", DAY.isoformat(), "sources", DAY.isoformat())[1])["running"],
                          ["hourly triage-hourly 2026-12-02 10:00"])
-        self.assertEqual(report["unreviewed"], ["hourly triage-hourly 2026-12-01 22:00",
+        self.assertEqual(report["unreviewed"], ["hourly triage-hourly 2026-12-01 21:00",
+                                                "hourly triage-hourly 2026-12-01 22:00",
                                                 "hourly triage-hourly 2026-12-02 10:00",
                                                 "hourly triage-hourly 2026-12-02 11:00",
                                                 "hourly triage-hourly-b 2026-12-02 05:00",
@@ -173,8 +185,8 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
     def test_due_names_dates_with_unreviewed_sources_from_since_and_exits_1_when_none(self) -> None:
         code, out = self.run_cli("--today", "2026-12-04", "due")
         self.assertEqual((code, out.splitlines()), (0, [
-            "2026-12-02: 8 of 8 sources unreviewed", "2026-12-03: 3 of 3 sources unreviewed"]))
-        unreadable = [f"lead claude:{UNREADABLE}: not UTF-8"]
+            "2026-12-02: 9 of 9 sources unreviewed", "2026-12-03: 4 of 4 sources unreviewed"]))
+        unreadable = [f"lead claude:{UNREADABLE}: not UTF-8", "hourly triage-hourly 2026-12-01 21:00: not UTF-8"]
         self.reviews.write_text(json.dumps({
             "2026-12-02": {"sources": ["hourly triage-hourly 2026-12-01 22:00",
                                        "hourly triage-hourly 2026-12-02 05:00",
