@@ -79,6 +79,8 @@ class RetroSourcesTests(unittest.TestCase):
              "workspaceId": workspace},
             {"trigger": "scheduled", "status": "skipped_precheck", "scheduledFor": ms(8), "workspaceId": workspace},
             {"trigger": "manual", "status": "completed", "scheduledFor": ms(9), "workspaceId": workspace},
+            {"trigger": "scheduled", "status": "dispatch_failed", "scheduledFor": ms(11), "startedAt": ms(11),
+             "dispatchedAt": ms(11), "workspaceId": workspace},
             {"trigger": "scheduled", "status": "dispatched", "scheduledFor": ms(10), "startedAt": ms(10),
              "workspaceId": workspace,
              "usage": {"provider": "claude", "providerSessionId": "cccccccc-0000-4000-8000-000000000002"}},
@@ -91,9 +93,11 @@ class RetroSourcesTests(unittest.TestCase):
             "automations": [{"id": "hourly", "prompt": "/orca-session-triage hourly", "workspaceId": workspace},
                             {"id": "hourly-b", "prompt": "/orca-session-triage hourly", "workspaceId": other},
                             {"id": "other", "prompt": "daily work log", "workspaceId": workspace}],
-            "runs": {"hourly": runs[::-1],
-                     "hourly-b": [{"trigger": "scheduled", "status": "completed", "scheduledFor": ms(5),
-                                   "startedAt": ms(5), "workspaceId": other}]}}))
+            "runs": {"hourly": [runs[::-1]],
+                     "hourly-b": [[{"trigger": "scheduled", "status": "completed", "scheduledFor": ms(23, date(2026, 12, 1)),
+                                    "createdAt": ms(6), "workspaceId": other}],
+                                  [{"trigger": "scheduled", "status": "completed", "scheduledFor": ms(5),
+                                    "createdAt": ms(5), "workspaceId": other}]]}}))
         self.orca = executable(root / "orca", f"""
 import json, sys
 data = json.load(open({str(fixture)!r}))
@@ -101,7 +105,10 @@ args = sys.argv[1:]
 if args[:2] == ["automations", "list"]:
     print(json.dumps({{"ok": True, "result": {{"automations": data["automations"]}}}}))
 elif args[:2] == ["automations", "runs"] and args[3] in data["runs"]:
-    print(json.dumps({{"ok": True, "result": {{"runs": data["runs"][args[3]], "nextCursor": None}}}}))
+    pages = data["runs"][args[3]]
+    page = int(args[args.index("--cursor") + 1]) if "--cursor" in args else 0
+    following = str(page + 1) if page + 1 < len(pages) else None
+    print(json.dumps({{"ok": True, "result": {{"runs": pages[page], "nextCursor": following}}}}))
 else:
     sys.exit(1)
 """)
@@ -136,6 +143,7 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
             ("hourly triage-hourly 2026-12-02 05:00", True),
             ("hourly triage-hourly 2026-12-02 06:00", False),
             ("hourly triage-hourly 2026-12-02 10:00", False),
+            ("hourly triage-hourly 2026-12-02 11:00", False),
             ("hourly triage-hourly-b 2026-12-02 05:00", False),
             ("lead claude:bbbbbbbb-0000-4000-8000-000000000001", True),
             (f"lead claude:{UNREADABLE}", False),
@@ -144,26 +152,28 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
                          {"hourly triage-hourly 2026-12-02 07:00": "dispatch_failed: no session started"})
         self.assertEqual(report["running"], ["hourly triage-hourly 2026-12-02 10:00"])
         self.assertEqual(report["unreviewed"], ["hourly triage-hourly 2026-12-02 10:00",
+                                                "hourly triage-hourly 2026-12-02 11:00",
                                                 "hourly triage-hourly-b 2026-12-02 05:00",
                                                 "lead claude:bbbbbbbb-0000-4000-8000-000000000001",
                                                 f"lead claude:{UNREADABLE}"])
 
     def test_due_names_dates_with_unreviewed_sources_from_since_and_exits_1_when_none(self) -> None:
-        code, out = self.run_cli("due", "--since", DAY.isoformat(), "--today", "2026-12-04")
+        code, out = self.run_cli("due", "--today", "2026-12-04")
         self.assertEqual((code, out.splitlines()), (0, [
-            "2026-12-02: 6 of 6 sources unreviewed", "2026-12-03: 3 of 3 sources unreviewed"]))
+            "2026-12-02: 7 of 7 sources unreviewed", "2026-12-03: 3 of 3 sources unreviewed"]))
         unreadable = [f"lead claude:{UNREADABLE}: not UTF-8"]
         self.reviews.write_text(json.dumps({
             "2026-12-02": {"sources": ["hourly triage-hourly 2026-12-02 05:00",
                                        "hourly triage-hourly 2026-12-02 06:00",
                                        "hourly triage-hourly 2026-12-02 10:00",
+                                       "hourly triage-hourly 2026-12-02 11:00",
                                        "hourly triage-hourly-b 2026-12-02 05:00",
                                        "lead claude:bbbbbbbb-0000-4000-8000-000000000001"],
                            "missing": unreadable},
             "2026-12-03": {"sources": ["hourly triage-hourly 2026-12-03 05:00",
                                        "lead claude:bbbbbbbb-0000-4000-8000-000000000003"],
                            "missing": unreadable}}))
-        code, out = self.run_cli("due", "--since", DAY.isoformat(), "--today", "2026-12-04")
+        code, out = self.run_cli("due", "--today", "2026-12-04")
         self.assertEqual(code, 1)
         self.assertEqual(self.run_cli("due", "--since", "2026-12-04", "--today", "2026-12-04")[0], 1)
 

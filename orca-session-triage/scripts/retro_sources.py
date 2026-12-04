@@ -30,11 +30,11 @@ import sys
 from typing import Any
 
 import hourly_runtime
+import hourly_state
 import triage_providers
-import triage_roles
 
 JST = timezone(timedelta(hours=9))
-DEFAULT_HOURLY_STATE = "~/.cache/orca-session-triage/hourly-state.json"
+FIRST_REVIEWED = date(2026, 12, 2)
 RUN_PAGE = 100
 
 
@@ -44,6 +44,7 @@ class Source:
     role: str
     provider: str
     session: str
+    worktree: str
     path: str
 
 
@@ -78,14 +79,19 @@ def epoch_ms(moment: datetime) -> int:
     return int(moment.timestamp() * 1000)
 
 
+def run_workspace(run: dict[str, Any]) -> str:
+    return Path(hourly_runtime.workspace_path(run.get("workspaceId")) or "-").name
+
+
 def run_label(run: dict[str, Any]) -> str:
     at = datetime.fromtimestamp((run.get("scheduledFor") or run["startedAt"]) / 1000, JST)
-    workspace = Path(hourly_runtime.workspace_path(run.get("workspaceId")) or "-").name
-    return f"hourly {workspace} {at:%Y-%m-%d %H:%M}"
+    return f"hourly {run_workspace(run)} {at:%Y-%m-%d %H:%M}"
 
 
 def scheduled_runs(orca: str, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:
-    """Scheduled hourly triage runs in [start, end), newest first, read a page at a time."""
+    """Scheduled hourly triage runs in [start, end), read a page at a time in Orca's newest-created-first order.
+
+    A run is created at or after its scheduled time, so a page created wholly before start ends the search."""
     low, high = epoch_ms(start), epoch_ms(end)
     for automation in hourly_runtime.hourly_automations(orca):
         cursor: str | None = None
@@ -98,7 +104,8 @@ def scheduled_runs(orca: str, start: datetime, end: datetime) -> Iterator[dict[s
                 if run.get("trigger") == "scheduled" and isinstance(at, (int, float)) and low <= at < high:
                     yield run
             cursor = page.get("nextCursor")
-            oldest = min((run.get("scheduledFor") or run.get("startedAt") or 0 for run in runs), default=0)
+            oldest = min((run.get("createdAt") or run.get("scheduledFor") or run.get("startedAt") or 0
+                          for run in runs), default=0)
             if not cursor or not runs or oldest < low:
                 break
 
@@ -106,13 +113,8 @@ def scheduled_runs(orca: str, start: datetime, end: datetime) -> Iterator[dict[s
 def lead_workspace(configured: Path | None) -> Path | None:
     if configured:
         return configured.expanduser().resolve()
-    if role := triage_roles.load_roles().get("lead"):
-        return role.workspace
-    state = Path(os.environ.get("TRIAGE_HOURLY_STATE") or DEFAULT_HOURLY_STATE).expanduser()
-    if not state.is_file():
-        return None
-    worktree = (json.loads(state.read_text(encoding="utf-8")).get("lead") or {}).get("worktree")
-    return Path(worktree).expanduser().resolve() if worktree else None
+    lead = hourly_state.appointed_lead(hourly_state.read(Path(hourly_state.DEFAULT_STATE).expanduser()))
+    return lead.expanduser().resolve() if lead else None
 
 
 def parse_time(value: object) -> datetime | None:
@@ -151,11 +153,12 @@ def lead_sources(workspace: Path, day: date, home: Path) -> Iterator[Source]:
                 ended = last_time(path)
                 identifier = provider.session_id(path)
             except (OSError, UnicodeError, ValueError):
-                yield Source(f"lead {provider.agent_id}:{path.stem}", "lead", provider.agent_id, "", "")
+                yield Source(f"lead {provider.agent_id}:{path.stem}", "lead", provider.agent_id, "", workspace.name, "")
                 continue
             if (begun and begun >= end) or (ended and ended < start):
                 continue
-            yield Source(f"lead {provider.agent_id}:{identifier}", "lead", provider.agent_id, identifier, str(path))
+            yield Source(f"lead {provider.agent_id}:{identifier}", "lead", provider.agent_id, identifier,
+                         workspace.name, str(path))
 
 
 def recorded(adoption_submit: str, day: date) -> tuple[list[str], list[str]]:
@@ -174,17 +177,18 @@ def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, ho
         if status == "skipped_precheck":
             continue
         label = run_label(run)
-        started = status in hourly_runtime.STARTED
+        started = status in hourly_runtime.STARTED or bool(run.get("dispatchedAt"))
         if status == "dispatched":
             result.running.append(label)
         session = (triage_providers.scheduled_session(run, home)
                    if resolve or not started else None)
         usage = run.get("usage") or {}
         if session:
-            result.sources.append(Source(label, "hourly", session.provider.agent_id, session.id, str(session.path)))
+            result.sources.append(Source(label, "hourly", session.provider.agent_id, session.id,
+                                         run_workspace(run), str(session.path)))
         elif started:
             result.sources.append(Source(label, "hourly", usage.get("provider") or "",
-                                         usage.get("providerSessionId") or "", ""))
+                                         usage.get("providerSessionId") or "", run_workspace(run), ""))
         else:
             result.absent[label] = f"{status}: no session started"
     if lead:
@@ -213,8 +217,9 @@ def main(argv: list[str] | None = None) -> int:
     listing.add_argument("date", type=date.fromisoformat)
     due = commands.add_parser("due", help="list the dates with an unreviewed source; exit 1 when none")
     due.add_argument("--days", type=int, default=7, help="dates before today to check (default: 7)")
-    due.add_argument("--since", type=date.fromisoformat,
-                     help="first date the daily review covers; earlier dates are never due")
+    due.add_argument("--since", type=date.fromisoformat, default=FIRST_REVIEWED,
+                     help=f"first date the daily review covers; earlier dates are never due (default: "
+                          f"{FIRST_REVIEWED}, the first date the historical hourly queue no longer received)")
     due.add_argument("--today", type=date.fromisoformat, default=datetime.now(JST).date(),
                      help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -225,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
             day = collect(args.date, orca=args.orca, adoption_submit=args.adoption_submit, lead=lead, home=home)
             print(json.dumps(day.report(), ensure_ascii=False))
             return 0
-        first = max(args.today - timedelta(days=args.days), args.since or date.min)
+        first = max(args.today - timedelta(days=args.days), args.since)
         found = False
         for offset in range((args.today - first).days, 0, -1):
             day = collect(args.today - timedelta(days=offset), orca=args.orca,

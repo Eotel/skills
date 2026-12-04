@@ -23,8 +23,8 @@ labels to reasons. The inventory may include worker sessions as well.
 
 Use `scripts/retro_evidence.py PATH --provider claude` or `--provider codex`
 to get a bounded page. Use `--match` for a symptom or identifier and `--line`
-for a known source reference. Pass the `next` value as `--cursor` to resume
-the same source and query. Inspect additional references until the failed
+for a known source reference. To resume the same source and query, save the
+`next` value as JSON in a file and pass the file's path as `--cursor`. Inspect additional references until the failed
 attempt and correction can be verified. If a source is unavailable or still
 needs review, record it as missing in the daily receipt.
 
@@ -44,11 +44,12 @@ revocation decisions.
 
 A run started as `/orca-session-triage retro-review` reviews every
 scheduled hourly run and lead session of each due JST date. Its precheck,
-`scripts/retro_sources.py due`, prints the dates before today that still have
-an unreviewed source. Review them oldest first:
+`scripts/retro_sources.py due`, prints the dates before today, from
+2026-12-02 on, that still have an unreviewed source. Review them oldest
+first:
 
 1. `scripts/retro_sources.py sources DATE` lists the date's sources with
-   their `provider`, `session`, and transcript `path`, the labels already
+   their `provider`, `session`, `worktree`, and transcript `path`, the labels already
    recorded, and the `unreviewed` labels. A run under `absent` started no
    session and needs no review. A run under `running` has not finished: leave
    it out of this review, and a later review reads it whole.
@@ -57,16 +58,19 @@ an unreviewed source. Review them oldest first:
    run whole, even past midnight, and add `--date DATE` for a lead session,
    which spans several dates. Hand a source with many pages to a subagent of
    its own, so that its excerpts do not crowd out the other sources.
-3. Submit each verified failure and correction with `--date DATE`, the
-   source's `provider` and `session`, and its workspace name as `worktree`.
+3. Write each verified failure and correction as adoption-triage's
+   `references/submission.md` describes, with the source's `provider`,
+   `session`, and `worktree`, and submit it with `adoption-submit submit FILE
+   --date DATE`.
 4. Record the date with `adoption-submit review DATE`: `--source LABEL` for
    each label in `recorded` and each source read, and `--missing "LABEL:
    reason"` for each source with no readable transcript and each
    `recorded_missing` entry still unread. The record replaces the date's
    earlier one, so it lists them all.
 5. Check that `adoption-submit status DATE` shows `"coverage": "reviewed"`
-   or names only those missing sources. Send one `triage-notify --kind info`
-   with each date's proposal count and any missing source.
+   or names only those missing sources, and that `delivery_errors` is empty.
+   Send one `triage-notify --kind info` with each date's proposal count, any
+   missing source, and any delivery error.
 
 A date reviewed before it ended is due again for the runs that came later;
 read only those and record the whole list again.
@@ -170,14 +174,14 @@ processes at most one pending session when the load permits.
 
 The daily review runs on the same Mac, in a workspace of its own beside the
 hourly one, so its turns never count as hourly turns. Create its automation
-once with that workspace's path; `--since` leaves out the dates before
+once with that workspace's path. `due` leaves out the dates before
 2026-12-02, when the historical hourly queue still received the runs:
 
 ```bash
 orca automations create --name "adoption daily review" --provider claude \
   --workspace path:WORKSPACE --fresh-session \
   --trigger daily --time 05:30 --timezone Asia/Tokyo \
-  --precheck '~/.claude/skills/orca-session-triage/scripts/retro_sources.py due --since 2026-12-02' \
+  --precheck '~/.claude/skills/orca-session-triage/scripts/retro_sources.py due' \
   --precheck-timeout 120 --prompt '/orca-session-triage retro-review 報告は日本語で。'
 ```
 
