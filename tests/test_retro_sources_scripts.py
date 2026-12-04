@@ -57,6 +57,9 @@ class RetroSourcesTests(unittest.TestCase):
         projects = self.home / ".claude/projects"
         hourly_dir = scan_sessions.claude_project_dir(projects, HOURLY)
         claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000001.jsonl", utc(5), utc(5))
+        claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000002.jsonl", utc(22, date(2026, 12, 1)), utc(1))
+        claude_transcript(hourly_dir / "aaaaaaaa-0000-4000-8000-000000000003.jsonl", utc(20, date(2026, 12, 1)),
+                          utc(21, date(2026, 12, 1)))
         lead_dir = scan_sessions.claude_project_dir(projects, str(self.lead))
         for name, first, last in (("bbbbbbbb-0000-4000-8000-000000000001", utc(9, date(2026, 11, 30)), utc(10)),
                                   ("bbbbbbbb-0000-4000-8000-000000000002", utc(9, date(2026, 11, 30)),
@@ -70,6 +73,11 @@ class RetroSourcesTests(unittest.TestCase):
             os.utime(path, (written, written))
         workspace = f"repo::{HOURLY}"
         runs = [
+            *({"trigger": "scheduled", "status": status, "scheduledFor": ms(hour, date(2026, 12, 1)),
+               "startedAt": ms(hour, date(2026, 12, 1)), "dispatchedAt": ms(hour, date(2026, 12, 1)),
+               "workspaceId": workspace,
+               "usage": {"provider": "claude", "providerSessionId": f"aaaaaaaa-0000-4000-8000-00000000000{n}"}}
+              for hour, status, n in ((20, "completed", 3), (22, "dispatch_failed", 2))),
             {"trigger": "scheduled", "status": "completed", "scheduledFor": ms(5), "startedAt": ms(5),
              "workspaceId": workspace,
              "usage": {"provider": "claude", "providerSessionId": "aaaaaaaa-0000-4000-8000-000000000001"}},
@@ -141,6 +149,7 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         self.assertEqual(code, 0)
         report = json.loads(out)
         self.assertEqual([(source["label"], bool(source["path"])) for source in report["sources"]], [
+            ("hourly triage-hourly 2026-12-01 22:00", True),
             ("hourly triage-hourly 2026-12-02 05:00", True),
             ("hourly triage-hourly 2026-12-02 06:00", False),
             ("hourly triage-hourly 2026-12-02 10:00", False),
@@ -151,20 +160,24 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         ])
         self.assertEqual(report["absent"],
                          {"hourly triage-hourly 2026-12-02 07:00": "dispatch_failed: no session started"})
-        self.assertEqual(report["running"], ["hourly triage-hourly 2026-12-02 10:00"])
-        self.assertEqual(report["unreviewed"], ["hourly triage-hourly 2026-12-02 10:00",
+        self.assertEqual(report["running"], [])
+        self.assertEqual(json.loads(self.run_cli("--today", DAY.isoformat(), "sources", DAY.isoformat())[1])["running"],
+                         ["hourly triage-hourly 2026-12-02 10:00"])
+        self.assertEqual(report["unreviewed"], ["hourly triage-hourly 2026-12-01 22:00",
+                                                "hourly triage-hourly 2026-12-02 10:00",
                                                 "hourly triage-hourly 2026-12-02 11:00",
                                                 "hourly triage-hourly-b 2026-12-02 05:00",
                                                 "lead claude:bbbbbbbb-0000-4000-8000-000000000001",
                                                 f"lead claude:{UNREADABLE}"])
 
     def test_due_names_dates_with_unreviewed_sources_from_since_and_exits_1_when_none(self) -> None:
-        code, out = self.run_cli("due", "--today", "2026-12-04")
+        code, out = self.run_cli("--today", "2026-12-04", "due")
         self.assertEqual((code, out.splitlines()), (0, [
-            "2026-12-02: 7 of 7 sources unreviewed", "2026-12-03: 3 of 3 sources unreviewed"]))
+            "2026-12-02: 8 of 8 sources unreviewed", "2026-12-03: 3 of 3 sources unreviewed"]))
         unreadable = [f"lead claude:{UNREADABLE}: not UTF-8"]
         self.reviews.write_text(json.dumps({
-            "2026-12-02": {"sources": ["hourly triage-hourly 2026-12-02 05:00",
+            "2026-12-02": {"sources": ["hourly triage-hourly 2026-12-01 22:00",
+                                       "hourly triage-hourly 2026-12-02 05:00",
                                        "hourly triage-hourly 2026-12-02 06:00",
                                        "hourly triage-hourly 2026-12-02 10:00",
                                        "hourly triage-hourly 2026-12-02 11:00",
@@ -174,18 +187,18 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
             "2026-12-03": {"sources": ["hourly triage-hourly 2026-12-03 05:00",
                                        "lead claude:bbbbbbbb-0000-4000-8000-000000000003"],
                            "missing": unreadable}}))
-        code, out = self.run_cli("due", "--today", "2026-12-04")
+        code, out = self.run_cli("--today", "2026-12-04", "due")
         self.assertEqual(code, 1)
-        self.assertEqual(self.run_cli("due", "--since", "2026-12-04", "--today", "2026-12-04")[0], 1)
+        self.assertEqual(self.run_cli("--today", "2026-12-04", "due", "--since", "2026-12-04")[0], 1)
 
     def test_due_lets_the_review_start_when_sources_cannot_be_read(self) -> None:
         locked = sqlite3.OperationalError("database is locked")
         with patch.object(retro_sources.hourly_state, "read", side_effect=locked), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(retro_sources.main(["--orca", self.orca, "--adoption-submit", self.adoption_submit,
-                                                 "due", "--today", "2026-12-04"]), 0)
+                                                 "--today", "2026-12-04", "due"]), 0)
         self.orca = executable(Path(self.tmp.name) / "broken-orca", "import sys\nsys.exit(3)\n")
-        self.assertEqual(self.run_cli("due", "--today", "2026-12-04")[0], 0)
+        self.assertEqual(self.run_cli("--today", "2026-12-04", "due")[0], 0)
         self.assertEqual(self.run_cli("sources", DAY.isoformat())[0], 2)
 
 

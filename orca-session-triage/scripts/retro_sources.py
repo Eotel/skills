@@ -1,13 +1,15 @@
 #!/usr/bin/env -S uv run --no-project --no-config --python >=3.12
 """List the sources a daily adoption review covers, and the dates still due.
 
-`sources DATE` prints, for that JST date, every scheduled hourly triage run and
-every lead session with its transcript, the labels `adoption-submit review`
-already recorded, and the labels still unreviewed. A run that started no
-session is listed under `absent`; a started run whose transcript is gone, or a
-lead transcript that cannot be read, keeps its label with an empty path, to be
-recorded as missing. A run still in progress is also named under `running`; it
-stays unreviewed until a review after it finishes records it.
+`sources DATE` prints, for that JST date, every hourly triage run scheduled on
+it, every earlier run whose transcript continues into it, and every lead
+session with records on it, each with its transcript; then the labels
+`adoption-submit review` already recorded and the labels still unreviewed. A
+run that started no session is listed under `absent`; a started run whose
+transcript is gone, or a lead transcript that cannot be read, keeps its label
+with an empty path, to be recorded as missing. On today's date a run still in
+progress is also named under `running`; it stays unreviewed until a review
+after it finishes records it.
 
 `due` prints each date of the last `--days` days before today, from `--since`
 on, that still has an unreviewed source and exits 0, or exits 1 when none is
@@ -38,6 +40,7 @@ import triage_roles
 JST = timezone(timedelta(hours=9))
 FIRST_REVIEWED = date(2026, 12, 2)
 RUN_PAGE = 100
+LONGEST_RUN = timedelta(days=3)
 
 
 @dataclass(frozen=True)
@@ -172,20 +175,37 @@ def recorded(adoption_submit: str, day: date) -> tuple[list[str], list[str]]:
     return list(status.get("sources") or []), list(status.get("missing") or [])
 
 
-def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, home: Path,
-            resolve: bool = True) -> Day:
-    """The day's sources; with resolve=False only runs that may have started no session are resolved."""
+def continues_into(path: Path, start: datetime) -> bool:
+    try:
+        return path.stat().st_mtime >= start.timestamp() and (last_time(path) or start) >= start
+    except OSError:
+        return False
+
+
+def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, home: Path, today: date,
+            resolve: bool = True, sessions: dict[str, Any] | None = None) -> Day:
+    """The day's sources. With resolve=False, a started run scheduled on the day is not looked up, since its
+    label alone settles whether it is reviewed; `sessions` caches the lookups across days."""
+    start, end = day_bounds(day)
+    sessions = {} if sessions is None else sessions
     result = Day(day.isoformat())
-    for run in scheduled_runs(orca, *day_bounds(day)):
+    for run in scheduled_runs(orca, start - LONGEST_RUN, end):
         status = run.get("status") or ""
         if status == "skipped_precheck":
             continue
         label = run_label(run)
+        earlier = (run.get("scheduledFor") or run["startedAt"]) < epoch_ms(start)
         started = status in hourly_runtime.STARTED or bool(run.get("dispatchedAt"))
-        if status == "dispatched":
+        session = None
+        if earlier or resolve or not started:
+            key = run.get("id") or label
+            if key not in sessions:
+                sessions[key] = triage_providers.scheduled_session(run, home)
+            session = sessions[key]
+        if earlier and not (session and continues_into(session.path, start)):
+            continue
+        if status == "dispatched" and day >= today:
             result.running.append(label)
-        session = (triage_providers.scheduled_session(run, home)
-                   if resolve or not started else None)
         usage = run.get("usage") or {}
         if session:
             result.sources.append(Source(label, "hourly", session.provider.agent_id, session.id,
@@ -216,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="adoption-submit executable (default: $ORCA_BRIEFS_BIN or the current Harness release)")
     parser.add_argument("--lead-workspace", type=Path,
                         help="lead workspace (default: the lead role, else the appointed lead in hourly-state.json)")
+    parser.add_argument("--today", type=date.fromisoformat, default=datetime.now(JST).date(),
+                        help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("sources", help="list one JST date's sources and their review state")
     listing.add_argument("date", type=date.fromisoformat)
@@ -224,21 +246,21 @@ def main(argv: list[str] | None = None) -> int:
     due.add_argument("--since", type=date.fromisoformat, default=FIRST_REVIEWED,
                      help=f"first date the daily review covers; earlier dates are never due (default: "
                           f"{FIRST_REVIEWED}, the first date the historical hourly queue no longer received)")
-    due.add_argument("--today", type=date.fromisoformat, default=datetime.now(JST).date(),
-                     help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     home = Path.home()
     try:
         lead = lead_workspace(args.lead_workspace)
         if args.command == "sources":
-            day = collect(args.date, orca=args.orca, adoption_submit=args.adoption_submit, lead=lead, home=home)
+            day = collect(args.date, orca=args.orca, adoption_submit=args.adoption_submit, lead=lead, home=home,
+                          today=args.today)
             print(json.dumps(day.report(), ensure_ascii=False))
             return 0
         first = max(args.today - timedelta(days=args.days), args.since)
         found = False
+        sessions: dict[str, Any] = {}
         for offset in range((args.today - first).days, 0, -1):
-            day = collect(args.today - timedelta(days=offset), orca=args.orca,
-                          adoption_submit=args.adoption_submit, lead=lead, home=home, resolve=False)
+            day = collect(args.today - timedelta(days=offset), orca=args.orca, adoption_submit=args.adoption_submit,
+                          lead=lead, home=home, today=args.today, resolve=False, sessions=sessions)
             if pending := day.unreviewed:
                 found = True
                 print(f"{day.date}: {len(pending)} of {len(day.sources)} sources unreviewed")

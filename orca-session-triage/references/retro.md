@@ -51,15 +51,17 @@ scheduled hourly run and lead session of each due JST date. Its precheck,
 first:
 
 1. `scripts/retro_sources.py sources DATE` lists the date's sources with
-   their `provider`, `session`, `worktree`, and transcript `path`, the labels already
-   recorded, and the `unreviewed` labels. A run under `absent` started no
-   session and needs no review. A run under `running` has not finished: leave
-   it out of this review, and a later review reads it whole.
+   their `provider`, `session`, `worktree`, and transcript `path`, the labels
+   already recorded, and the `unreviewed` labels. The sources are the runs
+   scheduled on DATE, earlier runs whose transcripts continue into DATE, and
+   lead sessions with records on DATE. A run under `absent` started no session
+   and needs no review. A run under `running`, listed only on today's date,
+   has not finished: leave it out, and a later review reads it.
 2. Read each unreviewed source with `scripts/retro_evidence.py PATH
-   --provider PROVIDER`, as **Historical evidence** describes. Read an hourly
-   run whole, even past midnight, and add `--date DATE` for a lead session,
-   which spans several dates. Hand a source with many pages to a subagent of
-   its own, so that its excerpts do not crowd out the other sources.
+   --provider PROVIDER --date DATE`, as **Historical evidence** describes.
+   A run that continues past midnight is read again on each later date for
+   that date's records. Hand a source with many pages to a subagent of its
+   own, so that its excerpts do not crowd out the other sources.
 3. Write each verified failure and correction as adoption-triage's
    `references/submission.md` describes, with the source's `provider`,
    `session`, and `worktree`, and submit it with `adoption-submit submit FILE
