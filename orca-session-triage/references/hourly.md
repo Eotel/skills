@@ -507,6 +507,10 @@ SCAN_JSON` and handle each entry as `references/hourly-state.md` says. Keep ever
 until the lead observes that its recorded symptom is gone. Then:
 
 - Run the `backlog-watch` skill and include new notices and issues awaiting your reply in the hourly report.
+  Put each `渡し忘れ` row (相手に頼んだのに自分が担当: your reply asked someone to act and the issue
+  is still yours) in the lead's handoff with its 渡す相手. Start no lane for it and write nothing to
+  Backlog; the lead reassigns it when 渡す相手 names both the person and the status and no lane is
+  still working on the issue, and lists the rest.
 - Send each `topic check --all` drift row to a live agent of the workspace it
   names with `send`, quoting the row and the fix it prints. When another lead
   is appointed, put the rows in the handoff instead.
@@ -632,7 +636,7 @@ once and allow notifications; a request from a terminal tab is refused.
 1. `inbox_read.py open-asks --json`、`lead_decisions.py unanswered`、
    `hourly_state.py pending` を実行する。指揮の最新の質問と未処理の
    引き継ぎも照合する。受信箱の既読位置にかかわらず確認する。
-2. `backlog-watch` を毎回一度実行し、「こちらの番」と「返信後も自分が担当」を
+2. `backlog-watch` を毎回一度実行し、「こちらの番」「相手に頼んだのに自分が担当」「返信後も自分が担当」を
    Backlog の最新コメント、担当、関連 PR と作業場に照らす。Orca と GitHub
    の状況を確認し、`asana-pr-review` で Asana「99 PRレビュー」の
    未完了タスクを GitHub の状態と同期する。レビュー依頼、merge 後の

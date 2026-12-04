@@ -12173,7 +12173,7 @@ class HourlyReadTests(unittest.TestCase):
                     result = [{"url": "https://example.test/pr/2"}]
                     Path(args[1]).write_text(json.dumps(result))
                 elif command == "backlog-watch":
-                    stdout.write("返信 NEW-1 New issue\n返信 DEMO-7 Same issue | comment-42 | 1時間05分 | - | PR Eotel/skills#7 レビュー待ち 2日 → priority\n返信 DEMO-8 Draft | PR Eotel/skills#8 下書き 2日 | issue Eotel/skills#9 OPEN\n")
+                    stdout.write("返信 NEW-1 New issue\n渡し忘れ NEW-2 Asked issue | 依頼「ご確認ください」\n返信 DEMO-7 Same issue | comment-42 | 1時間05分 | - | PR Eotel/skills#7 レビュー待ち 2日 → priority\n返信 DEMO-8 Draft | PR Eotel/skills#8 下書き 2日 | issue Eotel/skills#9 OPEN\n")
                     return subprocess.CompletedProcess(args, 0)
                 else:
                     result = []
@@ -12194,7 +12194,8 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(results["stale-asks"]["exit_code"], 0)
             for name in ("tracker-gaps", "asana99-status", "backlog-watch"):
                 self.assertEqual(results[name]["compared_to"], str(old.resolve()))
-            self.assertEqual(results["backlog-watch"]["changes"]["new"], ["返信 NEW-1 New issue"])
+            self.assertCountEqual(results["backlog-watch"]["changes"]["new"],
+                                  ["返信 NEW-1 New issue", "渡し忘れ NEW-2 Asked issue | 依頼「ご確認ください」"])
             self.assertEqual(results["backlog-watch"]["changes"]["gone"], ["返信 OLD-1 Prior issue"])
             gaps = json.loads((current / "tracker-gaps.json").read_text())
             self.assertTrue(gaps["gaps"][0]["ignored"])
