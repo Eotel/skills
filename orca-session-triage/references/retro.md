@@ -52,9 +52,10 @@ an unreviewed source. Review them oldest first:
    recorded, and the `unreviewed` labels. A run under `absent` started no
    session and needs no review.
 2. Read each unreviewed source with `scripts/retro_evidence.py PATH
-   --provider PROVIDER --date DATE`, as **Historical evidence** describes.
-   Hand a source with many pages to a subagent of its own, so that its
-   excerpts do not crowd out the other sources.
+   --provider PROVIDER`, as **Historical evidence** describes. Read an hourly
+   run whole, even past midnight, and add `--date DATE` for a lead session,
+   which spans several dates. Hand a source with many pages to a subagent of
+   its own, so that its excerpts do not crowd out the other sources.
 3. Submit each verified failure and correction with `--date DATE`, the
    source's `provider` and `session`, and its workspace name as `worktree`.
 4. Record the date with `adoption-submit review DATE`: `--source LABEL` for

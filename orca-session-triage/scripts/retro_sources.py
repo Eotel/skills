@@ -4,8 +4,9 @@
 `sources DATE` prints, for that JST date, every scheduled hourly triage run and
 every lead session with its transcript, the labels `adoption-submit review`
 already recorded, and the labels still unreviewed. A run that started no
-session is listed under `absent`; a started run whose transcript is gone keeps
-its label with an empty path, to be recorded as missing.
+session is listed under `absent`; a started run whose transcript is gone, or a
+lead transcript that cannot be read, keeps its label with an empty path, to be
+recorded as missing.
 
 `due` prints each date of the last `--days` days before today, from `--since`
 on, that still has an unreviewed source and exits 0, or exits 1 when none is
@@ -77,7 +78,8 @@ def epoch_ms(moment: datetime) -> int:
 
 def run_label(run: dict[str, Any]) -> str:
     at = datetime.fromtimestamp((run.get("scheduledFor") or run["startedAt"]) / 1000, JST)
-    return f"hourly {at:%Y-%m-%d %H:%M}"
+    workspace = Path(hourly_runtime.workspace_path(run.get("workspaceId")) or "-").name
+    return f"hourly {workspace} {at:%Y-%m-%d %H:%M}"
 
 
 def scheduled_runs(orca: str, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:
@@ -147,6 +149,7 @@ def lead_sources(workspace: Path, day: date, home: Path) -> Iterator[Source]:
                 ended = last_time(path)
                 identifier = provider.session_id(path)
             except (OSError, UnicodeError, ValueError):
+                yield Source(f"lead {provider.agent_id}:{path.stem}", "lead", provider.agent_id, "", "")
                 continue
             if (begun and begun >= end) or (ended and ended < start):
                 continue
