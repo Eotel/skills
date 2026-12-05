@@ -511,6 +511,8 @@ until the lead observes that its recorded symptom is gone. Then:
   is still yours) in the lead's handoff with its 渡す相手. Start no lane for it and write nothing to
   Backlog; the lead reassigns it when 渡す相手 names both the person and the status and no lane is
   still working on the issue, and lists the rest.
+  When the section reads `相手に頼んだのに自分が担当 未確認`, backlog-watch could not read the rules:
+  a `渡し忘れ` row that disappeared is unchecked, not resolved. Tell the lead so.
 - Send each `topic check --all` drift row to a live agent of the workspace it
   names with `send`, quoting the row and the fix it prints. When another lead
   is appointed, put the rows in the handoff instead.
