@@ -327,6 +327,7 @@ def registered_scope(question: dict, entries: list[dict],
 
 ISSUE_KEY = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*-\d+(?!\d)")
 ASK_ID_TOKEN = re.compile(r"(?<![0-9a-z_-])[0-9a-f]{8}[0-9a-f-]{0,28}(?::[1-9]\d*)?(?![0-9a-z_-])", re.I)
+FOLLOWUP_ACKNOWLEDGMENT = re.compile(r"後続(?:の\s*ask)?[\s:：]*$", re.I)
 LANE_NAME_MIN = 6
 FOLLOWUPS_SHOWN = "ask-followups-shown.json"
 
@@ -344,11 +345,10 @@ def keyed_asks(question: dict, asks: list[inbox_read.OpenAsk],
     issue keys or whose worktree name it holds. The second value says which of the two found them."""
     text = question_text(question)
     by_id = {str(ask.report["id"]): ask for ask in asks}
-    cited = dict.fromkeys(ref for token in ASK_ID_TOKEN.findall(text)
-                          if (ref := ask_state.reference(token.lower(), entries)) and ref[0] in by_id)
-    acknowledged_followups = {str(item.get("id")) for ask_id, _ in cited
-                              for item in inbox_read.followups(by_id[ask_id].report, entries)}
-    targets = [ref for ref in cited if ref[0] not in acknowledged_followups] or list(cited)
+    cited = {ref: bool(FOLLOWUP_ACKNOWLEDGMENT.search(text[:match.start()]))
+             for match in ASK_ID_TOKEN.finditer(text)
+             if (ref := ask_state.reference(match.group().lower(), entries)) and ref[0] in by_id}
+    targets = [ref for ref, acknowledged in cited.items() if not acknowledged] or list(cited)
     if targets:
         return [(by_id[ask_id], numbers) for ask_id, numbers in targets], "ask の ID"
     keys = set(ISSUE_KEY.findall(text))
@@ -412,7 +412,7 @@ def followup_reasons(questions: list[dict], bindings: dict[int, list[str]], entr
             reasons.append(f"「{question.get('header') or question.get('question')}」の ask {ask_id[:8]}"
                            f"（{inbox_read.source_of(ask)}）の後に、同じ作業場から ask が届いています（"
                            + " / ".join(inbox_read.followup_line(item) for item in fresh)
-                           + "）。前提が変わっていないかを読み、後続の ask の ID を問いに引用して伺い直してください。"
+                           + "）。前提が変わっていないかを読み、後続の ask の ID を「後続 <ID>」の形で問いに引用して伺い直してください。"
                              "変わっていなければ、同じ問いをもう一度呼ぶと通ります。")
     if reasons:
         scan_sessions.write_json_atomically(path, shown)

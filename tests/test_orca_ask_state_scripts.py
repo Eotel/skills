@@ -219,6 +219,24 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual((acknowledged.returncode, acknowledged.stdout), (0, ""), acknowledged.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
 
+    def test_an_earlier_ask_cited_for_context_does_not_take_the_question_from_the_later_one(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "公開しますか？", "questions": [self.question]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "日付を変更しますか？", "questions": [{**self.question, "question": "日付を変更しますか？"}]}])
+        question = {"question": f"ask {later[:8]} の日付はどうしますか？（以前の ask {self.ASK[:8]} とは別件）",
+                    "header": "日付", "multiSelect": False,
+                    "options": [{"label": "変更する", "description": "変更する"},
+                                {"label": "そのままにする", "description": "変更しない"}]}
+
+        result = self.lead_asks(question, "toolu_109")
+
+        self.assertIn("どの ask の問いか決まりません",
+                      json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(self.claimed(), [])
+
     def test_unicode_line_separator_survives_batch_relay_and_decision_readers(self) -> None:
         asked = self.ask()
         answer = "前\u2028後"

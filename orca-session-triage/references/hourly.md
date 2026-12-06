@@ -178,7 +178,8 @@ holds the worktree name of exactly one open ask; one with several questions
 open needs `ask <ID>:<n>`. When several open asks share them, the hook asks to
 cite one ID or `inbox claim` it first. When the same lane sent an ask after the
 bound one, the hook blocks once with the later ask's ID and first line; citing
-the later ID in the question passes. `read --id` and `open-asks` print the
+it as `後続 <ID>` passes and keeps the question on the bound ask. Two IDs cited
+without `後続` leave the question unbound. `read --id` and `open-asks` print the
 same lane's later asks, dones, and infos under each ask as `後続:` lines
 (`followups` in `--json`).
 For other replies, have the lane record the answer with
