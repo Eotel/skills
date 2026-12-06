@@ -348,7 +348,7 @@ def keyed_asks(question: dict, asks: list[inbox_read.OpenAsk],
     cited = {ref: bool(FOLLOWUP_ACKNOWLEDGMENT.search(text[:match.start()]))
              for match in ASK_ID_TOKEN.finditer(text)
              if (ref := ask_state.reference(match.group().lower(), entries)) and ref[0] in by_id}
-    targets = [ref for ref, acknowledged in cited.items() if not acknowledged] or list(cited)
+    targets = [ref for ref, acknowledged in cited.items() if not acknowledged]
     if targets:
         return [(by_id[ask_id], numbers) for ask_id, numbers in targets], "ask の ID"
     keys = set(ISSUE_KEY.findall(text))
