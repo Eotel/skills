@@ -363,6 +363,10 @@ it adds every inbox report that arrived after the scan began and the lead's
 latest message, unanswered question count, and undelivered queued instructions
 with their enqueue times and elapsed minutes, read again from its transcript,
 and under 「指揮が未読の ask」 each `unseen_asks` entry of `lead-state` below.
+These facts go to `triage-notify --appendix-file`, so the ask checks read only
+the body: a lane's reply draft quoted in the facts already passed its own send.
+For an ask it runs `triage-notify --check-only` first and records the decision
+keys only after that check passes, so a refused handoff is not counted.
 `--decision-ask KEY=ID` binds a decision to its inbox ask (repeat per key).
 The lead defaults to the shared state's appointed worktree; `--lead-worktree`
 overrides it, and `--state-file` selects the shared state for both `send` and

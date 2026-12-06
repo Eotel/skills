@@ -43,10 +43,25 @@ class HandoffTests(unittest.TestCase):
         self.handed_off = self.root / "handed-off.jsonl"
         self.projects = self.root / "projects"
         self.sent = self.root / "sent.json"
-        # triage-notify is outside this repository; record what it was given.
+        self.given = self.root / "given.json"
+        self.refusal = self.root / "refusal.txt"
+        # triage-notify is outside this repository: refuse a check when refusal.txt exists, record the body and
+        # the appendix it was given, and record the arguments with the report as triage-notify composes it.
         self.notify = self.root / "triage-notify"
-        self.notify.write_text(f"#!{sys.executable}\nimport json, sys\n"
-                               f"open({str(self.sent)!r}, 'w').write(json.dumps(sys.argv[1:]))\n")
+        self.notify.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            f"refusal = Path({str(self.refusal)!r})\n"
+            "if '--check-only' in args:\n"
+            "    sys.exit(refusal.read_text() if refusal.exists() else 0)\n"
+            "appendix = ''\n"
+            "if '--appendix-file' in args:\n"
+            "    at = args.index('--appendix-file')\n"
+            "    appendix = Path(args[at + 1]).read_text().rstrip('\\n')\n"
+            "    del args[at:at + 2]\n"
+            f"open({str(self.given)!r}, 'w').write(json.dumps({{'text': args[-1], 'appendix': appendix}}))\n"
+            "args[-1] = args[-1].strip() + ('\\n\\n' + appendix if appendix else '')\n"
+            f"open({str(self.sent)!r}, 'w').write(json.dumps(args))\n")
         self.notify.chmod(0o755)
         self.body = self.root / "body.txt"
         self.body.write_text("定時の引き継ぎ: A を消してよいか\n")
@@ -95,11 +110,13 @@ class HandoffTests(unittest.TestCase):
     def notify_appending(self, *before: dict[str, str]) -> None:
         """A triage-notify that appends `before`, then the report it was given, as triage-notify records it."""
         self.notify.write_text(
-            f"#!{sys.executable}\nimport json, os, sys\n"
+            f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+            "if '--check-only' in sys.argv: sys.exit(0)\n"
+            "appendix = Path(sys.argv[sys.argv.index('--appendix-file') + 1]).read_text().rstrip('\\n')\n"
             f"lines = [json.dumps(item) for item in {list(before)!r}]\n"
             "lines.append(json.dumps({'id': 'own', 'host': os.environ['TRIAGE_HOST'], 'kind': sys.argv[2],"
             " 'worktree': os.path.basename(os.environ['ORCA_WORKTREE_ID'].partition('::')[2]),"
-            " 'text': sys.argv[-1].strip()}))\n"
+            " 'text': sys.argv[-1].strip() + '\\n\\n' + appendix}))\n"
             f"open({str(self.inbox)!r}, 'a').write(''.join(line + '\\n' for line in lines))\n")
 
     def test_adds_reports_that_arrived_after_the_scan_and_the_lead_s_current_state(self) -> None:
@@ -566,9 +583,9 @@ class HandoffTests(unittest.TestCase):
         result = self.run_tool("--since", "0", env={"TZ": "Asia/Tokyo"})
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        sent = json.loads(self.sent.read_text())[-1]
-        self.assertTrue(sent.endswith("\n\ntriage-hourly-0f（03:00 の定時）"), sent)
-        self.assertNotIn("triage-hourly（", sent)
+        body = json.loads(self.given.read_text())["text"]
+        self.assertTrue(body.endswith("\n\ntriage-hourly-0f（03:00 の定時）"), body)
+        self.assertNotIn("triage-hourly（", json.loads(self.sent.read_text())[-1])
 
     def test_without_the_session_record_the_body_goes_as_written(self) -> None:
         self.inbox.write_text("")
@@ -579,6 +596,30 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("triage-hourly（03:00 の定時）\n\n——", json.loads(self.sent.read_text())[-1])
         self.assertIn("without the run's signature", result.stderr)
+
+    def test_the_facts_the_tool_adds_go_as_an_appendix_outside_the_ask_checks(self) -> None:
+        seen = json.dumps({"id": "s1", "kind": "info", "worktree": "a", "text": "前"}) + "\n"
+        late = {"id": "l1", "ts": "t1", "kind": "ask", "worktree": "b", "text": "通知先と担当変更先の数値 ID 1808046"}
+        self.inbox.write_text(seen + json.dumps(late, ensure_ascii=False) + "\n")
+
+        result = self.run_tool("--since", str(len(seen.encode())), "--seen", "l1")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        given = json.loads(self.given.read_text())
+        self.assertNotIn("1808046", given["text"])
+        self.assertTrue(given["appendix"].startswith("—— 送る直前に道具が足した事実 ——"), given["appendix"])
+        self.assertIn("1808046", given["appendix"])
+
+    def test_a_refused_check_sends_nothing_and_counts_no_handoff(self) -> None:
+        self.inbox.write_text("")
+        self.refusal.write_text("triage-notify: 宛先が決まりません（送っていません）")
+
+        result = self.run_tool("--since", "0", "--decision", "merge:Eotel/skills#80")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("宛先が決まりません", result.stderr)
+        self.assertFalse(self.sent.exists())
+        self.assertEqual(list(lead_decisions.handed_off(self.handed_off)), [])
 
     def test_records_each_key_it_hands_off_for_tools_that_must_wait_for_the_answer(self) -> None:
         self.inbox.write_text("")

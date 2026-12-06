@@ -67,6 +67,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from typing import NamedTuple, Protocol, cast
 
@@ -92,9 +93,10 @@ SIGNATURE_LINE = re.compile(r"\n[^\n]+（\d{1,2}:\d{2} の定時）$")
 
 
 class Deliver(Protocol):
-    """Delivers a handoff of one kind to the lead's inbox; raises when it was not delivered."""
+    """Delivers a handoff of one kind to the lead's inbox with the facts the tool adds as an appendix, which the
+    ask checks skip; with check_only, runs only the ask checks. Raises when it was refused or not delivered."""
 
-    def __call__(self, kind: str, text: str, /) -> None: ...
+    def __call__(self, kind: str, text: str, appendix: str, /, *, check_only: bool = False) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -141,9 +143,13 @@ def last_sent_at(directory: Path) -> datetime | None:
 
 
 def triage_notify(executable: Path) -> Deliver:
-    def deliver(kind: str, text: str) -> None:
-        subprocess.run([str(executable), "--kind", kind, text], check=True, capture_output=True, text=True,
-                       timeout=60)
+    def deliver(kind: str, text: str, appendix: str, /, *, check_only: bool = False) -> None:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt") as file:
+            file.write(appendix)
+            file.flush()
+            subprocess.run([str(executable), "--kind", kind, "--appendix-file", file.name,
+                            *(["--check-only"] if check_only else []), text],
+                           check=True, capture_output=True, text=True, timeout=60)
     return deliver
 
 
@@ -937,6 +943,18 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     lead_now = lead_state(args.claude_projects.expanduser(), args.lead_worktree, args.orca) if args.lead_worktree else None
     if lead_now:
         facts.append(lead_now)
+    appendix = "\n".join(facts)
+    signature = session_signature()
+    entries = [*before, *after]
+    open_count = len(inbox_read.open_asks(entries, inbox_read.answered_ids(inbox_read.answers_path())
+                                          | set(inbox_read.withdrawal_times(entries))))
+    alert = watch_alert(inbox_read.watch_status(inbox_read.LEAD_WATCH_CURSOR), f"未回答の ask {open_count} 件",
+                        datetime.now(timezone.utc))
+    written = "\n\n".join([*([alert] if alert else []),
+                            SIGNATURE_LINE.sub("", body).rstrip() if signature else body,
+                            *([signature] if signature else [])])
+    if args.kind == "ask":
+        deliver(args.kind, written, appendix, check_only=True)
     if keys:
         try:
             record_handoff_keys(args.handed_off_file.expanduser(),
@@ -944,21 +962,14 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
         except CommitmentWriteError as error:
             print(f"handoff: 未送信。引き継ぎの鍵を記録できません: {error}", file=sys.stderr)
             return 1
-    signature = session_signature()
-    entries = [*before, *after]
-    open_count = len(inbox_read.open_asks(entries, inbox_read.answered_ids(inbox_read.answers_path())
-                                          | set(inbox_read.withdrawal_times(entries))))
-    alert = watch_alert(inbox_read.watch_status(inbox_read.LEAD_WATCH_CURSOR), f"未回答の ask {open_count} 件",
-                        datetime.now(timezone.utc))
-    text = "\n\n".join([*([alert] if alert else []),
-                         SIGNATURE_LINE.sub("", body).rstrip() if signature else body, "\n".join(facts),
-                         *([signature] if signature else [])])
-    deliver(args.kind, text)
+    deliver(args.kind, written, appendix)
     sent = datetime.now(timezone.utc)
+    text = f"{written.strip()}\n\n{appendix}"
     try:
-        # triage-notify records the text stripped, under this workspace's name and this Mac's host.
+        # triage-notify records the text stripped with the appendix after it, under this workspace's name and
+        # this Mac's host.
         end = inbox_read.end_past(inbox, end, lambda item: item.get("kind") == args.kind
-                                  and item.get("text") == text.strip() and sender.sent(item))
+                                  and item.get("text") == text and sender.sent(item))
     except OSError as error:
         print(f"handoff: sent, but the inbox could not be read again, so NEXT_OFFSET stays before "
               f"this handoff: {error}", file=sys.stderr)
