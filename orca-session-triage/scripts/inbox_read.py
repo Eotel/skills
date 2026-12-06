@@ -467,6 +467,7 @@ def read_ids(inbox: Path, cursor: Path, options: ReadOptions) -> None:
     missing = [value for value, found in hits.items() if not found]
     if missing:
         raise ValueError("no entry has id " + ",".join(missing))
+    everything = inbox_entries(inbox)
     for _, acknowledged, item in sorted({placed.end: placed for found in hits.values() for placed in found}.values()):
         suffix = " 既読" if acknowledged else ""
         if options.summary:
@@ -475,6 +476,8 @@ def read_ids(inbox: Path, cursor: Path, options: ReadOptions) -> None:
             print(f"{entry_header(item, options.answers)}{suffix}\n{full_text(item, options.answers)}")
         if item.get("kind") == "ask":
             print_answer_details(item, options.answers)
+            for later in followups(item, everything):
+                print(f"  {followup_line(later)}")
         if not options.summary:
             print()
 
@@ -736,6 +739,30 @@ def reissues(ask_id: str, entries: list[dict]) -> list[Reissue]:
         if withdrawn or named:
             found.append((at, Reissue(str(item["id"]), str(item.get("ts") or ""), withdrawn)))
     return [reissue for _, reissue in sorted(found, key=itemgetter(0))]
+
+
+FOLLOWUP_KINDS = ("ask", "done", "info")
+
+
+def followups(ask: dict, entries: list[dict]) -> list[dict]:
+    """The asks, dones, and infos that the ask's host, repository, and worktree sent after it, in inbox order,
+    leaving out handoffs."""
+    later = False
+    found = []
+    for item in entries:
+        if item is ask or item.get("id") == ask.get("id"):
+            later = True
+            continue
+        if (later and item.get("kind") in FOLLOWUP_KINDS and not is_handoff(item)
+                and item.get("worktree") == ask.get("worktree") and (item.get("repo") or "") == (ask.get("repo") or "")
+                and (not item.get("host") or not ask.get("host") or item["host"] == ask["host"])):
+            found.append(item)
+    return found
+
+
+def followup_line(item: dict) -> str:
+    first = next((line.strip() for line in str(item.get("text") or "").splitlines() if line.strip()), "")
+    return f"後続: {str(item.get('id'))[:8]} {item.get('ts') or '-'} {item.get('kind')}: {first[:100]}"
 
 
 def answer_sender() -> dict[str, str | None]:
@@ -1512,7 +1539,10 @@ def main(argv: list[str] | None = None) -> int:
             elif args.json or args.out:
                 claims = checked_claims(claims, now, args.orca, args.claude_projects)
                 asks = close_held_notices(asks, answers_path())
-                json_output.emit([open_ask_view(ask, now, claims, answered) for ask in asks], args.out)
+                json_output.emit([{**open_ask_view(ask, now, claims, answered),
+                                   "followups": [{key: item.get(key) for key in ("id", "ts", "kind", "text")}
+                                                 for item in followups(ask.report, entries)]}
+                                  for ask in asks], args.out)
             else:
                 claims = checked_claims(claims, now, args.orca, args.claude_projects)
                 for ask in close_held_notices(asks, answers_path()):
@@ -1520,6 +1550,8 @@ def main(argv: list[str] | None = None) -> int:
                     status = open_ask_status(open_ask_view(ask, now, claims, answered))
                     print(f"{status + ' | ' if status else ''}"
                           f"unanswered {'?' if age is None else age} min: {summary_line(ask.report)}")
+                    for later in followups(ask.report, entries):
+                        print(f"  {followup_line(later)}")
             return 0
         data = inbox.read_bytes()
         end = complete_end(data)

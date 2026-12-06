@@ -127,6 +127,185 @@ class AskStateTests(unittest.TestCase):
         [answer] = [json.loads(line) for line in self.answers.read_text().splitlines()]
         self.assertEqual((answer["id"], answer["note"]), (f"{self.ASK}:1", "待つ"))
 
+    def lead_asks(self, question: dict, call: str) -> subprocess.CompletedProcess[str]:
+        self.state.write_text(json.dumps({"lead": {"worktree": "/w/hourly"}}))
+        hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
+                "tool_name": "AskUserQuestion", "tool_input": {"questions": [question]},
+                "hook_event_name": "PreToolUse"}
+        return self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
+
+    def claimed(self) -> list[tuple[str, str]]:
+        if not self.claims.exists():
+            return []
+        return [(item["id"], item["by"]) for item in map(json.loads, self.claims.read_text().splitlines())]
+
+    def test_a_question_citing_an_ask_id_claims_it_though_its_options_were_reworded(self) -> None:
+        # 12/04 11:26: the lead reworded the options of ask 19dda726, nothing bound or claimed the question,
+        # and the hourly tab asked the same ask again and posted the old reply.
+        reworded = {"question": f"ask {self.ASK[:8]} の返信案はどちらにしますか？", "header": "返信案",
+                    "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                                                      {"label": "そのまま投稿する", "description": "投稿する"}]}
+
+        result = self.lead_asks(reworded, "toolu_101")
+
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
+
+    def test_a_question_sharing_an_issue_key_with_one_open_ask_claims_it_and_with_two_is_refused(self) -> None:
+        other = "b7654321-1234-4567-8888-123456789abc"
+        keyed = {"question": "TOUGOU_KAIKEI-1096 の期限の連絡を送りますか？", "header": "期限連絡",
+                 "multiSelect": False, "options": [{"label": "送る", "description": "送る"},
+                                                   {"label": "待つ", "description": "待つ"}]}
+        first = {"id": self.ASK, "ts": "2026-12-04T18:10:00+09:00", "kind": "ask", "worktree": "tk-1096-deadline",
+                 "text": "TOUGOU_KAIKEI-1096 の期限を先方に連絡してよいですか"}
+        self.write_lines(self.inbox, [first])
+
+        bound = self.lead_asks(keyed, "toolu_102")
+
+        self.assertEqual((bound.returncode, bound.stdout), (0, ""), bound.stderr)
+        self.assertEqual(self.claimed(), [(self.ASK, "/w/hourly")])
+
+        self.claims.unlink()
+        self.write_lines(self.inbox, [first, {**first, "id": other, "worktree": "tk-1096-kouban",
+                                              "text": "TOUGOU_KAIKEI-1096 の工番を削除してよいですか"}])
+        refused = self.lead_asks(keyed, "toolu_103")
+
+        reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn(self.ASK[:8], reason)
+        self.assertIn(other[:8], reason)
+        self.assertIn("引用", reason)
+        self.assertEqual(self.claimed(), [])
+
+    def test_a_question_bound_to_an_ask_with_a_later_ask_from_the_same_lane_is_refused_once(self) -> None:
+        # 12/04 18:04: the lead asked ask cac22109 (waiting for a re-review) though the same lane had sent
+        # ask c3d5ca83 (approved, may it merge?) at 17:55.
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "tk-1096",
+             "text": "奈良さんの再レビュー待ちです。待ちますか"},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "tk-1096",
+             "text": "APPROVED になりました。merge してよいですか"}])
+        question = {"question": f"ask {self.ASK[:8]} の再レビューを待ちますか？", "header": "再レビュー",
+                    "multiSelect": False, "options": [{"label": "待つ", "description": "待つ"},
+                                                      {"label": "催促する", "description": "催促する"}]}
+
+        refused = self.lead_asks(question, "toolu_104")
+        cited = self.lead_asks({**question, "question": question["question"] + f"（後続 {later[:8]} を確認済み）"},
+                               "toolu_105")
+
+        reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn(f"後続: {later[:8]}", reason)
+        self.assertIn("APPROVED になりました", reason)
+        self.assertEqual((cited.returncode, cited.stdout), (0, ""), cited.stderr)
+        self.claims.unlink()
+        self.assertEqual(self.lead_asks(question, "toolu_106").stdout, "")
+
+    def test_citing_a_later_ask_to_acknowledge_it_still_claims_the_reworded_original(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "公開しますか？", "questions": [self.question]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "日付を変更しますか？", "questions": [{**self.question, "question": "日付を変更しますか？"}]}])
+        reworded = {"question": f"ask {self.ASK[:8]} の返信案はどちらにしますか？", "header": "返信案",
+                    "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                                                      {"label": "そのまま投稿する", "description": "投稿する"}]}
+
+        refused = self.lead_asks(reworded, "toolu_107")
+        acknowledged = self.lead_asks({**reworded, "question": reworded["question"] + f"（後続 {later[:8]} を確認済み）"},
+                                      "toolu_108")
+
+        self.assertIn(f"後続: {later[:8]}", json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual((acknowledged.returncode, acknowledged.stdout), (0, ""), acknowledged.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
+
+    def test_an_earlier_ask_cited_for_context_does_not_take_the_question_from_the_later_one(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "公開しますか？", "questions": [self.question]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "日付を変更しますか？", "questions": [{**self.question, "question": "日付を変更しますか？"}]}])
+        question = {"question": f"ask {later[:8]} の日付はどうしますか？（以前の ask {self.ASK[:8]} とは別件）",
+                    "header": "日付", "multiSelect": False,
+                    "options": [{"label": "変更する", "description": "変更する"},
+                                {"label": "そのままにする", "description": "変更しない"}]}
+
+        result = self.lead_asks(question, "toolu_109")
+
+        self.assertIn("どの ask の問いか決まりません",
+                      json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(self.claimed(), [])
+
+    def test_a_question_citing_only_an_acknowledged_follow_up_binds_by_its_issue_key(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "PROJECT-123 を公開しますか？", "questions": [{**self.question, "question": "PROJECT-123 を公開しますか？"}]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "PROJECT-456 の日付を変更しますか？",
+             "questions": [{**self.question, "question": "PROJECT-456 の日付を変更しますか？"}]}])
+        question = {"question": f"PROJECT-123 の公開はどうしますか？（後続 {later[:8]} を確認済み）", "header": "公開",
+                    "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                                                      {"label": "そのまま投稿する", "description": "投稿する"}]}
+
+        result = self.lead_asks(question, "toolu_110")
+
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
+
+    def test_a_full_id_acknowledged_as_a_follow_up_does_not_take_the_question_by_its_options(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        options = [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                   {"label": "そのまま投稿する", "description": "投稿する"}]
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "公開しますか？", "questions": [self.question]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "日付を変更しますか？", "questions": [{**self.question, "question": "日付を変更しますか？",
+                                                          "options": options}]}])
+        question = {"question": f"ask {self.ASK[:8]} の公開を進めますか？（後続 {later} を確認済み）", "header": "公開",
+                    "multiSelect": False, "options": options}
+
+        result = self.lead_asks(question, "toolu_111")
+
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
+
+    def test_a_question_citing_an_answered_ask_is_not_bound_to_another_ask_by_its_issue_key(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "PROJECT-123 を公開しますか？", "questions": [{**self.question, "question": "PROJECT-123 を公開しますか？"}]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "other-lane",
+             "text": "PROJECT-123 の日付を変更しますか？",
+             "questions": [{**self.question, "question": "PROJECT-123 の日付を変更しますか？"}]}])
+        self.write_lines(self.answers, [{"id": f"{self.ASK}:1", "ts": self.AT, "how": "send", "note": "公開する"}])
+        question = {"question": f"ask {self.ASK[:8]} の PROJECT-123 の公開はどうしますか？", "header": "公開",
+                    "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                                                      {"label": "そのまま投稿する", "description": "投稿する"}]}
+
+        self.lead_asks(question, "toolu_112")
+
+        self.assertEqual(self.claimed(), [])
+
+    def test_a_question_bound_by_the_ask_id_alone_is_refused_while_another_tab_asks_it(self) -> None:
+        self.ask()
+        state = json.loads(self.state.read_text())
+        state["lead"] = {"worktree": "/w/lead"}
+        self.state.write_text(json.dumps(state))
+        reworded = {"question": f"ask {self.ASK[:8]} の返信案はどちらにしますか？", "header": "返信案",
+                    "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                                                      {"label": "そのまま投稿する", "description": "投稿する"}]}
+        hook = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "cwd": "/w/lead",
+                "session_id": "lead-session", "tool_use_id": "toolu_113", "tool_input": {"questions": [reworded]}}
+
+        result = self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
+
+        self.assertIn("/w/hourly が伺い中です",
+                      json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(self.claimed(), [])
+
     def test_unicode_line_separator_survives_batch_relay_and_decision_readers(self) -> None:
         asked = self.ask()
         answer = "前\u2028後"
