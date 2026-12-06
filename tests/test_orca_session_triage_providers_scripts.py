@@ -88,7 +88,9 @@ class TriageProviderTests(unittest.TestCase):
 
     def orca(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if args[0] == "fixture-notify":
-            self.sent = args[-1]
+            if "--check-only" not in args:
+                appendix = Path(args[args.index("--appendix-file") + 1]).read_text(encoding="utf-8")
+                self.sent = f"{args[-1].strip()}\n\n{appendix}"
             return subprocess.CompletedProcess(args, 0)
         self.assertEqual(args[0], "fixture-orca")
         command = tuple(arg for arg in args[1:] if arg != "--json")

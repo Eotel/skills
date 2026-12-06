@@ -9464,11 +9464,18 @@ class HandoffProposalTests(unittest.TestCase):
             user("go"), assistant(text("last reply")),
             {"type": "queue-operation", "operation": "enqueue", "content": "pending instruction",
              "timestamp": "2026-10-01T01:00:00Z"}])
-        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run:
+        delivered: list[str] = []
+
+        def notify(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            appendix = Path(args[args.index("--appendix-file") + 1]).read_text(encoding="utf-8")
+            delivered.append(f"{args[-1].strip()}\n\n{appendix}")
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch("subprocess.run", side_effect=notify):
             code, _, err = self.send()
 
         self.assertEqual(code, 0, err)
-        body = run.call_args.args[0][-1]
+        body = delivered[-1]
         self.assertIn("指揮の今（lead）", body)
         self.assertIn("last reply", body)
         self.assertIn("pending instruction", body)
