@@ -15,19 +15,23 @@ safety checks.
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import argparse
 import json
 import os
 from pathlib import Path
 from queue import SimpleQueue
 import re
+import shlex
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from typing import TextIO
 
 import hourly_runtime
 import hourly_state
@@ -39,7 +43,7 @@ from bash_timeout import LOAD_LIMIT
 from rm_check import TOPIC_FIXER_JSON, legacy_topic_worktree, topic_check_outputs, topic_fixer_record
 
 RECORD_KEYS = ("name", "command", "exit_code", "stdout", "stderr", "result", "error", "retry", "compared_to", "changes",
-               "read_at", "next_offset")
+               "read_at", "next_offset", "gh_warning")
 DEFAULT_READS = Path("~/.cache/orca-session-triage/reads")
 LOAD_TIMEOUT_FACTOR = 2.5
 SUMMARY_BYTES = 20_000
@@ -56,6 +60,10 @@ ASANA_PARTIAL = re.compile(r"^Eotel へのレビュー依頼: 未取得", re.MUL
 BACKLOG_READ_FAILURE = re.compile(r"backlog API.{0,30}(?:fail|失敗|取得でき|読み込め)|"
                                  r"failed to read.{0,30}backlog", re.IGNORECASE)
 ISSUE_LINK = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
+GH_READS = {"scan", "backlog-watch", "asana99-status", "topic-check", "requests-needing-owner", "pr-followups",
+            "close-finished", "rm-check-batch"}
+REPLY_ROW = re.compile(r"^(?:返信|担当確認) ([A-Z][A-Z0-9_]+-\d+)\b")
+CURRENT_DEADLINE = re.compile(r"^期限(?:超過|は今日|間近) (\d{4}-\d{2}-\d{2})\b")
 
 
 @dataclass(frozen=True)
@@ -66,6 +74,18 @@ class ReadTask:
     result_file: Path | None = None
 
 
+def run_command(command: list[str], *, stdout: TextIO, stderr: TextIO, text: bool,
+                timeout: float, env: dict[str, str] | None) -> subprocess.CompletedProcess[str]:
+    with subprocess.Popen(command, stdout=stdout, stderr=stderr, text=text, env=env,
+                          start_new_session=True) as process:
+        try:
+            return subprocess.CompletedProcess(command, process.wait(timeout=timeout))
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+
+
 def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = False) -> dict:
     stem = task.name + (".retry" if retry else "")
     stdout, stderr = directory / (stem + ".stdout"), directory / (stem + ".stderr")
@@ -74,7 +94,7 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
     with stdout.open("w", encoding="utf-8") as output, stderr.open("w", encoding="utf-8") as errors:
         try:
             env = {**os.environ, "TOPIC_CHECK_FIXER_JSON": "1"} if task.name == "topic-check" else None
-            completed = subprocess.run(task.command, stdout=output, stderr=errors, text=True, timeout=timeout, env=env)
+            completed = run_command(task.command, stdout=output, stderr=errors, text=True, timeout=timeout, env=env)
             result["exit_code"] = completed.returncode
         except subprocess.TimeoutExpired as error:
             result.update(exit_code=124, error=str(error))
@@ -110,7 +130,7 @@ def read_with_retry(task: ReadTask, directory: Path, timeout: float, loaded: boo
     backlog = loaded and task.name == "backlog-watch"
     before = backlog_cursor() if backlog else None
     first = read_task(task, directory, timeout)
-    if not loaded or first["exit_code"] != 124:
+    if task.name == "scan" or not loaded or first["exit_code"] != 124:
         return first
     if backlog and (before is None or backlog_cursor() != before):
         first["error"] = "通知カーソルが更新済みか確認できないため、終了コード 124 を維持します"
@@ -129,6 +149,8 @@ def retry_read(task: ReadTask, directory: Path, timeout: float, first: dict, rea
 
 
 def failed_host(result: dict) -> str | None:
+    if result["name"] == "scan" and result["exit_code"] == 124 and not result["retry"]:
+        return "api.github.com"
     if result["exit_code"] in (None, 0, 124, 127) or result["retry"]:
         return None
     output = "\n".join(Path(result[field]).read_text(encoding="utf-8", errors="replace")
@@ -146,7 +168,8 @@ def failed_host(result: dict) -> str | None:
 
 
 def retry_network(tasks: list[ReadTask], finished: dict[str, dict], directory: Path, timeout: float,
-                  backlog_before: bytes | None, reachable: dict[str, bool], emit: Callable[[str], None] = print) -> None:
+                  backlog_before: bytes | None, reachable: dict[str, bool], emit: Callable[[str], None] = print,
+                  gh_warning: str | None = None) -> None:
     for task in tasks:
         first = finished[task.name]
         host = failed_host(first)
@@ -165,7 +188,7 @@ def retry_network(tasks: list[ReadTask], finished: dict[str, dict], directory: P
         if reachable[host]:
             result = retry_read(task, directory, timeout, first, f"network: {host}")
             finished[task.name] = result
-            print_completion(result, emit)
+            print_completion(result, emit, gh_warning)
 
 
 def earlier_reads(root: Path) -> list[tuple[Path, dict[str, dict]]]:
@@ -316,6 +339,64 @@ def print_preview(name: str, lines: list[str], path: Path, emit: Callable[[str],
         emit(line)
 
 
+def report_customer_replies(reads: dict[str, dict], directory: Path, now: datetime,
+                            emit: Callable[[str], None]) -> None:
+    keys: set[str] = set()
+    backlog, tracker = reads["backlog-watch"], reads["tracker-gaps"]
+    if backlog["exit_code"] == 0:
+        keys.update(match[1] for line in Path(backlog["stdout"]).read_text(encoding="utf-8").splitlines()
+                    if (match := REPLY_ROW.match(line)))
+    if tracker["exit_code"] == 0:
+        document = json.loads(Path(tracker["result"]).read_text(encoding="utf-8"))
+        today = now.astimezone(lead_decisions.JST).date()
+        keys.update(row["key"] for row in document.get("backlog_deadlines", [])
+                    if any((match := CURRENT_DEADLINE.match(alert)) and date.fromisoformat(match[1]) <= today
+                           for alert in row["alerts"]))
+    destination = directory / "customer-reply-candidates.json"
+    json_output.emit(sorted(keys), destination)
+    emit(f"顧客への未返信の候補 {len(keys)} 件 | {destination}")
+    for key in sorted(keys):
+        emit(f"  {key}")
+
+
+def print_topic_drift(outputs: dict[Path, list[str]], emit: Callable[[str], None]) -> None:
+    blocks: dict[str, list[str]] = {}
+    fixers: dict[str, tuple[Path, list[str]]] = {}
+    summary = ""
+    for path, lines in outputs.items():
+        url = ""
+        for line in lines:
+            if line.startswith(TOPIC_FIXER_JSON):
+                try:
+                    if record := topic_fixer_record(line, path):
+                        pr, workspace, commands = record
+                        fixers[pr] = (workspace, commands)
+                except ValueError as error:
+                    print(f"topic-check: {error}", file=sys.stderr)
+            elif line.startswith("https://"):
+                url = line
+                blocks.setdefault(url, [])
+            elif line.startswith("照合 "):
+                summary = line
+                url = ""
+            elif url and line.startswith(("  違い: ", "  直す作業場: ", "  直し方: ")):
+                blocks[url].append(line)
+    for url in dict.fromkeys((*blocks, *fixers)):
+        lines = blocks.get(url, [])
+        emit(url)
+        for line in dict.fromkeys(line for line in lines if not line.startswith("  直し方: ")):
+            emit(line)
+        if url in fixers and not any(line.startswith("  直す作業場: ") for line in lines):
+            emit(f"  直す作業場: {fixers[url][0]}")
+        fixes = dict.fromkeys(line for line in lines if line.startswith("  直し方: "))
+        if not fixes and url in fixers:
+            fixes = dict.fromkeys(f"  直し方: {command}" for command in fixers[url][1])
+        for line in fixes:
+            emit(line)
+    if summary:
+        emit(summary)
+
+
 def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print) -> None:
     name = result["name"]
     if retry := result.get("retry"):
@@ -346,6 +427,9 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
         display: dict[str, str] = {}
         outputs = {path: path.read_text(encoding="utf-8").splitlines()
                    for path in topic_check_outputs(Path(result["stdout"]).parent)}
+        if "--drift" in result.get("command", []):
+            print_topic_drift(outputs, emit)
+            return
         structured_prs: dict[str, set[Path]] = {}
         structured_paths: dict[str, str] = {}
         for path, lines in outputs.items():
@@ -451,9 +535,13 @@ def pr_followups(rows: list[dict], now: datetime) -> list[dict]:
     return sorted(followups, key=lambda pr: (bool(pr["worktrees"]), pr["updated_at"] or "", pr["url"]))
 
 
-def print_completion(result: dict, emit: Callable[[str], None] = print) -> None:
+def print_completion(result: dict, emit: Callable[[str], None] = print, gh_warning: str | None = None) -> None:
+    if result["name"] in GH_READS:
+        result["gh_warning"] = gh_warning
     details = [str(field) for field in (result.get("result") or result.get("stdout"), result.get("error"))
                if field]
+    if warning := result.get("gh_warning"):
+        details.append(warning)
     outcome = f"exit {result['exit_code']}" if result["exit_code"] is not None else "skip"
     emit(" | ".join([f"{result['name']}: {outcome}", *details]))
 
@@ -499,9 +587,66 @@ def tasks_for(args: argparse.Namespace, directory: Path) -> list[ReadTask]:
                  "--review-out", str(directory / "review-queue.json")], True),
         ReadTask("backlog-watch", [str(tools / "backlog-watch")]),
         ReadTask("asana99-status", [str(tools / "asana99_status.py"), str(asana_file), "--diff"], True, asana_file),
-        ReadTask("topic-check", [str(tools / "topic"), "check", "--all"]),
+        ReadTask("topic-check", [str(tools / "topic"), "check", "--all", "--drift"]),
         ReadTask("tracker-gaps", [str(tools / "project-status"), "--gaps", "--json"], True),
     ]
+
+
+def github_user(directory: Path, timeout: float, emit: Callable[[str], None]) -> tuple[dict, str | None]:
+    result = read_task(ReadTask("gh-api-user", ["gh", "api", "user", "--jq", ".login"]),
+                       directory, min(timeout, 15))
+    login = Path(result["stdout"]).read_text(encoding="utf-8").strip()
+    warning = None
+    if result["exit_code"] != 0 or not re.fullmatch(r"[a-zA-Z0-9-]+", login):
+        warning = "gh の API ユーザーを確認できません"
+        result.update(exit_code=result["exit_code"] or 1, error=warning)
+    elif login.casefold() != "eotel":
+        warning = f"gh の API ユーザーが {login}"
+    if warning:
+        emit(warning)
+    result["gh_warning"] = warning
+    return result, warning
+
+
+def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout: float, loaded: bool,
+               reachable: dict[str, bool], emit: Callable[[str], None], gh_warning: str | None) -> list[dict]:
+    stale_file = directory / "stale-asks.partial.json"
+    command = [str(Path(__file__).with_name("hourly_state.py")), "--state-file", str(args.state_file.expanduser())]
+    common = ["--from", str(source), "--orca", args.orca]
+    tasks = [
+        ReadTask("stale-asks", [*command, "stale-asks", *common, "--out", str(stale_file)], True, stale_file),
+        ReadTask("requests-needing-owner", [*command, "requests-needing-owner", *common], True),
+        ReadTask("pr-followups", [str(Path(__file__)), "--scan-prs", str(source)], True),
+        ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")), *common,
+                                  "--state-file", str(args.state_file.expanduser()), "--close-finished"]),
+    ]
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        finished = {}
+        for future in as_completed(pool.submit(read_with_retry, task, directory, timeout, loaded) for task in tasks):
+            result = future.result()
+            print_completion(result, emit, gh_warning)
+            finished[result["name"]] = result
+    retry_network(tasks, finished, directory, timeout, None, reachable, emit, gh_warning)
+    return [finished[task.name] for task in tasks]
+
+
+def print_scan_recovery(args: argparse.Namespace, root: Path, scan: dict, emit: Callable[[str], None]) -> None:
+    retry = scan["retry"] or {}
+    captured = [Path(path) for path in (scan["stdout"], retry.get("first_stdout")) if path]
+    earlier = sorted((path for path in root.glob("*/scan.json") if not path.parent.is_symlink()), reverse=True)
+    for path in [*captured, *earlier]:
+        try:
+            scan_sessions.saved_rows(str(path))
+        except (OSError, ValueError):
+            continue
+        break
+    else:
+        path = Path(scan["stdout"]).with_name("scan.json")
+        emit(f"scan: 使用できる保存済み JSON がありません。完全な scan JSON を {path} に保存してください。")
+    command = [str(Path(__file__).resolve()), "--resume-scan", str(path), "--orca", args.orca,
+               "--state-file", str(args.state_file.expanduser()), "--output-root", str(root),
+               "--timeout", str(args.timeout)]
+    emit("scan: 保存済み scan から後続 4 命令を実行: " + shlex.join(command))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -516,10 +661,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bin-dir", type=Path, default=Path("~/.local/share/eotel-harness/current/bin"),
                         help="installed backlog-watch, asana99_status.py, topic and project-status commands")
     parser.add_argument("--timeout", type=float, default=600, help="seconds per command (default: %(default)s)")
-    parser.add_argument("--scan-prs", type=Path, metavar="SCAN_JSON",
-                        help="read stale or unowned PRs referenced by assigned open issues, using these scanned worktrees")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--scan-prs", type=Path, metavar="SCAN_JSON",
+                      help="read stale or unowned PRs referenced by assigned open issues, using these scanned worktrees")
+    mode.add_argument("--resume-scan", type=Path, metavar="SCAN_JSON",
+                      help="run the four scan followups from a complete saved scan")
     args = parser.parse_args(argv)
-    if not args.scan_prs and (not args.workspace or args.timeout <= 0):
+    if args.timeout <= 0 or not (args.scan_prs or args.resume_scan or args.workspace):
         parser.error("--workspace (or ORCA_WORKTREE_ID) and a positive --timeout are required")
     try:
         if args.scan_prs:
@@ -531,9 +679,10 @@ def main(argv: list[str] | None = None) -> int:
         history = earlier_reads(root)
         now = datetime.now(timezone.utc)
         directory = Path(tempfile.mkdtemp(prefix=now.strftime("%Y%m%dT%H%M%SZ-"), dir=root))
-        latest = directory / ".current"
-        latest.symlink_to(directory, target_is_directory=True)
-        latest.replace(root / "current")
+        if not args.resume_scan:
+            latest = directory / ".current"
+            latest.symlink_to(directory, target_is_directory=True)
+            latest.replace(root / "current")
         results_path = directory / "results.json"
         footer = f"results: {results_path}（命令ごとの記録の配列。各記録の鍵: {'・'.join(RECORD_KEYS)}）"
         remaining = SUMMARY_BYTES - len((footer + "\n").encode()) - 128
@@ -549,12 +698,23 @@ def main(argv: list[str] | None = None) -> int:
                     print(line, flush=True)
                     remaining -= size
 
-        emit(f"run: {directory}")
         try:
             loaded = os.getloadavg()[0] > LOAD_LIMIT
         except OSError:
             loaded = False
         timeout = args.timeout * LOAD_TIMEOUT_FACTOR if loaded else args.timeout
+        gh_user, gh_warning = github_user(directory, timeout, emit)
+        emit(f"run: {directory}")
+        if args.resume_scan:
+            source = args.resume_scan.expanduser().resolve()
+            scan_sessions.saved_rows(str(source))
+            results = [gh_user, *after_scan(args, directory, source, timeout, loaded, {}, emit, gh_warning)]
+            compare_reads(results, history)
+            json_output.emit(results, results_path)
+            for result in results:
+                print_read(result, now, emit)
+            print(footer)
+            return int(any(result["exit_code"] != 0 for result in results))
         inbox = read_inbox(directory, timeout, emit)
         tasks = tasks_for(args, directory)
         backlog_before = backlog_cursor()
@@ -572,42 +732,27 @@ def main(argv: list[str] | None = None) -> int:
             for _ in tasks:
                 result = completed.get().result()
                 finished[result["name"]] = result
-                print_completion(result, emit)
+                print_completion(result, emit, gh_warning)
                 if result["name"] == "open-asks":
                     for task in tasks:
                         if task.name in reads_answers:
                             submit(task)
-        retry_network(tasks, finished, directory, timeout, backlog_before, reachable, emit)
-        results = [inbox, *(finished[task.name] for task in tasks)]
-        scan = next(item for item in results if item["name"] == "scan")
+        retry_network(tasks, finished, directory, timeout, backlog_before, reachable, emit, gh_warning)
+        results = [gh_user, inbox, *(finished[task.name] for task in tasks)]
+        scan = finished["scan"]
         dependent = ("stale-asks", "requests-needing-owner", "pr-followups", "close-finished")
         if scan["exit_code"] == 0:
-            stale_file = directory / "stale-asks.partial.json"
-            command = [str(Path(__file__).with_name("hourly_state.py")), "--state-file", str(args.state_file.expanduser())]
-            common = ["--from", str(scan["result"]), "--orca", args.orca]
-            followups = [
-                ReadTask("stale-asks", [*command, "stale-asks", *common, "--out", str(stale_file)], True, stale_file),
-                ReadTask("requests-needing-owner", [*command, "requests-needing-owner", *common], True),
-                ReadTask("pr-followups", [str(Path(__file__)), "--scan-prs", str(scan["result"])], True),
-                ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")), *common,
-                                            "--state-file", str(args.state_file.expanduser()), "--close-finished"]),
-            ]
-            with ThreadPoolExecutor(max_workers=len(followups)) as pool:
-                after_scan = {}
-                for future in as_completed(pool.submit(read_with_retry, task, directory, timeout, loaded)
-                                           for task in followups):
-                    result = future.result()
-                    print_completion(result, emit)
-                    after_scan[result["name"]] = result
-            retry_network(followups, after_scan, directory, timeout, backlog_before, reachable, emit)
-            results.extend(after_scan[task.name] for task in followups)
+            results.extend(after_scan(args, directory, Path(scan["result"]), timeout, loaded, reachable, emit, gh_warning))
         else:
             for name in dependent:
                 skipped = {**dict.fromkeys(RECORD_KEYS), "name": name, "error": "skipped: scan failed"}
-                print_completion(skipped, emit)
+                print_completion(skipped, emit, gh_warning)
                 results.append(skipped)
+            if scan["exit_code"] == 124 or (scan["retry"] or {}).get("first_exit_code") == 124:
+                print_scan_recovery(args, root, scan, emit)
         compare_reads(results, history)
         json_output.emit(results, results_path)
+        report_customer_replies(finished, directory, now, emit)
         preview_tasks = {"stale-asks", "pr-followups", "backlog-watch", "close-finished"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
             print_read(result, now, emit)
