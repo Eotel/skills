@@ -347,16 +347,17 @@ def question_text(question: dict) -> str:
 
 def keyed_asks(question: dict, asks: list[inbox_read.OpenAsk],
                entries: list[dict]) -> tuple[list[tuple[inbox_read.OpenAsk, frozenset[int]]], str]:
-    """The open asks the question names by an id of 8 or more characters; else those that share one of its
-    issue keys or whose worktree name it holds. The second value says which of the two found them."""
+    """The open asks the question names by an id of 8 or more characters, none when every named ask is closed;
+    with no id named, those that share one of its issue keys or whose worktree name it holds. The second value
+    says which of the two found them."""
     text = question_text(question)
     by_id = {str(ask.report["id"]): ask for ask in asks}
     acknowledged = acknowledged_follow_ups(text)
-    targets = list(dict.fromkeys(ref for token in ASK_ID_TOKEN.findall(text)
-                                 if token.lower().partition(":")[0] not in acknowledged
-                                 and (ref := ask_state.reference(token.lower(), entries)) and ref[0] in by_id))
-    if targets:
-        return [(by_id[ask_id], numbers) for ask_id, numbers in targets], "ask の ID"
+    named = list(dict.fromkeys(ref for token in ASK_ID_TOKEN.findall(text)
+                               if token.lower().partition(":")[0] not in acknowledged
+                               and (ref := ask_state.reference(token.lower(), entries))))
+    if named:
+        return [(by_id[ask_id], numbers) for ask_id, numbers in named if ask_id in by_id], "ask の ID"
     keys = set(ISSUE_KEY.findall(text))
     shared = [(ask, frozenset()) for ask in asks
               if keys & set(ISSUE_KEY.findall(json.dumps([ask.report.get("text"), ask.report.get("questions")],

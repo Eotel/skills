@@ -272,6 +272,23 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
 
+    def test_a_question_citing_an_answered_ask_is_not_bound_to_another_ask_by_its_issue_key(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "PROJECT-123 を公開しますか？", "questions": [{**self.question, "question": "PROJECT-123 を公開しますか？"}]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "other-lane",
+             "text": "PROJECT-123 の日付を変更しますか？",
+             "questions": [{**self.question, "question": "PROJECT-123 の日付を変更しますか？"}]}])
+        self.write_lines(self.answers, [{"id": f"{self.ASK}:1", "ts": self.AT, "how": "send", "note": "公開する"}])
+        question = {"question": f"ask {self.ASK[:8]} の PROJECT-123 の公開はどうしますか？", "header": "公開",
+                    "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                                                      {"label": "そのまま投稿する", "description": "投稿する"}]}
+
+        self.lead_asks(question, "toolu_112")
+
+        self.assertEqual(self.claimed(), [])
+
     def test_unicode_line_separator_survives_batch_relay_and_decision_readers(self) -> None:
         asked = self.ask()
         answer = "前\u2028後"
