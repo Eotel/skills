@@ -172,6 +172,15 @@ choice or `/ship A` when the choice is `A`. The Board digest and `inbox open-ask
 record choices from local transcripts. The controller imports choices from
 reporter Macs when it pulls their inboxes. Keep the original header,
 options, and a shared source link or the ask ID when rephrasing a question.
+A question no header or option ties to an ask is bound, and claimed, when it
+holds the ID (8 or more characters) of one open ask, or shares an issue key or
+holds the worktree name of exactly one open ask; one with several questions
+open needs `ask <ID>:<n>`. When several open asks share them, the hook asks to
+cite one ID or `inbox claim` it first. When the same lane sent an ask after the
+bound one, the hook blocks once with the later ask's ID and first line; citing
+the later ID in the question passes. `read --id` and `open-asks` print the
+same lane's later asks, dones, and infos under each ask as `後続:` lines
+(`followups` in `--json`).
 For other replies, have the lane record the answer with
 `triage-notify --answered <id>[:<n>]` as the hook reason indicates.
 Its own claim and the current tab's question record permit the call. Keep the

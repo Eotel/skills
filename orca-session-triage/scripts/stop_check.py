@@ -325,6 +325,97 @@ def registered_scope(question: dict, entries: list[dict],
     return scoped
 
 
+ISSUE_KEY = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*-\d+(?!\d)")
+ASK_ID_TOKEN = re.compile(r"(?<![0-9a-z_-])[0-9a-f]{8}[0-9a-f-]{0,28}(?::[1-9]\d*)?(?![0-9a-z_-])", re.I)
+LANE_NAME_MIN = 6
+FOLLOWUPS_SHOWN = "ask-followups-shown.json"
+
+
+def question_text(question: dict) -> str:
+    """The header, the question as shown, and its options' labels and descriptions."""
+    options = [f"{option.get('label', '')} {option.get('description', '')}"
+               for option in question.get("options") or [] if isinstance(option, dict)]
+    return " ".join([str(question.get("header") or ""), answer_evidence.shown_question(question), *options])
+
+
+def keyed_asks(question: dict, asks: list[inbox_read.OpenAsk],
+               entries: list[dict]) -> tuple[list[tuple[inbox_read.OpenAsk, frozenset[int]]], str]:
+    """The open asks the question names by an id of 8 or more characters; else those that share one of its
+    issue keys or whose worktree name it holds. The second value says which of the two found them."""
+    text = question_text(question)
+    by_id = {str(ask.report["id"]): ask for ask in asks}
+    cited = dict.fromkeys(ref for token in ASK_ID_TOKEN.findall(text)
+                          if (ref := ask_state.reference(token.lower(), entries)) and ref[0] in by_id)
+    if cited:
+        return [(by_id[ask_id], numbers) for ask_id, numbers in cited], "ask の ID"
+    keys = set(ISSUE_KEY.findall(text))
+    shared = [(ask, frozenset()) for ask in asks
+              if keys & set(ISSUE_KEY.findall(json.dumps([ask.report.get("text"), ask.report.get("questions")],
+                                                         ensure_ascii=False)))
+              or len(name := str(ask.report.get("worktree") or "")) >= LANE_NAME_MIN and name in text]
+    return shared, "課題キーか作業場名"
+
+
+def unbound_question_reasons(index: int, question: dict, asks: list[inbox_read.OpenAsk], entries: list[dict],
+                             claims: dict, cwd: str, bindings: dict[int, list[str]]) -> list[str]:
+    """Bind a question no recorded question or matching option tied to an ask to the one open ask it names by
+    id, issue key, or worktree name; when several share them, the reason to cite one."""
+    found, how = keyed_asks(question, asks, entries)
+    label = question.get("header") or question.get("question") or ""
+    if len({ask.report["id"] for ask, _ in found}) > 1:
+        mine = [(ask, numbers) for ask, numbers in found
+                if (claim := claims.get(ask.report["id"])) and ask_state.same_workspace(claim.by, cwd)]
+        if len(mine) != 1:
+            listing = "、".join(dict.fromkeys(f"{str(ask.report['id'])[:8]}（{inbox_read.source_of(ask.report)}）"
+                                             for ask, _ in found))
+            return [f"「{label}」は{how}が未回答の ask {listing} と重なり、どの ask の問いか決まりません。"
+                    "伺う ask の ID を「ask <ID>」（問いが複数ある ask は「ask <ID>:<番号>」）の形で問いに引用するか、"
+                    "inbox claim <ID> --by <この作業場> で claim してから伺ってください。"]
+        found = mine
+    if not found:
+        return []
+    ask, numbers = found[0]
+    ask_id = str(ask.report["id"])
+    if not inbox_read.questions_of(ask.report):
+        bindings.setdefault(index, []).append(ask_id)
+        return []
+    left = [number for number in (sorted(numbers) or ask.open_questions) if number in ask.open_questions]
+    if not numbers and len(left) > 1:
+        return [f"「{label}」は ask {ask_id[:8]}（{inbox_read.source_of(ask.report)}）の問いですが、未回答の問いが "
+                f"{len(left)} 件あります。「ask {ask_id[:8]}:<番号>」の形で問いに引用してください。"]
+    bindings.setdefault(index, []).extend(f"{ask_id}:{number}" for number in left)
+    return []
+
+
+def followup_reasons(questions: list[dict], bindings: dict[int, list[str]], entries: list[dict],
+                     state_dir: Path) -> list[str]:
+    """Once per pair, the asks the same lane sent after a bound ask, unless the question cites them."""
+    path = state_dir / FOLLOWUPS_SHOWN
+    document = read_json(path)
+    shown = document if isinstance(document, dict) else {}
+    reasons = []
+    for index, keys in bindings.items():
+        question = questions[index]
+        text = question_text(question).lower()
+        for ask_id in dict.fromkeys(key.partition(":")[0] for key in keys):
+            ask = next((item for item in entries if item.get("kind") == "ask" and item.get("id") == ask_id), None)
+            fresh = [item for item in (inbox_read.followups(ask, entries) if ask else [])
+                     if item.get("kind") == "ask" and str(item.get("id"))[:8].lower() not in text
+                     and f"{ask_id}>{item.get('id')}" not in shown]
+            if not ask or not fresh:
+                continue
+            for item in fresh:
+                shown[f"{ask_id}>{item.get('id')}"] = datetime.now(timezone.utc).isoformat()
+            reasons.append(f"「{question.get('header') or question.get('question')}」の ask {ask_id[:8]}"
+                           f"（{inbox_read.source_of(ask)}）の後に、同じ作業場から ask が届いています（"
+                           + " / ".join(inbox_read.followup_line(item) for item in fresh)
+                           + "）。前提が変わっていないかを読み、後続の ask の ID を問いに引用して伺い直してください。"
+                             "変わっていなければ、同じ問いをもう一度呼ぶと通ります。")
+    if reasons:
+        scan_sessions.write_json_atomically(path, shown)
+    return reasons
+
+
 def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str,
                        bindings: dict[int, list[str]] | None = None, *, entries: list[dict] | None = None) -> dict | None:
     if entries is None:
@@ -346,6 +437,7 @@ def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str
     labels: dict[str, list[str]] = {}
     asked_numbers: dict[str, set[int]] = {}
     unmatched: set[str] = set()
+    referenced: set[int] = set()
     for index, question in enumerate(questions):
         text, header = question.get("question") or "", question.get("header") or ""
         recorded = list(state.get("questions", {}).values())
@@ -423,6 +515,8 @@ def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str
         if named:
             matched = [item for item in matched if any(ask_state.overlaps(ref, other) for ref in refs
                        for other in registered_scope(item, entries, handoff_ids))]
+        if refs:
+            referenced.add(index)
         for ref in dict.fromkeys(refs):
             ask_id, numbers = ref
             ask = next(entry for entry in entries if entry.get("id") == ask_id)
@@ -465,6 +559,12 @@ def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str
             keys = ask_state.active_keys(item, handoff_ids)
             if item["record"] in matched or related.intersection(keys) or overlap:
                 reasons.append(f"「{header or text}」は {item['by']} が伺い中です（{item['at']}、行 {item['row']}、鍵 {', '.join(keys)}、問い {item['id']}）。重ねて伺わないでください。")
+    if bindings is not None:
+        still_open = inbox_read.open_asks(entries, frozenset(answers) | frozenset(withdrawn))
+        for index, question in enumerate(questions):
+            if index not in referenced:
+                reasons.extend(unbound_question_reasons(index, question, still_open, entries, claims, cwd, bindings))
+        reasons.extend(followup_reasons(questions, bindings, entries, state_dir))
     reasons.extend(direct_input_reasons(uncovered, labels, asked_numbers, unmatched, state_dir, orca))
     return deny(list(dict.fromkeys(reasons)))
 

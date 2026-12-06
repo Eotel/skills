@@ -13340,6 +13340,42 @@ class InboxReadTests(unittest.TestCase):
             self.assertEqual(unknown[0], 1)
             self.assertIn("done1", unknown[2])
 
+    def test_read_id_and_open_asks_name_the_reports_the_same_lane_sent_after_an_ask(self) -> None:
+        # 12/04 18:04: the lead asked ask cac22109 (waiting for a re-review) after the same lane's 17:55 ask
+        # c3d5ca83 (approved, may it merge?), because open-asks narrowed to the old id showed nothing newer.
+        with tempfile.TemporaryDirectory() as root:
+            inbox = Path(root) / "inbox.jsonl"
+            write_jsonl(inbox, [
+                {"id": "cac22109-aaaa", "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "host": "h", "repo": "r",
+                 "worktree": "tk-1096", "text": "奈良さんの再レビュー待ちです。待ちますか"},
+                {"id": "other111-aaaa", "ts": "2026-12-04T17:50:00+09:00", "kind": "ask", "host": "h", "repo": "r",
+                 "worktree": "elsewhere", "text": "別の作業場"},
+                {"id": "c3d5ca83-bbbb", "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "host": "h", "repo": "r",
+                 "worktree": "tk-1096", "text": "APPROVED になりました。merge してよいか\n詳細"},
+                {"id": "info2222-cccc", "ts": "2026-12-04T17:56:00+09:00", "kind": "info", "host": "h", "repo": "r",
+                 "worktree": "tk-1096", "text": "CI は green"},
+            ])
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_READ_OFFSET": str(Path(root) / "read.offset")}
+
+            def run(*argv: str) -> str:
+                with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()) as out, \
+                        redirect_stderr(io.StringIO()):
+                    self.assertEqual(inbox_read.main(list(argv)), 0)
+                return out.getvalue()
+
+            read = run("read", "--id", "cac22109")
+            listed = run("open-asks")
+            rows = {row["id"]: row for row in json.loads(run("open-asks", "--json"))}
+
+            for shown in (read, listed):
+                self.assertIn("後続: c3d5ca83 2026-12-04T17:55:00+09:00 ask: APPROVED になりました。merge してよいか", shown)
+                self.assertIn("後続: info2222 2026-12-04T17:56:00+09:00 info: CI は green", shown)
+                self.assertNotIn("後続: other111", shown)
+            self.assertEqual([item["id"] for item in rows["cac22109-aaaa"]["followups"]],
+                             ["c3d5ca83-bbbb", "info2222-cccc"])
+            self.assertEqual([item["id"] for item in rows["c3d5ca83-bbbb"]["followups"]], ["info2222-cccc"])
+
     def test_open_asks_closes_an_adoption_notice_once_a_lane_holds_its_proposal(self) -> None:
         # 2026-11-05: finding the lane of 14 adoption asks took a grep -r cut off at 120 seconds.
         ledger_script = ROOT / "adoption-triage/scripts/ledger.py"
