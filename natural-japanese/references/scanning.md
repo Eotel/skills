@@ -45,6 +45,18 @@ JSON の `findings` には位置、該当箇所、行全体、見直す理由、
 ほかの語でも、専門用語や自然な日常表現を候補として拾う場合がある。
 検出されなかった表現や、文章全体の自然さも別途確認する。
 
+## PPTX の検査
+
+人に渡す PPTX は、提出する前に `scripts/deck_lint.py` で検査する。
+
+```bash
+scripts/deck_lint.py --names-file ~/.claude/hooks/deck-honorifics.txt 資料.pptx
+```
+
+検査するのは、注記の残り・ノートに残った文・負の寸法・取引先の敬称と、
+スライドとノートの文に含まれる `word-choice.json` の表現。指摘があれば
+終了コード `1` を返す。表現の指摘は候補なので、文脈を読んで直すか残すかを決める。
+
 ## 候補を追加する場合
 
 `word-choice.json` の `rules` に、安定した `id`、語、正規表現、理由、
