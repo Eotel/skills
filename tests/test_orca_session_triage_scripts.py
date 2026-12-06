@@ -14469,6 +14469,31 @@ class StopCheckTests(unittest.TestCase):
         for fragment in (ask_id + ":1", "app/lane", "取り下げ", "新しい ask", new_id):
             self.assertIn(fragment, reason)
 
+    def test_a_question_bound_by_the_ask_id_alone_still_names_what_was_typed_in_the_lane(self) -> None:
+        ask_id = "a1234567-1234-4567-8888-123456789abc"
+        question = {"header": "配備", "question": "配備しますか？", "options": [
+            {"label": "配備", "description": "配備する"}, {"label": "保留", "description": "保留する"}]}
+        ask = {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane",
+               "ts": "2026-11-25T03:00:00+00:00", "questions": [question]}
+        (self.root / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/triage"}}))
+        hook = {"tool_name": "AskUserQuestion", "cwd": "/w/triage", "session_id": "test", "tool_use_id": "toolu_2",
+                "tool_input": {"questions": [{"header": "返信", "question": f"ask {ask_id[:8]} はどう返しますか？",
+                                              "options": [{"label": "今すぐ", "description": "すぐ出す"},
+                                                          {"label": "来週", "description": "後で出す"}]}]}}
+        typed = {ask_id: [("来週にしてください", datetime(2026, 11, 25, 3, 5, tzinfo=timezone.utc))]}
+        with (patch.object(hourly_state, "inbox_entries", return_value=[ask]),
+              patch.object(inbox_read, "answer_records", return_value={}),
+              patch.object(inbox_read, "read_claims", return_value={}),
+              patch.object(stopcheck.lane_input, "inferred_answers", return_value={}),
+              patch.object(stopcheck.lane_input, "direct_prompts",
+                           side_effect=lambda asks, orca: {key: typed[key] for key in asks if key in typed}),
+              patch.object(stopcheck.inbox_read, "later_runs", return_value=[])):
+            result = stopcheck.question_decision(hook, "unused-orca", self.root)
+        assert result is not None
+        reason = result["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("来週にしてください", reason)
+        self.assertIn(f"triage-notify --answered {ask_id}:<質問番号>", reason)
+
     def test_an_ask_the_scheduled_tab_sent_itself_is_not_unread(self) -> None:
         inbox = self.root / "inbox.jsonl"
         cursor = self.root / "read.offset"

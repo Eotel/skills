@@ -567,6 +567,11 @@ def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str
         for index, question in enumerate(questions):
             if index not in referenced:
                 reasons.extend(unbound_question_reasons(index, question, still_open, entries, claims, cwd, bindings))
+                for key in bindings.get(index, []):
+                    ask_id, _, number = key.partition(":")
+                    uncovered[ask_id] = next(entry for entry in entries if entry.get("id") == ask_id)
+                    labels.setdefault(ask_id, []).append(question.get("question") or question.get("header") or "")
+                    asked_numbers.setdefault(ask_id, set()).update([int(number)] if number else [])
         reasons.extend(followup_reasons(questions, bindings, entries, state_dir))
     reasons.extend(direct_input_reasons(uncovered, labels, asked_numbers, unmatched, state_dir, orca))
     return deny(list(dict.fromkeys(reasons)))
