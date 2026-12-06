@@ -655,6 +655,7 @@ class RunTests(unittest.TestCase):
             ("BOARD", self.dir / "none.sqlite3"), ("HOURLY_STATE", self.dir / "none.json"),
             ("REMOTES", self.dir / "none.json"), ("VERDICTS", self.dir / "verdicts.json"),
             ("CHECKS", self.dir / "work-checks.json"), ("NOTIFY", notify), ("SENDER", self.dir / "stall-watch"),
+            ("BIN", self.dir),
             ("BOARD_CHECK", self.dir / "missing"), ("refreshed", lambda rows, now: rows))]
         for item in self.patches:
             item.start()
@@ -712,6 +713,36 @@ class RunTests(unittest.TestCase):
         self.assertEqual({(item["signal"], item["status"], item["inbox_id"], tuple(item["tabs"])) for item in checks},
                          {("answer_undelivered", "open", asks[0]["id"], ("term_left",)),
                           ("idle_after_report", "open", asks[0]["id"], ("term_left",))})
+
+    def test_external_reply_to_a_topic_worktree_signals_once_while_the_agent_is_stopped(self) -> None:
+        before, comment_at, after = ("2026-11-16T07:39:00+09:00", "2026-11-16T09:14:00+09:00",
+                                     "2026-11-16T09:20:00+09:00")
+        rows = [row("waiting", claude=claude(before)), row("worked-again", claude=claude(after)),
+                row("working", claude=claude(before)), row("unlinked", claude=claude(before))]
+        self.scan.write_text(json.dumps(rows))
+        (self.dir / "verdicts.json").write_text(json.dumps({
+            stall.scan.row_identity(item): {"class": "in_progress" if item["path"].endswith("/working") else "blocked",
+                                           "read": stall.scan.read_key(item)} for item in rows}))
+        topic = self.dir / "topic"
+        topic.write_text('#!/bin/sh\ncase "$2" in */unlinked) exit 0 ;; esac\n'
+                         "printf '%s\\n' '  TEST-1080（backlog-post、2026-11-16T07:00:00+09:00）'\n")
+        topic.chmod(0o755)
+        watch = self.dir / "backlog-watch"
+        url = "https://spindd.backlog.com/view/TEST-1080#comment-81"
+        payload = json.dumps({"TEST-1080": {"at": comment_at, "url": url}})
+        watch.write_text("#!/bin/sh\nprintf '%s\\n' '" + payload + "'\n")
+        watch.chmod(0o755)
+        self.inbox.write_text("")
+        with patch.object(stall, "BIN", self.dir):
+            self.assertEqual(self.run_watch(NOW), 0)
+            self.assertEqual(self.run_watch(NOW + timedelta(minutes=15)), 0)
+        ask, = [json.loads(line) for line in self.inbox.read_text().splitlines()]
+        self.assertIn(comment_at, ask["text"])
+        self.assertIn(url, ask["text"])
+        self.assertIn("send ", ask["text"])
+        signal, = json.loads((self.dir / "work-checks.json").read_text())
+        self.assertEqual(signal["work"], stall.work_name(rows[0]))
+        self.assertEqual(signal["signal"], "wait_resolved")
 
     def test_tool_notifications_do_not_count_as_lane_reports(self) -> None:
         briefs = self.dir / ".cache" / "orca-briefs"

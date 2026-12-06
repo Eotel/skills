@@ -222,15 +222,23 @@ and writes `results.json` there; its last line prints that path and shape.
 `results.json` is a JSON array (not an object) with one record per command,
 each with the keys `name`, `command`, `exit_code`, `stdout` and `stderr` (paths
 of the command's output files), `result` (the path of its JSON result, or
-null), `error`, `retry`, `compared_to`, `changes`, and `read_at` (Unix seconds). Standard output lists
+null), `error`, `retry`, `compared_to`, `changes`, `read_at` (Unix seconds),
+`next_offset`, and `gh_warning`. At startup the command reads the effective API login with
+`gh api user --jq .login`. A login other than Eotel or a failed lookup appears at the
+start of standard output and on the GitHub reads in `results.json`. Standard output lists
 the exit codes, one line per open ask, the stale-asks summary, and the read
 directories used for comparison. Both ask results retain their JSON files.
 At a one-minute load above 300, each command gets 2.5 times its normal timeout.
-A command that exits 124 at that load runs once more with that timeout.
+A timeout stops the command's process group. A command that exits 124 at high load
+runs once more with that timeout. A scan that exits 124 at any load retries once if
+the connection to GitHub responds.
 Backlog Watch keeps exit 124 when its notification cursor advanced or could
 not be checked. Its initial output remains available.
 The record retains the original and retry output and exit codes. A successful
-scan, including a successful retry, runs stale-asks. Inspect every nonzero or
+scan, including a successful retry, runs stale-asks, requests-needing-owner,
+pr-followups, and close-finished. If the scan times out and cannot be recovered,
+the output shows an `--resume-scan` command for running those four commands against a
+complete saved scan. Inspect every nonzero or
 skipped exit status before using the results.
 If Claude Code moves the command to the background, wait for its final
 `results:` line before consuming the read.
@@ -290,9 +298,9 @@ lead answer whose recorded value Asana does not hold: write the answer with
 `asana_pr.py ensure`.
 
 In every hourly run on a Mac that has `~/.local/share/eotel-harness/current/bin/topic`, run
-`topic check --all`. Each drift row names the record, what disagrees, and the
-workspace that should fix it (its newest writer that still exists, with live
-agents). The writer fixes its own drift: never route a row to the user. A row
+`topic check --all --drift`. The hourly summary lists each drift with its URL,
+the difference, the workspace, and the repair command. Judgment-only and
+check-only records appear in the totals. The writer fixes its own drift: never route a row to the user. A row
 without a live writer goes to the lead.
 
 In every hourly run, read `tracker-gaps.json` (`project-status --gaps --json`).
@@ -315,6 +323,15 @@ With a Harness release whose `project-status --gaps --json` returns
 to three days away, and deadline changes made by someone else in the last
 24 hours. Use these alerts in the hourly report. Route tracker fixes from
 the `gaps` rows.
+
+Use the `顧客への未返信の候補` list in the same summary for the final report.
+The run saves the keys in `customer-reply-candidates.json`. It includes Backlog Watch
+`返信` and `担当確認` rows and tracker deadlines of today or earlier in Japan.
+
+The 15-minute stall check also reports new external Backlog comments on issues
+written to by a worktree classified as blocked or waiting. When the comment is
+newer than the lane's activity, the notification gives the issue key, time,
+comment URL, and `send` command. The lead or hourly runner relays the comment.
 
 When deploying deadline alerts, update the running orca-board collector and
 let it refresh Backlog into the Board database. Install the matching Harness

@@ -11861,6 +11861,72 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_timeout_stops_a_scan_grandchild_before_it_can_write_more_output(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            writer = "import time; print('started', flush=True); time.sleep(0.8); print('late', flush=True)"
+            parent = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {writer!r}])"
+            result = hourly.read_task(hourly.ReadTask("scan", [sys.executable, "-c", parent]), path, 0.4)
+            self.assertEqual(result["exit_code"], 124)
+            self.assertEqual((path / "scan.stdout").read_text(), "started\n")
+            time.sleep(0.8)
+            self.assertEqual((path / "scan.stdout").read_text(), "started\n")
+
+    def test_scan_timeout_probes_and_retries_once_even_at_normal_load(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            scan = hourly.ReadTask("scan", ["scan"])
+            failed = {"name": "scan", "exit_code": 124, "stdout": "scan.stdout", "stderr": "scan.stderr",
+                      "error": "timeout", "retry": None}
+            recovered = {"name": "scan", "exit_code": 0, "stdout": "scan.retry.stdout"}
+            results = {"scan": failed}
+            with (patch("socket.create_connection") as connection,
+                  patch.object(hourly, "retry_read", return_value=recovered) as retry):
+                hourly.retry_network([scan], results, Path(root), 40, None, {})
+            connection.assert_called_once_with(("api.github.com", 443), timeout=5)
+            retry.assert_called_once_with(scan, Path(root), 40, failed, "network: api.github.com")
+            self.assertEqual(results["scan"]["exit_code"], 0)
+
+    def test_topic_summary_identifies_each_drift_for_the_same_worktree(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "topic-check.stdout"
+            first, second = [f"https://github.com/acme/app/pull/{i}" for i in (1, 2)]
+            with output.open("w") as stream:
+                for pr in (first, second):
+                    stream.write("topic-fixer-json: " + json.dumps({
+                        "pr": pr, "worktree": "/w/lane", "commands": [f"asana_sync.py {pr}"]}) + "\n")
+                    stream.write(f"{pr}\n  違い: Asana: 担当 A → B\n  直し方: asana_sync.py {pr}\n")
+                stream.write("照合 7 件・食い違い 2 件・判断待ち 4 件・照合だけ 1 件・読めない 0 件\n")
+            lines: list[str] = []
+            hourly.print_read({"name": "topic-check", "exit_code": 1, "stdout": str(output),
+                               "command": ["topic", "check", "--all", "--drift"]},
+                              datetime.now(timezone.utc), lines.append)
+            self.assertEqual(lines[:8], [line for pr in (first, second) for line in
+                (pr, "  違い: Asana: 担当 A → B", "  直す作業場: /w/lane", f"  直し方: asana_sync.py {pr}")])
+            self.assertIn("判断待ち 4 件・照合だけ 1 件", lines[-1])
+
+    def test_customer_reply_candidates_include_assignee_checks_and_deadlines_due_in_japan(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            backlog, tracker = path / "backlog-watch.stdout", path / "tracker-gaps.json"
+            backlog.write_text("返信 DEMO-1 返信\n担当確認 DEMO-2 担当\n返信不要 DEMO-5 除外\n")
+            tracker.write_text(json.dumps({"backlog_deadlines": [
+                {"key": "DEMO-2", "alerts": ["期限は今日 2026-12-06"]},
+                {"key": "DEMO-3", "alerts": ["期限超過 2026-12-05（1日超過）"]},
+                {"key": "DEMO-4", "alerts": ["期限間近 2026-12-07（あと1日）",
+                                               "期限変更 2026-12-05 → 2026-12-07"]}]}))
+            reads = {"backlog-watch": {"exit_code": 0, "stdout": str(backlog)},
+                     "tracker-gaps": {"exit_code": 0, "result": str(tracker)}}
+            lines: list[str] = []
+            hourly.report_customer_replies(reads, path, datetime.fromisoformat("2026-12-05T16:00:00+00:00"),
+                                           lines.append)
+            self.assertEqual(json.loads((path / "customer-reply-candidates.json").read_text()),
+                             ["DEMO-1", "DEMO-2", "DEMO-3"])
+            self.assertEqual(lines[1:], ["  DEMO-1", "  DEMO-2", "  DEMO-3"])
+
     def test_incomplete_pr_lookup_keeps_the_last_detected_issue_and_timestamp(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as folder:
@@ -11896,6 +11962,9 @@ class HourlyReadTests(unittest.TestCase):
             def run(args: list[str], *, stdout: TextIO, stderr: TextIO, text: bool,
                     timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
                 name = Path(args[0]).stem
+                if name == "gh":
+                    stdout.write("Eotel\n")
+                    return subprocess.CompletedProcess(args, 0)
                 if name == "inbox_read" and args[1] == "read":
                     stdout.write("NEXT_OFFSET=0\n")
                 elif name == "scan_sessions":
@@ -11923,7 +11992,7 @@ class HourlyReadTests(unittest.TestCase):
                     stdout.write("[]")
                 return subprocess.CompletedProcess(args, 0)
 
-            with patch("subprocess.run", side_effect=run), redirect_stdout(io.StringIO()) as out, \
+            with patch.object(hourly, "run_command", side_effect=run), redirect_stdout(io.StringIO()) as out, \
                     redirect_stderr(io.StringIO()) as err:
                 code = hourly.main(["--workspace", "/w/hourly", "--output-root", root])
             self.assertEqual(code, 0, out.getvalue() + err.getvalue())
@@ -11989,6 +12058,9 @@ class HourlyReadTests(unittest.TestCase):
 
             def run(args: list[str], *, stdout: TextIO, stderr: TextIO, text: bool,
                     timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                if args[0] == "gh":
+                    stdout.write("Eotel\n")
+                    return subprocess.CompletedProcess(args, 0)
                 if args[1:2] == ["read"]:
                     with redirect_stdout(stdout), patch.object(inbox_read, "later_runs", return_value=[]):
                         return subprocess.CompletedProcess(args, inbox_read.main(args[1:]))
@@ -11996,7 +12068,7 @@ class HourlyReadTests(unittest.TestCase):
                 self.assertIn(f"NEXT_OFFSET={offset}", out.getvalue())
                 return subprocess.CompletedProcess(args, 7)
 
-            with (patch("subprocess.run", side_effect=run),
+            with (patch.object(hourly, "run_command", side_effect=run),
                   patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox),
                                           "TRIAGE_READ_OFFSET": str(parent / "read.offset"),
                                           "ORCA_PANE_KEY": "tab:leaf"}),
@@ -12066,7 +12138,7 @@ class HourlyReadTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 124)
 
             with (patch.object(hourly, "BACKLOG_CURSOR", cursor),
-                  patch("subprocess.run", side_effect=advance) as run):
+                  patch.object(hourly, "run_command", side_effect=advance) as run):
                 result = hourly.read_with_retry(hourly.ReadTask("backlog-watch", ["backlog-watch"]),
                                                 directory, 100, True)
             self.assertEqual(result["exit_code"], 124)
@@ -12100,7 +12172,7 @@ class HourlyReadTests(unittest.TestCase):
                 calls.append("probe")
                 return MagicMock()
 
-            with (patch("subprocess.run", side_effect=run), patch("socket.create_connection", side_effect=connect),
+            with (patch.object(hourly, "run_command", side_effect=run), patch("socket.create_connection", side_effect=connect),
                   redirect_stdout(io.StringIO()) as out):
                 self.assertEqual(hourly.main(["--workspace", "/w/triage", "--output-root", root]), 1)
             self.assertEqual(calls, ["topic", "probe", "topic"])
@@ -12183,7 +12255,8 @@ class HourlyReadTests(unittest.TestCase):
                     stdout.write(json.dumps(result))
                 return subprocess.CompletedProcess(args, 0)
 
-            with (patch("subprocess.run", side_effect=run), patch.object(os, "getloadavg", return_value=(301, 0, 0)),
+            with (patch.object(hourly, "run_command", side_effect=run), patch("socket.create_connection"),
+                  patch.object(os, "getloadavg", return_value=(301, 0, 0)),
                   patch.dict(os.environ, {"TRIAGE_LEAD_DECISIONS": str(decisions)}), redirect_stdout(io.StringIO()) as out):
                 hourly.main(["--workspace", "/w/triage", "--output-root", root, "--timeout", "40"])
             current = (parent / "current").resolve()
@@ -12215,7 +12288,7 @@ class HourlyReadTests(unittest.TestCase):
                 self.assertIn(shown, out.getvalue())
 
     def test_parallel_reads_keep_outputs_and_report_each_failure_in_a_unique_run_directory(self) -> None:
-        hourly_read = load_script("hourly_read")
+        hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
             initial = Barrier(7, timeout=5)
@@ -12223,6 +12296,9 @@ class HourlyReadTests(unittest.TestCase):
             def run(args: list[str], *, stdout: TextIO, stderr: TextIO,
                     text: bool, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
                 seen.append(args)
+                if args == ["gh", "api", "user", "--jq", ".login"]:
+                    stdout.write("another-account\n")
+                    return subprocess.CompletedProcess(args, 0)
                 if args[1:2] == ["read"]:
                     stdout.write("NEXT_OFFSET=0\n")
                     return subprocess.CompletedProcess(args, 0)
@@ -12253,18 +12329,24 @@ class HourlyReadTests(unittest.TestCase):
                 if "--review-out" in args:
                     Path(args[args.index("--review-out") + 1]).write_text(json.dumps({"rows": [{"path": "/w/a"}]}))
                 return subprocess.CompletedProcess(args, 0)
-            with (patch("subprocess.run", side_effect=run), patch.object(os, "getloadavg", return_value=(1, 0, 0)),
+            with (patch.object(hourly, "run_command", side_effect=run), patch.object(os, "getloadavg", return_value=(1, 0, 0)),
                   redirect_stdout(io.StringIO()) as out):
-                code = hourly_read.main(["--workspace", "/w/triage", "--output-root", root])
+                code = hourly.main(["--workspace", "/w/triage", "--output-root", root])
             self.assertEqual(code, 1)
             run_dir = (directory / "current").resolve()
             result = json.loads((run_dir / "results.json").read_text())
-            self.assertEqual(len(seen), 16)
+            self.assertEqual(len(seen), 17)
             self.assertEqual({item["name"]: item["exit_code"] for item in result}, {
-                "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
+                "gh-api-user": 0, "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
                 "pending": 0, "handoff-last": 0, "scan": 0, "backlog-watch": 124,
                 "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "stale-asks": 0,
                 "requests-needing-owner": 0, "pr-followups": 0, "close-finished": 0})
+            warning = "gh の API ユーザーが another-account"
+            self.assertEqual(out.getvalue().splitlines()[0], warning)
+            by_name = {row["name"]: row for row in result}
+            for name in ("gh-api-user", "scan", "asana99-status", "pr-followups"):
+                self.assertEqual(by_name[name]["gh_warning"], warning)
+            self.assertIsNone(by_name["inbox"]["gh_warning"])
             self.assertEqual(json.loads((run_dir / "scan.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "lead-state.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "asana99-status.json").read_text()), [])
@@ -12278,21 +12360,44 @@ class HourlyReadTests(unittest.TestCase):
                           out.getvalue())
             self.assertEqual(out.getvalue().splitlines()[-1],
                              f"results: {run_dir.resolve() / 'results.json'}（命令ごとの記録の配列。各記録の鍵: "
-                             "name・command・exit_code・stdout・stderr・result・error・retry・compared_to・changes・read_at・next_offset）")
+                             "name・command・exit_code・stdout・stderr・result・error・retry・compared_to・changes・read_at・next_offset・gh_warning）")
 
     def test_a_skipped_stale_asks_record_has_every_key_of_a_run_record(self) -> None:
-        hourly_read = load_script("hourly_read")
+        hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
             def run(args: list[str], *, stdout: TextIO, stderr: TextIO,
                     text: bool, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-                return subprocess.CompletedProcess(args, 3 if "--review-out" in args else 0)
-            with patch("subprocess.run", side_effect=run), redirect_stdout(io.StringIO()):
-                hourly_read.main(["--workspace", "/w/triage", "--output-root", root])
+                if "--review-out" in args:
+                    return subprocess.CompletedProcess(args, 124)
+                if args[0] == "gh":
+                    stdout.write("Eotel\n")
+                elif "requests-needing-owner" in args:
+                    stdout.write('{"needs_owner":[],"closed_issues":[]}')
+                elif "--out" in args:
+                    Path(args[args.index("--out") + 1]).write_text("[]")
+                else:
+                    stdout.write("[]")
+                return subprocess.CompletedProcess(args, 0)
+            prior = Path(root).resolve() / "prior" / "scan.json"
+            prior.parent.mkdir()
+            prior.write_text("[]")
+            with (patch.object(hourly, "run_command", side_effect=run) as read,
+                  patch("socket.create_connection"), redirect_stdout(io.StringIO()) as report):
+                self.assertEqual(hourly.main(["--workspace", "/w/triage", "--output-root", root]), 1)
+                self.assertEqual(sum("--review-out" in call.args[0] for call in read.call_args_list), 2)
+                recovery = next(line.split("4 命令を実行: ", 1)[1] for line in report.getvalue().splitlines()
+                                if "後続 4 命令を実行:" in line)
+                args = shlex.split(recovery)[1:]
+                self.assertEqual(args[:2], ["--resume-scan", str(prior)])
+                read.reset_mock()
+                self.assertEqual(hourly.main(args), 0)
+                self.assertEqual(read.call_count, 5)
+                self.assertEqual(sum(str(prior) in call.args[0] for call in read.call_args_list), 4)
             run_dir = Path(root) / "current"
             result = json.loads((run_dir / "results.json").read_text())
             self.assertEqual({tuple(item) for item in result},
                              {("name", "command", "exit_code", "stdout", "stderr", "result", "error",
-                               "retry", "compared_to", "changes", "read_at", "next_offset")})
+                               "retry", "compared_to", "changes", "read_at", "next_offset", "gh_warning")})
             self.assertEqual({item["error"] for item in result[-4:]}, {"skipped: scan failed"})
 
 
