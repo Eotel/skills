@@ -338,6 +338,11 @@ def acknowledged_follow_ups(text: str) -> set[str]:
             if FOLLOWUP_ACKNOWLEDGMENT.search(text[:match.start()])}
 
 
+def asking_elsewhere(label: str, item: dict, handoff_ids: dict[str, ask_state.HandoffBinding]) -> str:
+    return (f"「{label}」は {item['by']} が伺い中です（{item['at']}、行 {item['row']}、"
+            f"鍵 {', '.join(ask_state.active_keys(item, handoff_ids))}、問い {item['id']}）。重ねて伺わないでください。")
+
+
 def question_text(question: dict) -> str:
     """The header, the question as shown, and its options' labels and descriptions."""
     options = [f"{option.get('label', '')} {option.get('description', '')}"
@@ -571,17 +576,26 @@ def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str
             overlap = any(ask_state.overlaps(ref, other) for ref in refs for other in held)
             keys = ask_state.active_keys(item, handoff_ids)
             if item["record"] in matched or related.intersection(keys) or overlap:
-                reasons.append(f"「{header or text}」は {item['by']} が伺い中です（{item['at']}、行 {item['row']}、鍵 {', '.join(keys)}、問い {item['id']}）。重ねて伺わないでください。")
+                reasons.append(asking_elsewhere(header or text, item, handoff_ids))
     if bindings is not None:
         still_open = inbox_read.open_asks(entries, frozenset(answers) | frozenset(withdrawn))
         for index, question in enumerate(questions):
             if index not in referenced:
                 reasons.extend(unbound_question_reasons(index, question, still_open, entries, claims, cwd, bindings))
+                label = question.get("question") or question.get("header") or ""
+                bound = []
                 for key in bindings.get(index, []):
                     ask_id, _, number = key.partition(":")
                     uncovered[ask_id] = next(entry for entry in entries if entry.get("id") == ask_id)
-                    labels.setdefault(ask_id, []).append(question.get("question") or question.get("header") or "")
+                    labels.setdefault(ask_id, []).append(label)
                     asked_numbers.setdefault(ask_id, set()).update([int(number)] if number else [])
+                    bound.append((ask_id, frozenset([int(number)] if number else [])))
+                for item in ask_state.active(state) if bound else []:
+                    if ask_state.same_workspace(item["by"], cwd) and (not item["session"] or item["session"] == session):
+                        continue
+                    if any(ask_state.overlaps(ref, other) for ref in bound
+                           for other in registered_scope(item["record"], entries, handoff_ids)):
+                        reasons.append(asking_elsewhere(label, item, handoff_ids))
         reasons.extend(followup_reasons(questions, bindings, entries, state_dir))
     reasons.extend(direct_input_reasons(uncovered, labels, asked_numbers, unmatched, state_dir, orca))
     return deny(list(dict.fromkeys(reasons)))

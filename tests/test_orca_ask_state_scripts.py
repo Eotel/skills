@@ -289,6 +289,23 @@ class AskStateTests(unittest.TestCase):
 
         self.assertEqual(self.claimed(), [])
 
+    def test_a_question_bound_by_the_ask_id_alone_is_refused_while_another_tab_asks_it(self) -> None:
+        self.ask()
+        state = json.loads(self.state.read_text())
+        state["lead"] = {"worktree": "/w/lead"}
+        self.state.write_text(json.dumps(state))
+        reworded = {"question": f"ask {self.ASK[:8]} の返信案はどちらにしますか？", "header": "返信案",
+                    "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                                                      {"label": "そのまま投稿する", "description": "投稿する"}]}
+        hook = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "cwd": "/w/lead",
+                "session_id": "lead-session", "tool_use_id": "toolu_113", "tool_input": {"questions": [reworded]}}
+
+        result = self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
+
+        self.assertIn("/w/hourly が伺い中です",
+                      json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(self.claimed(), [])
+
     def test_unicode_line_separator_survives_batch_relay_and_decision_readers(self) -> None:
         asked = self.ask()
         answer = "前\u2028後"
