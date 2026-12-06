@@ -10249,6 +10249,33 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(item["owner"], "/w/second")
         self.assertEqual(self.call("get", question["id"]), self.call("get", "--id", question["id"]))
 
+    def test_names_resolve_through_this_panes_latest_saved_scan_without_from(self) -> None:
+        reads = self.root / "reads"
+        for name, pane, path in (("20261204T080000Z-a", "tab:leaf", "/w/old/lane"),
+                                 ("20261204T090000Z-b", "tab:leaf", "/w/app/lane"),
+                                 ("20261204T100000Z-c", "tab:other", "/w/other/lane")):
+            directory = reads / name
+            directory.mkdir(parents=True)
+            (directory / "inbox.json").write_text(json.dumps({"pane": pane, "inbox": "x", "next_offset": 0}))
+            (directory / "scan.json").write_text(json.dumps([{"path": path, "repo": path.split("/")[2]}]))
+        message = self.source("message.txt", "Ready.")
+        with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:leaf"}):
+            _, item = self.call("presented", "--owner", "lane", "--reads-dir", str(reads), "--key", "user:publish",
+                                "--text-file", message, "--since", "2026-11-19T00:00:00Z")
+
+        self.assertEqual(item["owner"], "/w/app/lane")
+
+    def test_a_name_without_a_saved_scan_names_the_from_option(self) -> None:
+        message = self.source("message.txt", "Ready.")
+        with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:leaf"}), redirect_stderr(io.StringIO()) as stderr:
+            code = hourly_state.main(["--state-file", str(self.state), "presented", "--owner", "app/lane",
+                                      "--reads-dir", str(self.root / "no-reads"), "--key", "user:publish",
+                                      "--text-file", message, "--since", "2026-11-19T00:00:00Z"])
+
+        self.assertEqual(code, 1)
+        self.assertIn("--from SCAN_JSON", stderr.getvalue())
+        self.assertFalse(self.state.exists())
+
     def test_a_saved_scan_with_two_lanes_of_the_same_name_rejects_both_mutations(self) -> None:
         saved = self.source("scan.json", json.dumps([{"path": f"/w/{repo}/lane", "repo": repo}
                                                     for repo in ("app", "other")]))

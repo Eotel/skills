@@ -82,6 +82,7 @@ WAKING_HOLD_SECONDS = 600
 HOLDS = Path.home() / ".cache/orca-briefs/holds.sqlite"
 EVENTS = Path.home() / ".local/share/orca-board/events.jsonl"
 ID_PREFIX_MIN = 8
+HARNESS_INBOX_ONLY = ("unanswered-handoffs", "record-decision", "record-sent-answer")
 # AskUserQuestion takes one to four questions per call.
 QUESTIONS_PER_BATCH = 4
 RECOMMENDED_MARK = "（推奨）"
@@ -690,7 +691,10 @@ def checked_answer_ids(value: str, entries: list[dict]) -> list[str]:
         if len(found) > 1:
             raise ValueError(f"ask id {given} names {len(found)} asks; pass more of one: " + ", ".join(found))
         if not found or colon and not (number.isdigit() and 1 <= int(number) <= len(questions_of(asks[found[0]]))):
-            raise ValueError(f"no ask in the inbox has id {answer}")
+            near = [] if found or len(given) < ID_PREFIX_MIN else [
+                ask_id for ask_id in asks if ask_id.startswith(given[:ID_PREFIX_MIN])]
+            raise ValueError(f"no ask in the inbox has id {answer}"
+                             + (f"; asks starting with {given[:ID_PREFIX_MIN]}: {', '.join(near)}" if near else ""))
         ids.append(found[0] + (f":{number}" if colon else ""))
     return ids
 
@@ -1366,6 +1370,11 @@ def main(argv: list[str] | None = None) -> int:
     ack = actions.add_parser("ack", help="acknowledge the byte position printed by an unfiltered read")
     ack.add_argument("position", type=int)
     actions.add_parser("initialize", help="set a new cursor at the current complete end")
+    given = sys.argv[1:] if argv is None else argv
+    if given[:1] and given[0] in HARNESS_INBOX_ONLY:
+        print(f"inbox_read.py: {given[0]} is not an inbox_read.py action; run the harness command: "
+              f"{shlex.join(['inbox', *given])}", file=sys.stderr)
+        return 2
     args = parser.parse_args(argv)
     if args.action == "answered" and (args.ids is None) == (args.before is None):
         parser.error("answered takes ids or --before, not both")

@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -755,10 +755,30 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
     return result
 
 
+WATCH_ALERT_AFTER = timedelta(minutes=30)
+
+
+def watch_alert(watch: dict, asks: str, now: datetime) -> str | None:
+    """The line that leads the lead's summary and the handoff once the lead's inbox watch has been stopped too long."""
+    if watch.get("active") is not False:
+        return None
+    exited = scan_sessions.parse_time(watch.get("last_exit_at"))
+    if exited is None or now - exited < WATCH_ALERT_AFTER:
+        return None
+    stopped = (f"{(now - exited).total_seconds() / 3600:.1f} 時間停止（最後の終了通知 "
+               f"{scan_sessions.jst_timestamp(watch.get('last_exit_at'))}）")
+    restart = (f'TRIAGE_READ_OFFSET="$HOME/{inbox_read.LEAD_WATCH_CURSOR.relative_to("~")}" '
+               f"{Path(__file__).with_name('inbox_read.py')} watch --exit-on-event")
+    return f"要対応: 指揮の inbox watch が {stopped}。{asks}。再起動（Bash の run_in_background）: {restart}"
+
+
 def lead_summary(details: dict[str, object]) -> str:
     watch = cast(dict, details["watch"])
     lines = [f"inbox watch: {'稼働中' if watch['active'] else '停止中'} | 最後の終了通知 "
              f"{scan_sessions.jst_timestamp(watch['last_exit_at']) or '-'}"]
+    if alert := watch_alert(watch, f"未読の ask {len(cast(list, details['unseen_asks']))} 件",
+                            datetime.now(timezone.utc)):
+        lines.insert(0, alert)
     for call in cast(list[dict], details["pending_questions"]):
         for question in call["questions"]:
             if question.get("answered_elsewhere"):
@@ -925,7 +945,13 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
             print(f"handoff: 未送信。引き継ぎの鍵を記録できません: {error}", file=sys.stderr)
             return 1
     signature = session_signature()
-    text = "\n\n".join([SIGNATURE_LINE.sub("", body).rstrip() if signature else body, "\n".join(facts),
+    entries = [*before, *after]
+    open_count = len(inbox_read.open_asks(entries, inbox_read.answered_ids(inbox_read.answers_path())
+                                          | set(inbox_read.withdrawal_times(entries))))
+    alert = watch_alert(inbox_read.watch_status(inbox_read.LEAD_WATCH_CURSOR), f"未回答の ask {open_count} 件",
+                        datetime.now(timezone.utc))
+    text = "\n\n".join([*([alert] if alert else []),
+                         SIGNATURE_LINE.sub("", body).rstrip() if signature else body, "\n".join(facts),
                          *([signature] if signature else [])])
     deliver(args.kind, text)
     sent = datetime.now(timezone.utc)

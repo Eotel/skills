@@ -369,7 +369,10 @@ not a string);
 `--orca` selects its CLI.
 `lead-state --summary` displays the watch status and last notification exit
 recorded by the watcher, followed by one line per unanswered, answered, or
-unseen question with its ID.
+unseen question with its ID. When the watch has been stopped for more than 30
+minutes since its last exit, a 要対応 line with the restart command comes first,
+and `handoff.py send` puts the same line, with the count of unanswered asks, at
+the top of the handoff.
 `lead-state --grep WORD [--since HH:MM|ISO]` adds `matches`: timestamped lead
 and user speech, AskUserQuestion calls, and text tool results containing the
 literal word, ignoring case. `--since` applies to the search; `user_messages`
