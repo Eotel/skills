@@ -45,6 +45,16 @@ class DeckLintTests(unittest.TestCase):
         for item in ("※", "ノート", 'cy="-502920"', "様", "ppt/slides/slide1.xml", "ppt/notesSlides/notesSlide1.xml"):
             self.assertIn(item, result.stdout)
 
+    def test_reports_system_actions_in_everyday_verbs_on_slides_and_notes(self) -> None:
+        # 12/02: the Numazu Day 1 slides, edited in PowerPoint, used these verbs for system actions.
+        result = self.lint(text_shape("結果をメールで送ります。", "データの受け渡しを確認します。"),
+                           text_shape("画面でログを見ます。", placeholder="body"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("ppt/slides/slide1.xml: 見直し候補 [system-send] 送り", result.stdout)
+        self.assertIn("ppt/notesSlides/notesSlide1.xml: 見直し候補 [system-view] 見ま", result.stdout)
+        self.assertIn("送信する", result.stdout)
+        self.assertNotIn("system-pass", result.stdout)
+
     def test_allows_qualified_names_nonnegative_sizes_and_notes_slide_numbers(self) -> None:
         result = self.lint(
             text_shape("架空テスト工業株式会社", " 様") + text_shape("参照先は FictionalTest Industries様です。")

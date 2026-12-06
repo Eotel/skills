@@ -104,6 +104,33 @@ class NaturalJapaneseScriptsTests(unittest.TestCase):
         self.assertIn("読み込", "".join(findings[2]["alternatives"]))
         self.assertIn("配置", "".join(findings[4]["alternatives"]))
 
+    def test_system_actions_in_the_numazu_kit_verbs_are_candidates(self) -> None:
+        # 12/02: the Numazu Day 1 slides used these verbs for system actions and this checker found none of them.
+        lines = {
+            "system-connect": "Slack とつなぎます。", "system-arrive": "通知が届きます。",
+            "system-send": "結果をメールで送ります。", "system-search": "ログから該当の行を探します。",
+            "system-pass": "引数にファイル名を渡します。", "system-fetch": "API に最新の値を取りに行きます。",
+            "system-make": "設定ファイルを作ります。", "system-fix": "不具合を直します。",
+            "system-view": "画面でログを見ます。", "system-use": "このコマンドを使います。",
+            "system-decide": "既定値をここで決めます。", "system-select": "一覧から項目を選びます。",
+            "system-open": "設定画面を開きます。", "system-spread": "対象の範囲が広がります。",
+            "system-stop": "処理を止めます。", "system-put-in": "検索欄に社名を入れます。",
+            "system-know": "ログから原因が分かります。", "system-check": "ログを調べます。",
+            "system-gather": "結果を表にまとめます。", "system-return": "前の画面に戻ります。",
+            "system-request": "レビューを頼みます。", "system-increase": "件数が増えます。",
+            "system-decrease": "件数が減ります。", "system-change": "設定で表示が変わります。",
+            "system-delete": "古いファイルを消します。", "system-copy": "値を別のシートに写します。",
+            "system-continue": "処理を続けます。", "system-finish": "処理が終わります。",
+        }
+        findings = self.findings("\n".join(lines.values()) + "\n")
+        self.assertEqual([item["rule_id"] for item in findings], list(lines))
+
+    def test_compound_verbs_and_terms_holding_the_numazu_kit_verbs_are_not_candidates(self) -> None:
+        text = ("ログから行を抜き出します。文面を書き直します。データの受け渡しを確認します。手順を見直します。\n"
+                "戻り値を確認します。届け出を提出します。見た目を整えます。手続きを進めます。歯止めがかかります。\n"
+                "依頼します。接続します。作成します。選択します。開発します。変更します。削除します。\n")
+        self.assertEqual(self.findings(text), [])
+
     def test_polite_past_of_a_system_action_is_a_candidate(self) -> None:
         findings = self.findings("保存するとエラーが出ました。設定を読みました。機材を置きました。\n")
         self.assertEqual([item["rule_id"] for item in findings],
@@ -154,7 +181,7 @@ class NaturalJapaneseScriptsTests(unittest.TestCase):
                                  "修正しますので、改めてレビューをお願いします。\n"
                                  "確認させていただきます。ご確認いただきますようお願いします。\n"
                                  "名札を受け取っていただきました。丸い形です。\n")
-        self.assertEqual([item["rule_id"] for item in findings],
+        self.assertEqual([item["rule_id"] for item in findings if not item["rule_id"].startswith("system-")],
                          ["reader-action-as-plan", "hidden-actor-request", "vague-form"])
 
     def test_opt_in_exit_status_means_review_is_needed(self) -> None:

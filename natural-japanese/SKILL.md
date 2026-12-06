@@ -33,6 +33,7 @@ description: Write and revise human-facing Japanese in the terms the reader uses
 - 既存の文章から候補を拾う、または投稿前の原稿を機械的に確認するときは
   [references/scanning.md](references/scanning.md) を読む。
   `scripts/check_japanese.py` は候補を示す。修正の判断は文脈を読んで行う。
+- PPTX を提出する前に検査するときは、references/scanning.md の「PPTX の検査」を読む。
 
 ## 完了と範囲
 

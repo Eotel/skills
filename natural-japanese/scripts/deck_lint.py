@@ -9,6 +9,10 @@ import sys
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
+import check_japanese
+
+Rules = list[tuple[check_japanese.Rule, re.Pattern[str]]]
+
 
 SLIDE = re.compile(r"ppt/slides/slide[0-9]+\.xml")
 NOTES = re.compile(r"ppt/notesSlides/notesSlide[0-9]+\.xml")
@@ -41,7 +45,13 @@ def paragraphs(root: ET.Element, ns: dict[str, str]) -> Iterator[str]:
         yield from (line.strip() for line in text.splitlines() if line.strip())
 
 
-def inspect_part(part: str, root: ET.Element, names: re.Pattern[str] | None) -> Iterator[str]:
+def wording(line: str, rules: Rules) -> Iterator[str]:
+    for finding in check_japanese.scan(line, "", rules, markdown=False):
+        yield (f"見直し候補 [{finding['rule_id']}] {finding['match']}（{line}）"
+               f"言い換えの例: {' / '.join(finding['alternatives'])}")
+
+
+def inspect_part(part: str, root: ET.Element, names: re.Pattern[str] | None, rules: Rules) -> Iterator[str]:
     for ns in NAMESPACES:
         for extent in root.findall(".//a:ext", ns):
             negative = [f'{axis}="{value}"' for axis in ("cx", "cy")
@@ -50,6 +60,7 @@ def inspect_part(part: str, root: ET.Element, names: re.Pattern[str] | None) -> 
                 yield f"負の寸法 a:ext {' '.join(negative)}"
         if SLIDE.fullmatch(part):
             for line in paragraphs(root, ns):
+                yield from wording(line, rules)
                 if line.startswith("※"):
                     yield f"※ で始まる注記 {line}"
                 if names:
@@ -62,9 +73,11 @@ def inspect_part(part: str, root: ET.Element, names: re.Pattern[str] | None) -> 
                 if placeholder is None or placeholder.get("type") not in NOTES_CHROME:
                     for line in paragraphs(shape, ns):
                         yield f"ノートに残ったテキスト {line}"
+                        yield from wording(line, rules)
 
 
 def lint(deck: Path, names: re.Pattern[str] | None) -> Iterator[str]:
+    rules = check_japanese.load_rules()
     with ZipFile(deck) as archive:
         parts = sorted(part for part in archive.namelist() if part.startswith("ppt/") and part.endswith(".xml"))
         if not any(SLIDE.fullmatch(part) for part in parts):
@@ -72,27 +85,28 @@ def lint(deck: Path, names: re.Pattern[str] | None) -> Iterator[str]:
         for part in parts:
             try:
                 root = ET.fromstring(archive.read(part))
-                for finding in inspect_part(part, root, names):
+                for finding in inspect_part(part, root, names, rules):
                     yield f"{part}: {finding}"
             except (ET.ParseError, ValueError) as error:
                 raise ValueError(f"{part}: {error}") from error
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="PPTX の注記、ノート、負の寸法、名前の敬称を検査します。")
+    parser = argparse.ArgumentParser(description="PPTX の注記、ノート、負の寸法、名前の敬称と、"
+                                                 "スライドとノートの表現（check_japanese.py の規則）を検査します。")
     parser.add_argument("deck", type=Path, metavar="PPTX")
     parser.add_argument("--names-file", required=True, type=Path, metavar="FILE",
                         help="UTF-8 の名前一覧。1行に1つの正式名称と、必要に応じてタブ区切りの別表記")
     args = parser.parse_args()
     try:
         findings = list(lint(args.deck, name_pattern(args.names_file)))
-    except (OSError, ValueError, BadZipFile, RuntimeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, re.error, BadZipFile, RuntimeError) as error:
         print(f"deck_lint: {error}", file=sys.stderr)
         return 2
     if findings:
         print("\n".join(findings))
         return 1
-    print("PPTX の検査4項目に指摘はありません。")
+    print("PPTX の検査5項目に指摘はありません。")
     return 0
 
 
