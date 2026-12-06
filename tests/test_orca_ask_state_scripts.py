@@ -399,6 +399,19 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertIsNone(json.loads(self.state.read_text())["questions"][question["id"]]["answer"])
         self.assertFalse(self.answers.exists())
 
+    def test_a_mistyped_ask_id_names_the_ask_sharing_its_first_eight_characters(self) -> None:
+        mistyped = self.ASK[:-4] + "0000"
+        result = self.run_tool("inbox_read.py", "answered", mistyped)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"no ask in the inbox has id {mistyped}", result.stderr)
+        self.assertIn(self.ASK, result.stderr)
+        self.assertFalse(self.answers.exists())
+
+    def test_a_harness_inbox_subcommand_names_the_inbox_command_to_run(self) -> None:
+        result = self.run_tool("inbox_read.py", "unanswered-handoffs", "--summary")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("inbox unanswered-handoffs --summary", result.stderr)
+
     def test_an_invalid_inbox_binding_rejects_the_batch_before_either_store_changes(self) -> None:
         keys = [f"answer:worker::{self.ASK}:{number}" for number in (1, 2)]
         questions = [self.ask(key=key, covers=[key]) for key in keys]
