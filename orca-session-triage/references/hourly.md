@@ -682,6 +682,11 @@ once and allow notifications; a request from a terminal tab is refused.
 毎回掲載する。既読、担当設定、下書き、指揮への引き継ぎ、将来の期限、
 依存タスクや本番確認の待機中も掲載する。新たな顧客依頼は別途判定する。
 
+Stop hook は同じ定時の回の `customer-reply-candidates.json` と最終報告を照合し、
+報告にない課題キーを表示する。運用担当者が除外を決めた場合は、決定キー
+`customer-reply-exclude:backlog:課題キー` に `除外: 理由` を記録する。
+この除外は当該回の開始以降に記録した判断に適用する。
+
 指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask`
 で引き継ぐ。 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
 API エラーを確認し、指揮が停止中なら定時のタブから担当へ直接送信できる。

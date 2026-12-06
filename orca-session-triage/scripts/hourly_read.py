@@ -62,7 +62,7 @@ BACKLOG_READ_FAILURE = re.compile(r"backlog API.{0,30}(?:fail|失敗|取得で�
 ISSUE_LINK = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
 GH_READS = {"scan", "backlog-watch", "asana99-status", "topic-check", "requests-needing-owner", "pr-followups",
             "close-finished", "rm-check-batch"}
-REPLY_ROW = re.compile(r"^(?:返信|担当確認) ([A-Z][A-Z0-9_]+-\d+)\b")
+REPLY_ROW = re.compile(r"^(?:返信|担当確認) ([A-Z][A-Z0-9_]*-\d+)\b")
 CURRENT_DEADLINE = re.compile(r"^期限(?:超過|は今日|間近) (\d{4}-\d{2}-\d{2})\b")
 
 
@@ -353,7 +353,7 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
                     if any((match := CURRENT_DEADLINE.match(alert)) and date.fromisoformat(match[1]) <= today
                            for alert in row["alerts"]))
     destination = directory / "customer-reply-candidates.json"
-    json_output.emit(sorted(keys), destination)
+    json_output.emit({"pane": os.environ.get("ORCA_PANE_KEY"), "keys": sorted(keys)}, destination)
     emit(f"顧客への未返信の候補 {len(keys)} 件 | {destination}")
     for key in sorted(keys):
         emit(f"  {key}")

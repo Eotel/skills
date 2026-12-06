@@ -11948,10 +11948,11 @@ class HourlyReadTests(unittest.TestCase):
             reads = {"backlog-watch": {"exit_code": 0, "stdout": str(backlog)},
                      "tracker-gaps": {"exit_code": 0, "result": str(tracker)}}
             lines: list[str] = []
-            hourly.report_customer_replies(reads, path, datetime.fromisoformat("2026-12-05T16:00:00+00:00"),
-                                           lines.append)
+            with patch.dict(os.environ, {"ORCA_PANE_KEY": "customer-pane"}):
+                hourly.report_customer_replies(reads, path, datetime.fromisoformat("2026-12-05T16:00:00+00:00"),
+                                               lines.append)
             self.assertEqual(json.loads((path / "customer-reply-candidates.json").read_text()),
-                             ["DEMO-1", "DEMO-2", "DEMO-3"])
+                             {"pane": "customer-pane", "keys": ["DEMO-1", "DEMO-2", "DEMO-3"]})
             self.assertEqual(lines[1:], ["  DEMO-1", "  DEMO-2", "  DEMO-3"])
 
     def test_incomplete_pr_lookup_keeps_the_last_detected_issue_and_timestamp(self) -> None:
@@ -14305,6 +14306,43 @@ class StopCheckTests(unittest.TestCase):
         self.assertIsNone(self.check())
         self.queue()
         self.assertIsNone(self.check())
+
+    def test_scheduled_stop_requires_every_customer_reply_key_or_a_current_exclusion(self) -> None:
+        started = datetime.fromisoformat("2026-12-06T02:00:00+00:00")
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
+            {"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "hourly-pane",
+             "workspaceId": "repo1::/w/triage", "startedAt": int(started.timestamp() * 1000)}]})
+        reads = self.root / "reads"
+        for name, pane, keys in (
+            ("20261206T021000Z-hourly", "hourly-pane", ["DEMO-1", "DEMO-2"]),
+            ("20261206T022000Z-other", "other-pane", ["DEMO-3"]),
+        ):
+            folder = reads / name
+            folder.mkdir(parents=True)
+            (folder / "customer-reply-candidates.json").write_text(json.dumps({"pane": pane, "keys": keys}))
+        log = self.root / "lead-decisions.jsonl"
+        hook = {"session_id": "s1", "cwd": "/w/triage", "last_assistant_message": "DEMO-10 と DEMO-2 を確認しました。"}
+        with (patch.dict(os.environ, {"ORCA_PANE_KEY": "hourly-pane", "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
+              patch.object(hourly_state, "DEFAULT_READS", reads),
+              patch.object(stopcheck.lead_decisions, "DEFAULT_LOG", log)):
+            blocked = stopcheck.decide(hook, self.root, orca=orca)
+            self.assertEqual(blocked["decision"], "block")
+            self.assertIn("DEMO-1", blocked["reason"])
+            self.assertNotIn("DEMO-3", blocked["reason"])
+            self.assertEqual(stopcheck.decide({**hook, "stop_hook_active": True}, self.root, orca=orca), blocked)
+            entry = {"id": "d1", "decision": "customer-reply-exclude:backlog:DEMO-1", "answer": "除外: 返信不要",
+                     "decided_at": "2026-12-05T23:00:00+00:00"}
+            write_jsonl(log, [entry])
+            self.assertIsNotNone(stopcheck.decide(hook, self.root, orca=orca))
+            write_jsonl(log, [{**entry, "decided_at": "2026-12-06T02:20:00+00:00"}])
+            self.assertIsNone(stopcheck.decide(hook, self.root, orca=orca))
+            write_jsonl(log, [])
+            transcript = self.root / "session.jsonl"
+            write_jsonl(transcript, [assistant(text("DEMO-1 と DEMO-2"))])
+            self.assertIsNone(stopcheck.decide({"session_id": "s1", "cwd": "/w/triage",
+                                                "transcript_path": str(transcript)}, self.root, orca=orca))
+            with patch.dict(os.environ, {"ORCA_PANE_KEY": "other-pane"}):
+                self.assertIsNone(stopcheck.decide(hook, self.root, orca=orca))
 
     def test_hourly_question_hook_rejects_questions_without_kana_or_kanji(self) -> None:
         orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [

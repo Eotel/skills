@@ -26,6 +26,7 @@ names each answered question whose inbox ask a later ask of the same lane withdr
 
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from functools import cache
@@ -74,6 +75,7 @@ def read_json(path: Path) -> object:
 
 
 VERDICT_CLASSES = ("waiting", "blocked", "in_progress", "done_unmerged", "finished")
+BACKLOG_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-\d+(?![\w-])", re.ASCII)
 
 
 JAPANESE = ("HIRAGANA LETTER", "KATAKANA LETTER", "HALFWIDTH KATAKANA LETTER",
@@ -633,7 +635,8 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
         return None
     notices: list[str] = []
     pending = [reason for reason in (unread_ask_reason(hook_input.get("cwd"), orca, notices),
-                                    hourly_shells.stop_reason(orca, hook_input["session_id"])) if reason]
+                                    hourly_shells.stop_reason(orca, hook_input["session_id"]),
+                                    customer_reply_reason(hook_input, orca)) if reason]
     message = {"systemMessage": "\n".join(notices)} if notices else {}
     if hook_input.get("stop_hook_active"):
         try:
@@ -644,13 +647,73 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
             pass
         return {"decision": "block", "reason": "\n".join(pending), **message} if pending else message or None
     session = Path(state_dir) / hook_input["session_id"]
-    # Review and live-watch notices block once; unread asks remain a gate until acked.
+    # Review and live-watch notices block once; pending checks also run on repeated stops.
     reasons = [*pending, watched(session, hook_input.get("transcript_path"))]
     queue = read_json(session / "review-queue.json")
     if isinstance(queue, dict):
         reasons += [unclassed(session, queue), missing_inbox_watch(hook_input.get("cwd"), orca)]
     reasons = [r for r in reasons if r]
     return {"decision": "block", "reason": " ".join(reasons), **message} if reasons else message or None
+
+
+def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
+    pane = os.environ.get("ORCA_PANE_KEY")
+    if not pane:
+        return None
+    root = hourly_state.DEFAULT_READS.expanduser()
+    for path in sorted(root.glob("*/customer-reply-candidates.json"), reverse=True):
+        if path.parent.is_symlink() or not hourly_state.SAVED_READ.fullmatch(path.parent.name):
+            continue
+        data = read_json(path)
+        if not isinstance(data, dict) or data.get("pane") != pane:
+            continue
+        keys = data.get("keys")
+        if not isinstance(keys, list) or not all(isinstance(key, str) and BACKLOG_KEY.fullmatch(key) for key in keys):
+            return None
+        break
+    else:
+        return None
+    if not keys:
+        return None
+    try:
+        run = hourly_runtime.own_run(orca) or {}
+        started_ms = run.get("startedAt") or run.get("scheduledFor")
+        if not isinstance(started_ms, (int, float)):
+            return None
+        read_started = datetime.strptime(path.parent.name.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        if read_started.timestamp() + 1 < started_ms / 1000:
+            return None
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+    report = hook_input.get("last_assistant_message")
+    if not isinstance(report, str):
+        report = ""
+        with suppress(OSError, TypeError):
+            for entry in reversed(scan_sessions.load_jsonl(hook_input.get("transcript_path", ""))):
+                if scan_sessions.is_real_user_message(entry):
+                    break
+                if entry.get("type") == "assistant" and not entry.get("isSidechain"):
+                    content = scan_sessions.message_of(entry).get("content")
+                    if isinstance(content, list):
+                        report = "\n".join(block["text"] for block in content if isinstance(block, dict)
+                                           and block.get("type") == "text" and isinstance(block.get("text"), str))
+                        if report.strip():
+                            break
+    missing = set(keys) - set(BACKLOG_KEY.findall(report))
+    if not missing:
+        return None
+    try:
+        decisions = lead_decisions.latest(lead_decisions.records(lead_decisions.DEFAULT_LOG.expanduser()))
+    except (OSError, ValueError):
+        decisions = {}
+    for key in sorted(missing):
+        decision = decisions.get(f"customer-reply-exclude:backlog:{key}")
+        if (decision and re.match(r"^除外[:：]\s*\S", decision.answer.strip())
+                and (at := scan_sessions.parse_time(decision.decided_at)) and at.timestamp() >= started_ms / 1000):
+            missing.remove(key)
+    if missing:
+        return "最終報告の「顧客への未返信」に課題キーがありません。報告に追記してください。 " + "、".join(sorted(missing))
+    return None
 
 
 def unread_ask_reason(workspace: str | None, orca: str, notices: list[str]) -> str | None:
