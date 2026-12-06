@@ -346,8 +346,11 @@ def keyed_asks(question: dict, asks: list[inbox_read.OpenAsk],
     by_id = {str(ask.report["id"]): ask for ask in asks}
     cited = dict.fromkeys(ref for token in ASK_ID_TOKEN.findall(text)
                           if (ref := ask_state.reference(token.lower(), entries)) and ref[0] in by_id)
-    if cited:
-        return [(by_id[ask_id], numbers) for ask_id, numbers in cited], "ask の ID"
+    acknowledged_followups = {str(item.get("id")) for ask_id, _ in cited
+                              for item in inbox_read.followups(by_id[ask_id].report, entries)}
+    targets = [ref for ref in cited if ref[0] not in acknowledged_followups] or list(cited)
+    if targets:
+        return [(by_id[ask_id], numbers) for ask_id, numbers in targets], "ask の ID"
     keys = set(ISSUE_KEY.findall(text))
     shared = [(ask, frozenset()) for ask in asks
               if keys & set(ISSUE_KEY.findall(json.dumps([ask.report.get("text"), ask.report.get("questions")],

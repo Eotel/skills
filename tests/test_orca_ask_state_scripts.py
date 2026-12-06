@@ -200,6 +200,25 @@ class AskStateTests(unittest.TestCase):
         self.claims.unlink()
         self.assertEqual(self.lead_asks(question, "toolu_106").stdout, "")
 
+    def test_citing_a_later_ask_to_acknowledge_it_still_claims_the_reworded_original(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "公開しますか？", "questions": [self.question]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "日付を変更しますか？", "questions": [{**self.question, "question": "日付を変更しますか？"}]}])
+        reworded = {"question": f"ask {self.ASK[:8]} の返信案はどちらにしますか？", "header": "返信案",
+                    "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                                                      {"label": "そのまま投稿する", "description": "投稿する"}]}
+
+        refused = self.lead_asks(reworded, "toolu_107")
+        acknowledged = self.lead_asks({**reworded, "question": reworded["question"] + f"（後続 {later[:8]} を確認済み）"},
+                                      "toolu_108")
+
+        self.assertIn(f"後続: {later[:8]}", json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual((acknowledged.returncode, acknowledged.stdout), (0, ""), acknowledged.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
+
     def test_unicode_line_separator_survives_batch_relay_and_decision_readers(self) -> None:
         asked = self.ask()
         answer = "前\u2028後"
