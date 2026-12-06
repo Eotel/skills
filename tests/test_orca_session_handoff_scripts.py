@@ -1,7 +1,7 @@
 """Offline behavior tests for the hourly handoff that adds what changed after the scan."""
 
 import importlib.util
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -67,7 +67,8 @@ class HandoffTests(unittest.TestCase):
                               env={**os.environ, "ORCA_WORKTREE_ID": "repo1::/w/triage", "TRIAGE_HOST": "mac-a",
                                    "ORCA_TERMINAL_HANDLE": "term_me", "ORCA_PANE_KEY": "",
                                    "TRIAGE_ASK_ANSWERS": str(self.root / "ask-answers.jsonl"),
-                                   "CLAUDE_CONFIG_DIR": str(self.root), "CLAUDE_PID": "86520", **(env or {})})
+                                   "CLAUDE_CONFIG_DIR": str(self.root), "CLAUDE_PID": "86520",
+                                   "HOME": str(self.root / "home"), **(env or {})})
 
     def last(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(SCRIPT), "last", "--handoffs-dir", str(self.handoffs)],
@@ -631,6 +632,45 @@ class HandoffTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), f"NEXT_OFFSET={len(seen.encode())}")
+
+    def stopped_watch(self, home: Path, stopped_for: timedelta) -> None:
+        state = home / ".cache/orca-session-triage/lead-watch.offset.watch.json"
+        state.parent.mkdir(parents=True)
+        exited = datetime.now(timezone.utc) - stopped_for
+        state.write_text(json.dumps({"reminded": [], "announced": [], "last_exit_at": exited.isoformat()}))
+
+    def test_a_watch_stopped_for_over_30_minutes_leads_the_handoff_with_the_restart_command(self) -> None:
+        ask = json.dumps({"id": "aaaaaaaa-1111", "kind": "ask", "worktree": "lane", "text": "進めますか？"}) + "\n"
+        self.inbox.write_text(ask)
+        for stopped_for, alerted in ((timedelta(hours=3), True), (timedelta(minutes=10), False)):
+            with self.subTest(stopped_for=stopped_for):
+                home = self.root / f"home-{int(stopped_for.total_seconds())}"
+                self.stopped_watch(home, stopped_for)
+                result = self.run_tool("--since", str(len(ask.encode())), env={"HOME": str(home)})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                sent = json.loads(self.sent.read_text())[-1]
+                if alerted:
+                    first = sent.splitlines()[0]
+                    self.assertTrue(first.startswith("要対応: 指揮の inbox watch が 3.0 時間停止"), first)
+                    self.assertIn("未回答の ask 1 件", first)
+                    self.assertIn("inbox_read.py watch --exit-on-event", first)
+                else:
+                    self.assertNotIn("要対応", sent)
+
+    def test_the_lead_summary_leads_with_a_watch_stopped_for_over_30_minutes(self) -> None:
+        handoff = importlib.import_module("handoff")
+        now = datetime.now(timezone.utc)
+        for stopped_for, alerted in ((timedelta(hours=2), True), (timedelta(minutes=10), False)):
+            with self.subTest(stopped_for=stopped_for):
+                details: dict[str, object] = {"watch": {"active": False, "last_exit_at": (now - stopped_for).isoformat()},
+                           "pending_questions": [], "answered": [],
+                           "unseen_asks": [{"id": "aaaaaaaa", "ts": None, "source": "repo/lane", "text": "進めますか？"}]}
+                first = handoff.lead_summary(details).splitlines()[0]
+                if alerted:
+                    self.assertTrue(first.startswith("要対応: 指揮の inbox watch が 2.0 時間停止"), first)
+                    self.assertIn("未読の ask 1 件", first)
+                else:
+                    self.assertTrue(first.startswith("inbox watch: 停止中"), first)
 
 
 if __name__ == "__main__":
