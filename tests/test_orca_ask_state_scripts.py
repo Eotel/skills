@@ -254,6 +254,24 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
 
+    def test_a_full_id_acknowledged_as_a_follow_up_does_not_take_the_question_by_its_options(self) -> None:
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        options = [{"label": "回答どおりに書き直す", "description": "書き直す"},
+                   {"label": "そのまま投稿する", "description": "投稿する"}]
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-12-04T17:49:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "公開しますか？", "questions": [self.question]},
+            {"id": later, "ts": "2026-12-04T17:55:00+09:00", "kind": "ask", "worktree": "worker",
+             "text": "日付を変更しますか？", "questions": [{**self.question, "question": "日付を変更しますか？",
+                                                          "options": options}]}])
+        question = {"question": f"ask {self.ASK[:8]} の公開を進めますか？（後続 {later} を確認済み）", "header": "公開",
+                    "multiSelect": False, "options": options}
+
+        result = self.lead_asks(question, "toolu_111")
+
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
+
     def test_unicode_line_separator_survives_batch_relay_and_decision_readers(self) -> None:
         asked = self.ask()
         answer = "前\u2028後"

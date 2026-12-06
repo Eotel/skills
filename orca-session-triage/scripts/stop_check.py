@@ -332,6 +332,12 @@ LANE_NAME_MIN = 6
 FOLLOWUPS_SHOWN = "ask-followups-shown.json"
 
 
+def acknowledged_follow_ups(text: str) -> set[str]:
+    """The ask ids the text cites right after 後続: follow-ups it has read, not the asks it is about."""
+    return {match.group().lower().partition(":")[0] for match in ASK_ID_TOKEN.finditer(text)
+            if FOLLOWUP_ACKNOWLEDGMENT.search(text[:match.start()])}
+
+
 def question_text(question: dict) -> str:
     """The header, the question as shown, and its options' labels and descriptions."""
     options = [f"{option.get('label', '')} {option.get('description', '')}"
@@ -345,10 +351,10 @@ def keyed_asks(question: dict, asks: list[inbox_read.OpenAsk],
     issue keys or whose worktree name it holds. The second value says which of the two found them."""
     text = question_text(question)
     by_id = {str(ask.report["id"]): ask for ask in asks}
-    cited = {ref: bool(FOLLOWUP_ACKNOWLEDGMENT.search(text[:match.start()]))
-             for match in ASK_ID_TOKEN.finditer(text)
-             if (ref := ask_state.reference(match.group().lower(), entries)) and ref[0] in by_id}
-    targets = [ref for ref, acknowledged in cited.items() if not acknowledged]
+    acknowledged = acknowledged_follow_ups(text)
+    targets = list(dict.fromkeys(ref for token in ASK_ID_TOKEN.findall(text)
+                                 if token.lower().partition(":")[0] not in acknowledged
+                                 and (ref := ask_state.reference(token.lower(), entries)) and ref[0] in by_id))
     if targets:
         return [(by_id[ask_id], numbers) for ask_id, numbers in targets], "ask の ID"
     keys = set(ISSUE_KEY.findall(text))
@@ -469,9 +475,12 @@ def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str
                            if (ask_id, numbers) not in ask_state.references(item, entries, bindings=handoff_ids)]
         presented = answer_evidence.shown_question(question)
         without_links = QUESTION_URL.sub("", presented)
+        acknowledged = acknowledged_follow_ups(presented)
         cited = [token.lower() for token in dict.fromkeys([
-            *ASK_CITATION.findall(without_links), *BARE_ASK_CITATION.findall(without_links)])]
-        tokens = cited or re.findall(rf"(?<![\w-]){ASK_REFERENCE}(?![\w-])", presented)
+            *ASK_CITATION.findall(without_links), *BARE_ASK_CITATION.findall(without_links)])
+            if token.lower().partition(":")[0] not in acknowledged]
+        tokens = cited or [token for token in re.findall(rf"(?<![\w-]){ASK_REFERENCE}(?![\w-])", presented)
+                           if token.lower().partition(":")[0] not in acknowledged]
         named = [ref for token in tokens if (ref := ask_state.reference(token, entries))]
         if cited and len(cited) != len(named):
             continue
