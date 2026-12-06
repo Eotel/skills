@@ -1313,6 +1313,32 @@ def owner_name(value: str) -> str:
     return owner
 
 
+SAVED_READ = re.compile(r"\d{8}T\d{6}Z-.+")
+
+
+SAVED_SCAN_DEFAULT = "; default: the scan.json of this pane's latest hourly_read.py run under --reads-dir"
+DEFAULT_READS = Path("~/.cache/orca-session-triage/reads")
+
+
+def saved_scan(reads: Path) -> str | None:
+    """The scan.json of this pane's latest hourly_read.py run, which handoff.py send also reads for its offset."""
+    pane = os.environ.get("ORCA_PANE_KEY")
+    if not pane:
+        return None
+    runs = [path for path in reads.expanduser().glob("*") if SAVED_READ.fullmatch(path.name)]
+    for directory in sorted(runs, key=lambda path: path.name, reverse=True):
+        scan = directory / "scan.json"
+        if directory.is_symlink() or not scan.is_file():
+            continue
+        try:
+            marker = json.loads((directory / "inbox.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(marker, dict) and marker.get("pane") == pane:
+            return str(scan)
+    return None
+
+
 def same_environment_rows(rows: list[dict], value: str) -> list[dict]:
     environment, separator, _ = value.partition("::")
     return [row for row in rows if row.get("environment") == (environment if separator else None)]
@@ -1321,6 +1347,10 @@ def same_environment_rows(rows: list[dict], value: str) -> list[dict]:
 def selected_worktree(value: str, rows: list[dict] | None, option: str) -> str:
     wanted = value.strip()
     if rows is None:
+        path = wanted.split("::", 1)[-1]
+        if option != "--row" and not Path(path).is_absolute():
+            raise ValueError(f"{option} {wanted}: a worktree name or repo/name needs --from SCAN_JSON "
+                             "(this pane has no saved hourly read with scan.json); or pass the row path")
         return wanted if option == "--row" else owner_name(wanted)
     path = wanted.split("::", 1)[-1]
     if Path(path).is_absolute():
@@ -2378,7 +2408,8 @@ def main(argv: list[str] | None = None) -> int:
         "asked", help="record the exact question before presenting it; for each issue it names, print the PRs that "
                       "close or name it merged after what the question rests on (merged_after_basis)")
     asked.add_argument("--row", required=True, help="a scan row identity, unique worktree name, or repository/name")
-    asked.add_argument("--from", dest="from_file", metavar="SCAN_JSON", help="resolve worktree names using a saved scan")
+    asked.add_argument("--from", dest="from_file", metavar="SCAN_JSON",
+                       help="resolve worktree names using a saved scan" + SAVED_SCAN_DEFAULT)
     asked.add_argument("--decision", required=True, help="stable subject and action, e.g. merge:PR#10")
     asked.add_argument("--final-message-file", required=True)
     asked.add_argument("--question-file", required=True)
@@ -2399,7 +2430,8 @@ def main(argv: list[str] | None = None) -> int:
     asked_many.add_argument("--summary", action="store_true", help="print one ID and decision key per recorded question")
     asked_many.add_argument("--from", dest="from_file", metavar="SCAN_JSON",
                             help="the rows scan_sessions.py printed as JSON, where an ask's worktree (and its tab, "
-                                 "when the same path is on two Macs) finds its row; needed for an \"ask\" line")
+                                 "when the same path is on two Macs) finds its row; needed for an \"ask\" line"
+                                 + SAVED_SCAN_DEFAULT)
     answered = commands.add_parser(
         "answered", help="record the user's answer before acting on it; name the later asks of the lane that withdrew "
                          "or name the question's ask (reissued_by), to check the answer still fits")
@@ -2441,7 +2473,8 @@ def main(argv: list[str] | None = None) -> int:
     presented.add_argument("--since", required=True, help="ISO 8601 time with offset the item began waiting")
     presented.add_argument("--link", help="the issue, PR, or ticket URL the report linked")
     presented.add_argument("--owner", help="the row identity, unique worktree name, or repository/name of the owner")
-    presented.add_argument("--from", dest="from_file", metavar="SCAN_JSON", help="resolve worktree names using a saved scan")
+    presented.add_argument("--from", dest="from_file", metavar="SCAN_JSON",
+                           help="resolve worktree names using a saved scan" + SAVED_SCAN_DEFAULT)
     presented.add_argument("--decisions-file", type=Path, default=lead_decisions.DEFAULT_LOG,
                            help="the lead's decision log, read to tell a settled key from an open one")
     presented_many = commands.add_parser("presented-many", help="validate and record a batch of presented items",
@@ -2449,7 +2482,8 @@ def main(argv: list[str] | None = None) -> int:
                                          "IDs and the state JSON path or the board DB path in db-only mode.")
     presented_many.add_argument("--file", type=Path, help="JSON Lines with key, text, since, and optional link and "
                                 "owner (default: standard input)")
-    presented_many.add_argument("--from", dest="from_file", metavar="SCAN_JSON", help="resolve owner rows")
+    presented_many.add_argument("--from", dest="from_file", metavar="SCAN_JSON",
+                                help="resolve owner rows" + SAVED_SCAN_DEFAULT)
     presented_many.add_argument("--decisions-file", type=Path, default=lead_decisions.DEFAULT_LOG)
     presented_close = commands.add_parser(
         "presented-close", help="close a presented item that its lane started or that no answer or decision settles")
@@ -2472,6 +2506,10 @@ def main(argv: list[str] | None = None) -> int:
     comment.add_argument("--result", help="what this run did: the run's line becomes 「HH:MM の定時: RESULT」, HH:MM "
                                           "the local time this Claude Code session started; without it the saved "
                                           "line stays")
+    for command in (asked, asked_many, presented, presented_many):
+        command.add_argument("--reads-dir", type=Path, default=DEFAULT_READS,
+                             help="the hourly_read.py --output-root searched when --from is omitted "
+                                  "(default: %(default)s)")
     for command in (asked, asked_many):
         command.add_argument("--comment", action=argparse.BooleanOptionalAction,
                              help="write the asking workspace's Orca comment as `comment` does (default: in the "
@@ -2570,6 +2608,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     try:
+        if args.action in ("asked", "asked-many", "presented", "presented-many") and args.from_file is None:
+            args.from_file = saved_scan(args.reads_dir)
         selected_rows = (scan_sessions.saved_rows(args.from_file)
                          if args.action in ("asked", "presented", "presented-many") and args.from_file is not None else None)
         if args.action == "asked":

@@ -44,6 +44,8 @@ For `asked --decision`, use the same subject and action across runs, such as
 
 With a saved scan, `asked --row app/fix-login --from SCAN_JSON` and
 `presented --owner fix-login --from SCAN_JSON` accept a unique worktree name.
+Without `--from`, `asked`, `asked-many`, `presented`, and `presented-many` use
+the `scan.json` of this pane's latest `hourly_read.py` run under `--reads-dir`.
 For a name that matches multiple rows, use one of the printed candidates or the
 full row identity.
 
