@@ -33,6 +33,9 @@ description: Write and revise human-facing Japanese in the terms the reader uses
 - 既存の文章から候補を拾う、または投稿前の原稿を機械的に確認するときは
   [references/scanning.md](references/scanning.md) を読む。
   `scripts/check_japanese.py` は候補を示す。修正の判断は文脈を読んで行う。
+- PPTX を提出する前は `scripts/deck_lint.py --names-file <名前一覧> <資料.pptx>` を
+  実行する。注記・ノート・負の寸法・敬称に加えて、スライドとノートの文を
+  word-choice.json の規則で検査する。
 
 ## 完了と範囲
 
