@@ -9579,6 +9579,33 @@ class HourlyStateTests(unittest.TestCase):
         self.assertIn("回答済み・作業場なし", output)
         self.assertIn("age_minutes=120", output)
 
+    def test_stale_asks_keeps_presented_and_stalled_spawn_rows_with_the_same_id(self) -> None:
+        key = "spawn:backlog:DEV-42"
+        question = "Should the deployment start today?"
+        saved = self.source("scan.json", "[]")
+        self.source("inbox.jsonl", "")
+        projects = self.root / "projects"
+        write_jsonl(self.root / "decisions.jsonl", [
+            {"id": "d1", "decision": key, "answer": "Start", "decided_at": "2026-12-01T02:00:00Z"}])
+        write_jsonl(projects / "-w-lane" / "conversation.jsonl", [
+            {"timestamp": "2026-12-01T06:00:00Z", "toolUseResult": {
+                "answers": {question: "Start tomorrow"}, "questions": []}}])
+        with patch.object(hourly_state, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 1, 5, tzinfo=timezone.utc)
+            presented_code, presented = self.call("presented", "--key", key, "--owner", "/w/lane",
+                "--text-file", self.source("item.txt", question), "--since", "2026-12-01T05:00:00Z")
+            self.assertEqual(presented_code, 0)
+            clock.now.return_value = datetime(2026, 12, 1, 7, tzinfo=timezone.utc)
+            code, output, error = self.run_main("stale-asks", "--from", saved, "--claude-projects", str(projects))
+
+        self.assertEqual(code, 0, error)
+        stalled, listed = json.loads(output)
+        self.assertEqual((stalled["id"], stalled["state"]), (key, "回答済み・作業場なし"))
+        self.assertNotIn("resolution_candidates", stalled)
+        self.assertEqual((listed["id"], listed["state"]), (key, "提示済み・未回答"))
+        self.assertEqual(listed["presented_at"], presented["presented_at"])
+        self.assertEqual(listed["resolution_candidates"][0]["text"], "Start tomorrow")
+
     def test_pending_ages_the_first_info_from_the_forwarded_to_terminal_and_workspace(self) -> None:
         self.state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
             "for_user": {"retention": {"owner": "/w/lane", "handle": "term_lane", "sent_at": "2026-11-25T10:00:00+09:00"}}}))

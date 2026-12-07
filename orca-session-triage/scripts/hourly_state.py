@@ -607,11 +607,10 @@ def unpresented_handoffs(history: list[lead_decisions.HandOff], data: dict,
 
 
 def presented_resolutions(items: list[dict], data: dict, projects: Path, state_file: Path) -> None:
+    presented = [item for item in items if item.get("state") == PRESENTED]
     selected: dict[str, list[lead_decisions.PullRequest]] = {}
     by_repo: dict[str, set[int]] = {}
-    for item in items:
-        if item.get("state") != PRESENTED:
-            continue
+    for item in presented:
         key = item["id"]
         link = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)/?", item.get("link") or "")
         refs = lead_decisions.pull_requests(key)
@@ -626,9 +625,8 @@ def presented_resolutions(items: list[dict], data: dict, projects: Path, state_f
     lead = appointed_lead(data)
     shared = answer_evidence.shared_questions(
         {"questions": [{"question": item["text"]}]} for key, item in data["presented"].items() if key in selected)
-    for item in items:
-        if (key := item.get("id")) not in selected:
-            continue
+    for item in presented:
+        key = item["id"]
         refs = selected[key]
         resolved = [(ref, states[ref.repo.casefold()].get(ref.number)) for ref in refs]
         if resolved:
