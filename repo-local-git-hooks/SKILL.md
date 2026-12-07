@@ -5,7 +5,7 @@ description: Diagnose and repair repository Git hooks bypassed by a global core.
 
 # Repo Local Git Hooks
 
-Use this skill when a repo expects local hooks but Git is using a global `core.hooksPath`. The common symptom is: `.git/hooks/pre-commit` exists, yet commits/pushes run only a global Nix/gitleaks hook or no repo-specific lint at all.
+Use this skill when a repo expects local hooks but Git is using a global `core.hooksPath`. The common symptom is: `.git/hooks/pre-commit` exists, yet commits/pushes run only a global Betterleaks hook or no repo-specific lint at all.
 
 ## Where
 
