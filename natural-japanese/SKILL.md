@@ -44,3 +44,7 @@ description: Write and revise human-facing Japanese in the terms the reader uses
 通常は修正後の文章を返す。説明を求められたときや、判断に必要な不明点が
 あるときだけ理由を添える。原稿の修正は依頼の範囲で行い、投稿や送信は
 その操作が依頼されている場合に行う。
+
+## Observed triage facts
+
+Read [references/observed-triage-facts.md](references/observed-triage-facts.md) when troubleshooting a tool used in hourly triage.
