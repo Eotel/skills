@@ -1,0 +1,282 @@
+baseline_path	bytes	baseline_lines_and_claim_class
+.githooks/pre-commit	125	-
+.github/workflows/checks.yml	1130	-
+.gitignore	93	-
+AGENTS.md	3118	1=N 3-5=R 7=N 9-13=J 14-18=J 19-20=J 21-22=J 23-24=J 25-26=R 28=N 30-31=MJ 32-40=M 41-42=MJ 44=N 46=R 47-53=RJ 55=N 57=M 58-59=J
+CLAUDE.md	11	1=R
+README.md	5952	1=N 3-5=R 7=N 9-15=RJ 17-18=J 20=N 22-23=R 25=N 27-28=RM 30-31=RJ 33-39=R 40=N 42-45=RM 47=N 49=R 50=R 51=R 52-53=RN 54-55=R 56=R 57-59=R 60=R 61-62=RN 63=R 64-65=RJ 66=R 67-68=R 69-76=RJN 77-80=R 81-82=R 83=R 84-86=RJ 87-89=R 90-91=R 92=R 93-94=R 95=R 97=N 99-100=R 101-102=R 103-104=R 105-106=R 107=R
+adoption-triage/SKILL.md	1492	1-3=R 4=N 6=N 8=J 10=J 12=J 14=RJ
+adoption-triage/references/consolidation.md	5378	1=N 3=J 5=N 7=R 9=N 11=J 13=MJ 14=MJ 15=J 16=J 18=J 20=R 21=R 22=R 23=R 25=N 27=R 29=RJ 30=RJN 31=RJN 32=RJ 34=RJ 36=RJ 38=R 40=N 42=RJ 44=J 45=J 46=J 47=J 48=J
+adoption-triage/references/ledger.md	8668	1=N 3-5=R 7=RJ 9=RJ 11=R 13=R 15=RJ
+adoption-triage/references/policy.md	3461	1=N 3=J 5=N 7=J 9=J 11=N 13=JN 15=J 16=J 17=JN 19=N 21=J 23=J 24=J 25=J 26=J 28=J 30=R 32=N 34=JN
+adoption-triage/references/submission.md	2648	1=N 3=RJ 5=N 6=N 7=RJN 8=R 9=R 10=R 11=R 12=R 14=RJ 16=RJ 18=RJ
+adoption-triage/scripts/adoption_submit.py	11530	-
+adoption-triage/scripts/ledger.py	42147	-
+agentic-docs/SKILL.md	3545	1-3=R 4=N 6=N 8-10=J 12=N 14-15=J 17-19=MJ 20=J 21-22=J 23-24=M 26=N 28-29=J 31=N 32=N 33=N 34=N 35=N 36=N 38-39=J 41=N 43=N 44-46=J 47-48=M 49-50=J 51=N 52=J 53=J 54=J 55=J 56-57=J 58=J 59-60=J 61=N 62=M 63=M 64=J 66=N 68=R 69=R 70=R 71=R 72-73=RM 74=R 75=R
+agentic-docs/agents/openai.yaml	216	1-4=R
+agentic-docs/assets/optional/DESIGN.md	2312	1-57=N 58=N 60-61=N 63-65=M 67=N 68=N 70=N 72=N 74-75=N 77=N 79-80=JN 82=N 84-85=N 87=N 89=N 91=N 93=N 95=N 97-98=N 100=N 102-103=N 105=N 107=N 109=N 111=N 113=N
+agentic-docs/assets/templates/AGENTS.md	917	1=N 3=N 5=J 6=J 7-8=J 10=N 12=J 13=J 14=J 16=N 18=J 19=N 20=J 21=J
+agentic-docs/assets/templates/ARCHITECTURE.md	595	1=N 3-4=R 6=N 8=N 9=N 10=N 11=N 13=N 15=N 17=N 19=J 20=J
+agentic-docs/assets/templates/docs/PLANS.md	1259	1=N 3=N 5-6=J 8=N 10=J 11=J 12=J 13=J 15=N 17=J 18-19=J 20-21=J 22-24=J 25=R 27-28=M 30=N
+agentic-docs/assets/templates/docs/QUALITY_SCORE.md	605	1=N 3=N 5-6=J 8=N 9=N 10=N 11=N 12=N 13=N 15=N 17=J 18=J 19=J
+agentic-docs/assets/templates/docs/design-docs/core-beliefs.md	778	1=N 3=N 5=N 7-9=J 11=N 13-15=J 17=N 19-20=J 22=N 24-25=J
+agentic-docs/assets/templates/docs/design-docs/index.md	438	1=N 3=N 5-6=J 8=N 10=R 12=N 14=N 16=N 18=N
+agentic-docs/assets/templates/docs/exec-plans/plan-template.md	1200	1=N 3-4=N 6-9=MJ 11=N 13=N 15=N 17-19=J 21=N 23=N 25=N 27=N 29=N 31=N 33-34=J 36=N 38=N 40=N 41=N 43=N 45=N 46=N 48=N 50=N 51-52=N 54=N 56=N 57=N 58=N 59=N
+agentic-docs/assets/templates/docs/exec-plans/tech-debt-tracker.md	236	1=N 3=N 5-6=J 8=N 9=N 10=N
+agentic-docs/assets/templates/docs/generated/README.md	165	1=N 3=N 5=J 7=J
+agentic-docs/assets/templates/docs/index.md	1344	1=N 3=N 5-6=R 8=N 10=N 11=N 12=R 13=R 14=R 15=R 17=N 19=R 21=N 23-24=R 26=N 28=J 29=R 30-31=J
+agentic-docs/assets/templates/docs/product-specs/index.md	203	1=N 3=N 5-6=J 8=N 10=N
+agentic-docs/assets/templates/docs/references/README.md	238	1=N 3=N 5-6=J 8=J
+agentic-docs/references/design-md-format.md	5680	1=N 3-5=J 7=N 9=R 10-11=J 12=J 14=N 16=J 18-19=J 20-21=J 22=J 24=J 26=N 28=J 30=J 31=J 33=N 35=N 37=N 38=N 39=J 40=J 41=J 42=J 43=J 44=J 45=J 46=J 48=JN 50-55=N 56=N 58-59=J 61=N 63-66=MJ 68=J 69=J 70=J 71=J 72=J 73=J 74=J 75=J 77-78=M 80-81=M 82=M 83=N 85=N 87=J 89=J 90=J 91=J 92=J 93=J 94=J 95=J 96=J 98=J 100=N 102=R 104=N 106-109=N 110=N 112=R 114=N 116-118=N 119=N 121=R 123=N 125-129=N 130=N 132-133=R 135=N 137-140=N 141=N 143=R 145=N 147-148=N 150-153=N 154=N 156=R 158=N 160-161=RJ 162-163=R 164-166=RMJ 168=N 170=J 172=M 173-176=RM 177-179=J 181=N 183=N 184=N 185=N
+agentic-docs/references/doc-structure.md	2733	1=N 3-4=J 6=N 8=J 10=J 11=J 12=J 14=N 16=J 18=N 19=N 20=J 21=J 22=J 23=J 24=J 25=J 26=J 28-29=J 31=N 33-34=J 36-53=N 54=N 56=N 58=J 59=J 60=J 61-62=J 64=N 66=J 68=J 70=M 71=M 72=M 73=M 74=M 75-76=M 78=J 80=N 82=J 84=J 85=J 86=J 87-88=J 89=J
+agentic-docs/references/templates.md	2744	1=N 3=J 5=N 7=J 9-11=N 12=N 14-16=R 18-19=J 21=N 23=R 24=R 25=R 26=R 27=R 28=R 29=R 30=R 31=R 32=R 33=R 34=R 36=N 38-43=RMJ 45=N 47-49=RJ 51-53=RJ 55-56=N 57=N 59=N 61-62=RM 64-66=N 67-68=N 69=N 71=N 73=J 74=J 75=J 76=J 77=J
+agentic-docs/scripts/bootstrap_docs.py	2320	-
+agentic-docs/scripts/check_plans.py	2475	-
+apm-usage/SKILL.md	3228	1-3=N 4=N 6=N 8-11=MJ 13=N 15=N 16=N 17=R 18=M 19=R 20=R 21=R 22=R 23=R 24=M 25=M 26=M 28-30=RJ 32=N 34-36=J 38-40=J 42=N 44-47=MJ 49-51=J 53=N 55=RJ 56-57=RJ 58-59=RMJ 60=J 61=J 62-64=MJ 66=N 68-71=MJ
+apm-usage/references/deployment-verification.md	1396	1=N 3=N 5-7=J 8=M 9-11=RJ 12-14=J 15=J 17=N 19-22=RJ 24-25=J
+apm-usage/references/manifest-schema.md	1832	1=N 3-5=MJ 7=N 9-12=N 13-15=N 16-18=N 19=N 21-23=RMJ 25=N 27=N 29-31=N 32=N 33=N 34=N 35=N 36-38=N 39=N 40=N 42-43=RJ 45=N 47-50=RJ 52=N 54=R 56-58=N 59=N 61-62=J 64=N 66=J 67=J 68=M 69=J
+apm-usage/references/publishing.md	1863	1=N 3-4=J 6=N 8-9=RJ 11-12=N 13=N 14=N 15=N 16-17=N 18=N 20-21=RJ 23=N 25-26=M 27-28=J 29=J 30-31=MJ 32=M 33=J 35-36=RJ 38=N 40=J 41-42=J 43-44=J 45-46=J 47-48=J
+ast-grep-practice/LICENSE.txt	1058	-
+ast-grep-practice/SKILL.md	1705	1-8=N 9=N 11=N 13-14=MJ 16=N 18-20=MJ 21-22=J 23-25=J 27=N 29-31=MJ 33=N 35-38=J 40-41=J
+ast-grep-practice/UPSTREAM.md	1084	1=N 3=J 5=RJ 7=R 9=J 11=J
+ast-grep-practice/assets/examples/rule-tests/__snapshots__/defer-close-after-open-snapshot.yml	405	-
+ast-grep-practice/assets/examples/rule-tests/__snapshots__/no-ignored-error-snapshot.yml	468	-
+ast-grep-practice/assets/examples/rule-tests/__snapshots__/no-lodash-import-snapshot.yml	1157	-
+ast-grep-practice/assets/examples/rule-tests/defer-close-after-open-test.yml	301	-
+ast-grep-practice/assets/examples/rule-tests/no-ignored-error-test.yml	349	-
+ast-grep-practice/assets/examples/rule-tests/no-lodash-import-test.yml	337	-
+ast-grep-practice/assets/examples/rules/defer-close-after-open.yml	436	-
+ast-grep-practice/assets/examples/rules/no-ignored-error.yml	587	-
+ast-grep-practice/assets/examples/rules/no-lodash-import.yml	320	-
+ast-grep-practice/assets/examples/sgconfig.yml	57	-
+ast-grep-practice/assets/node-import/rule-tests/__snapshots__/node-import-native-path-js-snapshot.yml	5290	-
+ast-grep-practice/assets/node-import/rule-tests/__snapshots__/node-import-native-path-ts-snapshot.yml	10880	-
+ast-grep-practice/assets/node-import/rule-tests/node-import-native-path-js-test.yml	2669	-
+ast-grep-practice/assets/node-import/rule-tests/node-import-native-path-ts-test.yml	3840	-
+ast-grep-practice/assets/node-import/rules/node-import-native-path-js.yml	2974	-
+ast-grep-practice/assets/node-import/rules/node-import-native-path-ts.yml	2974	-
+ast-grep-practice/assets/node-import/sgconfig.yml	57	-
+ast-grep-practice/references/cli.md	4822	1=N 3=N 5=N 7=N 8=N 9=R 10=R 11=R 12=R 13=R 14=R 16=N 18-19=N 20=N 22=N 23=N 24=R 25=R 26=R 27=R 28=R 29=R 30=R 31=R 32=R 33=R 35=N 37=N 38=N 39=R 40=R 41=R 43=MJ 45=N 47=R 48=RJ 50=N 52-53=N 54=N 56=N 57=N 58=R 59=R 60=R 61=R 62=R 64=N 66-67=N 68=N 69=N 70-71=N 72=N 74=N 75=N 76=R 77=R 78=R 79=R 80=R 81=RJ 83=N 85=N 86-87=N 89-90=N 91=N 93=MJ 95=N 97-114=N 115=N 117=R 119=N 121=RJ 123=N 125=J 126=J 127=RJ 128=MJ
+ast-grep-practice/references/kind-catalog.md	4741	1=N 3=RM 5=N 7=N 8=N 9=R 10=R 11=R 12=R 13=R 14=R 15=R 16=R 17=R 18=R 19=R 20=R 21=R 22=R 23=R 24=R 25=R 26=R 27=R 28=R 29=R 31=N 33=N 34=N 35=R 36=R 37=R 38=R 39=R 40=R 41=R 42=R 43=R 44=R 45=R 46=R 47=R 48=R 49=R 50=R 51=R 52=R 53=R 54=R 56=N 58=N 59=N 60=R 61=R 62=R 63=R 64=R 65=R 66=R 67=R 68=R 69=R 70=R 71=R 72=R 73=R 74=R 75=R 76=R 77=R 79=N 81=N 82=N 83=R 84=R 85=R 86=R 87=R 88=R 89=R 90=R 91=R 92=R 93=R 94=R 95=R 96=R 97=R 98=R 100=N 102=M 104=N 105-106=N 108-109=N 110=N 112=N 114=RJ 115=RJ 116=M 117=RJ 119=N 121=RN 122=N
+ast-grep-practice/references/node-import-guard.md	2038	1=N 3-6=RJ 8-9=RJ 11-14=N 15=N 17-20=RJ 22=N 24-27=RMJ 29-35=RMJ 37-40=RJ
+ast-grep-practice/references/practice.md	19946	1=N 3=J 5=N 7-10=MJ 12-16=RJ 18-20=J 21-23=RJ 25-29=RJ 31-35=J 37=N 39=N 41-44=N 45-46=N 47-48=N 50-58=N 60-62=N 63-64=N 65=N 66-67=N 69-70=N 71=N 73=N 75=J 76=M 77=J 78=J 80=N 82=N 83=N 84=M 85=M 86=M 87=M 88=M 89=M 90=M 92=J 93=J 94=J 95=J 97=N 99=N 101-102=R 103-104=R 105-106=R 107-109=R 110=N 112=N 114-125=N 126=N 128=R 130=N 132-147=N 148-149=N 150=N 151=N 153=N 155=N 156=N 157=R 158=R 159=R 160=R 161=R 162=R 163=R 164=R 165=R 166=R 167=R 168=R 170=N 172-174=N 176-177=N 178=N 180=N 182=N 184=R 185=R 186=R 187=R 188=R 190=N 192=N 194=RJ 196=J 197=J 198=J 199=J 201=J 203=N 205-208=N 209=N 211=R 213=N 215-218=N 219=N 221=RJ 223=N 225=R 227-229=N 230=N 231-232=N 233=N 235=RJ 237=N 239-246=N 247=N 249=R 251=N 253=R 255-259=N 260=N 262=N 264-265=N 266=R 267=N 269=N 271=R 273=N 274=R 275=R 276=J 278=R 280-287=N 288=N 290=R 292=R 294=N 296=R 298=N 300-307=N 308=N 310=N 312-318=N 319=N 321=R 323=N 325-331=N 332=N 334=R 336=N 338=R 340-346=N 347=N 349=N 351=R 353=N 354-358=N 359-362=N 363-366=N 367=N 369=N 370-374=N 375=N 376-378=N 379-384=N 385=N 387=N 389=J 390=RM 391=RMJ 393=N 395=R 397=N 398-400=N 401=N 402-403=N 404=N 405=N 406=N 408=N 410=N 411-412=M 414-415=R 417-418=R 419=N 421=N 422=R 423=R 424=R 426=N 428=J 429=J 430=M 431=RJ 432=MJ 434=N 436=N 438-440=N 442-443=N 445=N 446=N 448=N 450=J 452=N 453-454=N 456=N 458-459=N 461-462=N 463=N 465=N 466=R 467=R 468=R 469=R 471=N 473=R 475=N 476-477=RJ 479-480=R 481=N 483=N 485=N 487=N 489-499=JN 500=N 502=R 504=N 506-513=N 514=N 516=N 518-520=MN 522=N 524-531=N 532-535=N 536-541=N 542=N 544=N 546-558=RN 559=N 561=N 563-569=JN 570=N 572=N 574-587=N 588=N 589=N 590-591=N 592=N 593=N 594=N 596=N 598-600=MN 602=N 604-606=MN 608=N 610-620=N 621=N 623=N 625-638=N 639=N 640=N 642=N 644=N 646=N 647=N 648=N 649=N 651=N 653=N 654=N 655=N 656=N 657=N 659=N 661-662=M 664-665=M 666=N 668-671=RJ
+ast-grep-practice/references/rule-yaml.md	6515	1=N 3=N 5=N 7=N 8=N 9=R 10=R 11=R 12=R 13=R 14=R 15=R 16=R 17=R 18=R 20=R 22=N 24=R 26-32=N 33=N 35=RJ 37=N 39=R 41=N 43=R 44=R 45=R 46=R 48=R 50=N 52=R 54-59=N 60=N 62=N 64=R 66=N 68=RJ 70=N 72=N 74-75=N 76=N 78=R 80=N 82-83=N 84=N 86=R 88=N 90-94=N 95=N 97=R 99=N 101=R 102=J 103=J 104=RJ 106=N 108=RJ 110=N 112=R 114-116=N 117=N 118-124=N 125=N 127=RJ 129=N 131=R 132=R 133=M 135=N 137-138=N 139=N 141=R 143=N 145=R
+ast-grep-practice/references/testing.md	4416	1=N 3=N 5=N 7=N 8=N 9=RM 10=RM 12=M 14=RJ 16=N 18=N 19-21=RM 22=N 23-24=N 25=N 26=N 27=N 29=R 31=N 33=R 35-37=N 38-46=N 47-51=N 52=N 54=R 56=N 58=R 59=R 60=R 62=J 64=N 66=N 68-69=R 70=N 72=R 74=N 76=R 77=RJ 78=J 80=R 82-83=R 84=N 86=N 88=J 89=M 90=RJ 92=N 94=M 95=RJ 96=RJ 98=N 100=M 101=M 102=MJ 103=J 104=M 106=N 108=R 109=R 110=RJ 111=J
+ast-grep-practice/scripts/check_snapshots.py	3099	-
+business-logic-extraction/SKILL.md	2384	1-3=J 4=N 6=N 8-10=J 12-15=RJ 17=N 19=J 21=J 22=J 23=J 24=J 25=J 26=J 27=J 29=J 31=J 32=J 33=J 34=J 35=J 37=N 39-41=JN 42-43=JN 45=N 47=J 48=J 49=J 50=J 51=J 52=J 53=J
+business-logic-extraction/agents/openai.yaml	225	1-4=N
+business-logic-extraction/references/placement.md	1036	1=N 3=N 5-6=J 7=J 8-9=J 10=J 11-12=J 14=JN 16-17=J 18=J 19-20=J 21-23=J
+business-logic-extraction/references/workflow.md	2515	1=N 3=J 4-5=J 6=J 7=J 8=J 9-12=J 13-14=J 15=J 16=J 17=J 18=J 19=J 20-21=J 22=J 23=J 24-25=J 26=J 27=J 28=M 29-30=J 31=J 32=J 33-34=J 36=N 38=J 40=M 41=M 42=M 43=M 44=M 45=M 46=M 48-49=J
+class-sweep/SKILL.md	1895	1-3=J 4=N 6=N 8-9=J 11=N 13-17=J 19-21=J 23=J 24=J 25=J 26=J 27=J 28-29=J 31-33=J 35-37=J 39=N 41-42=J
+claude-cloud-dispatch/SKILL.md	2431	1-3=J 4=N 6=N 8-11=J 13=N 15-18=RJN 19-21=JN 22=JN 23-24=JN 25-28=J 30=N 32-35=MJ 37=N 39-40=J 41-43=RJ 44-46=J 47-48=J
+claude-cloud-dispatch/references/brief.md	2628	1=N 3-6=J 8=N 10-11=J 12-13=R 14-16=J 17-25=RJN 26-29=J 30-31=J 33=N 35=J 37-38=N 40=N 41=N 42=N 44=N 45=N 46=N 48=N 49=N 50=N 52-53=N 54=N 56-57=J
+claude-cloud-dispatch/references/follow-up.md	1780	1=N 3=N 5-7=RJ 8-11=R 12-13=RJ 14-19=JN 21=N 23-24=J 25-28=MJ 29-31=RMJ 32-33=J
+claude-cloud-dispatch/references/preflight.md	3278	1=N 3-5=J 7=N 9-17=JN 18-21=RJ 22-23=RJ 24-25=RJ 26-28=RJ 30=N 32-34=RJ 35=M 36-38=RJ 40=N 42-46=RJ 47-49=RJ 50-52=RJ 54=N 56-58=J
+claude-cloud-dispatch/scripts/cloud_launch.py	9557	-
+codex-orchestration-core/SKILL.md	5576	1-3=JN 4=N 6=N 8-10=RJ 12=N 14-16=J 18-20=J 22-28=J 30-32=MJ 34-41=J 43-47=MJ 49-57=J 59-61=J 63-65=MJ 67-70=MJ 72-77=MJ 79=N 81-82=RJ 84=J 85=J 86=J 87=J 88=J 89=J 91-92=J 94=N 96-100=J 102=N 104-107=MJ
+codex-orchestrator-brief/SKILL.md	3611	1-3=JN 4=N 6=N 8-9=RJ 11-12=RJ 13-14=J 15-16=RJ 18-19=RJ 21=N 23-26=J 28=J 30=J 31=J 32=J 33=M 34=J 36-37=J 39=N 41-43=JN 45-48=J 50-51=J 53=N 55-58=J 60=N 62-64=JN 66=N 68=J 69=J 70=J 71=M 72=M 73=J 75-76=J 78=N 80-83=MJ
+codex-orchestrator-brief/evals/evals.json	4114	1-60=MJN
+codex-orchestrator-brief/references/orchestrator-prompt-template.md	2351	1=N 3-4=J 6=N 8-10=N 12-13=N 14=N 16-17=J 19=N 21-22=J 23=J 24-25=J 26=J 28=N 30=J 32-33=N 34=N 36=J 38=N 40=J 42=J 43=J 44=J 45=J 46=J 47=J 49-50=RJ 52=N 54=J 55=J 56=J 57=J 58=MJ 60-61=J 63=N 65-68=J 70=N 72-74=J
+codex-orchestrator-brief/references/refactor-instructions-template.md	1537	1=N 3-4=J 6=N 7=N 9-11=N 13=N 15=N 17=N 19-20=N 22=N 24=N 26=N 28=N 29=N 30=N 32=N 34=N 36=N 38=N 40=N 41=N 42=N 43=N 44=N 45=N 47=N 49=N 51=N 53=N 55=N 57=N 58=N 60-61=J
+codex-prompting/SKILL.md	2886	1-3=JN 4=N 6=N 8-10=J 12=N 14=J 15-16=RJ 17-18=J 19=RJ 20=RJ 22-23=RJ 25=N 27-32=JN 34=J 36=J 37=J 38=J 39=J 40=J 42-43=J 45=N 47-50=MJ 52-55=J 57=N 59=J 61=J 62=J 63=J 64=J 65=J 66=M 67=J 69=J
+codex-prompting/references/codex-harness.md	1503	1=N 3-4=M 6=N 8-9=RJ 10-11=R 12-13=J 14-16=J 18=N 20=J 21-22=J 23-24=J 25-26=J 28=N 30-32=MJ
+codex-prompting/references/prompt-design.md	2807	1=N 3-5=J 7=N 9=N 10=N 12=N 14-16=J 18-21=J 23=N 25=J 27-28=J 29-30=J 31=N 33-34=J 36=N 38-40=J 42-44=RJ 46=N 48-51=J 53-55=J 57=N 59-62=J 64=N 66-68=J
+codex-prompting/references/subagents-and-sessions.md	1864	1=N 3-4=N 6=N 8-10=J 12-14=J 16=N 18=J 20=J 21=J 22=J 23=J 24=J 25=J 27-29=RJ 31=N 33-37=RJ 39=N 41-44=RMJ 46-48=RJ
+codex-prompting/templates/agents-stanza.md	855	1=RJ 3=N 5=N 7=N 8=N 9=N 11=N 13=N 14=N 16=N 18=N 19-20=J 22=N 24=J 25=N
+codex-prompting/templates/codex-instruction.md	831	1=N 3=N 5=N 7=N 9=N 11=N 13=N 14=N 16=N 18=N 19=N 21=N 23-24=N 26-28=J
+codex-prompting/templates/codex-subagent.toml	766	1=RMN 2=RMN 4-11=N 13=JN 14=JN 15=N 16=N 17=N
+codex-prompting/templates/codex-system-prompt.md	618	1=N 3=N 5=N 7=N 9=N 11-12=N 14=N 16=N 18=N 20-21=N 23=N 25=N
+codex-tdd-orchestration/SKILL.md	3642	1-3=JN 4=N 6=N 8-10=RJ 12=N 14-16=J 18-20=J 22=J 24=J 25=J 26=J 27=J 28=J 30=N 32-33=J 34-36=MJ 37-38=J 39-40=J 41-42=MJ 43-45=MJ 47-48=RJ 50-51=J 53-54=J 56=N 58-61=J 63-65=J 67-68=J 70=N 72-75=MJ
+codex-tdd-orchestration/references/pitfalls.md	3251	1=N 3-5=J 7=N 9=R 11-13=MJ 15=N 17-18=R 20-21=J 23=N 25-26=R 28-30=J 32=N 34-35=R 37-39=MJ 41=N 43-44=R 46-49=J 51=N 53-54=R 56-58=MJ 60=N 62=R 64-66=MJ 68=N 70-71=R 73-74=J 76=N 78-80=J
+codex-tdd-orchestration/references/prompts.md	2452	1=N 3-4=J 6=N 8-10=N 12-13=N 15-16=N 18=N 19=N 20=N 22-23=N 25=N 26=N 28-32=MJ 34-35=N 36=N 38=J 40=N 42-43=N 45=N 46=N 47=N 48=N 50-52=J 54-56=N 57=N 59=N 61-63=N 65=N 66=N 67=N 69-70=N 72-74=MJ 76-77=N 78=N 80=N 82=J 83=M 84=J 85=J 86=J 87=J
+codex-tdd-orchestration/references/workflow.md	3919	1=N 3-4=J 6=N 8=J 10=J 11-12=J 13=J 14=J 16-17=J 19=N 21=J 23=M 24=M 25=J 26=J 27-28=J 30-31=J 33=N 35=N 37-38=J 40-42=MJ 44=N 46-47=MJ 49-50=J 52=N 54-57=MJ 59=N 61-65=RN 67=J 69-71=MJ 72-75=M 76-77=J 79-80=RJ 82=N 84=J 86=M 87=J 88=MJ 89=J 90=M 92-94=MJ 96=N 98-101=MJ
+codex-tdd-orchestration/scripts/worktree-setup.sh	1970	-
+codex-tdd-orchestration/scripts/worktree-teardown.sh	994	-
+devenv-init/SKILL.md	3125	1-4=RJ 5=N 7=N 9=R 11=N 13=J 14=J 15=J 17=N 19=N 20=N 21=R 22=R 23=R 24=R 25=R 26=R 27=R 28=R 29=R 30=R 31=R 32=R 33=R 34=R 36=N 38=RM 39=R 40=R 41=R 42=R 43=R 44=M 45=R 47=RJ 49=N 51=N 52=N 54=N 56-57=M 58=R 59=J
+devenv-init/references/options-matrix.md	1138	1=N 3=R 5=N 6=N 7=R 8=R 9=R 10=R 11=R 12=R 13=R 14=R 15=R 16=R 18=N 20=N 21=N 22=R 23=R 24=R 25=R
+devenv-init/references/python.md	3159	1=N 3=R 5=N 7=N 8=N 9=R 10=R 11=R 12=R 13=R 14=R 16=N 18-19=N 21-22=N 23=N 25=M 27-30=M 31=N 33=N 35=R 37=N 39=R 40=R 41=R 42=R 44=N 46=R 47=R 48=R 50=N 52=R 54=N 56=R 58=N 60=R 62-63=R 64=N 66=RJ 68=N 70=N 72=R 73=R 74=R 75=RJ 76=R 78=N 80=R 81=R 82=R 83=RJ 85=N 87=R 88=R 89=R 91=N 93=J 95-98=N 99=N
+devenv-init/scripts/scaffold.sh	6150	-
+diagnosing-bugs/LICENSE.txt	1068	-
+diagnosing-bugs/SKILL.md	1367	1-8=RN 9=N 11=N 13-14=J 16=N 18-21=RJ 23-25=J 27=N 29-31=J 33-35=MJ
+diagnosing-bugs/UPSTREAM.md	689	1=N 3=N 5=RN 7=R
+diagnosing-bugs/agents/openai.yaml	103	1-3=R
+diagnosing-bugs/references/diagnosis.md	10198	1=N 3=J 5=J 7=N 9=J 11=J 13=N 15=J 17=J 19=N 21=N 22=N 23=N 24=N 25=N 26=N 27=N 28=N 29=N 30=J 32=J 34=N 36=J 38=J 39=J 40=J 42=N 44=N 46-48=J 50-52=J 54-56=MJ 58-59=J 61=N 63-67=J 69-70=J 72=N 74=J 76=N 78=J 80=N 82=MJ 84=MJ 85=M 86=J 87=J 89=J 91=N 93=M 95=N 97=J 98=MJ 99=J 101=N 103=MJ 105=J 107=M 109=M 111=N 113=J 115=J 117=N 119=J 121=J 123=N 125=J 127=N 129=J 130=J 131=J 133=MJ 135-138=MJ 140-141=J 143=J 145=N 147=J 149=J 151=J 153=N 155=J 156=M 157=J 158=M 159=M 161=N 163=N 165=M 166=MJ 167=M 168=J 169=J
+diagnosing-bugs/scripts/hitl-loop.template.sh	1316	-
+django/SKILL.md	2601	1-3=RJ 4=N 6=N 8-10=J 12-15=MJ 17=N 19=J 20-21=J 22=J 23=J 24-26=J 27=J 28=J 29-30=J 31=J 32=J 33-35=M 36-37=J 39=N 41-43=J 44-48=J 49-50=J
+django/agents/openai.yaml	215	1-4=R
+django/references/business-logic-extraction.md	10151	1=N 3-5=J 7-9=J 11=N 13=J 15-16=N 17-18=N 19-21=N 22-23=N 25-26=J 28=N 30=J 32=N 33=N 34=J 35=J 36=J 37=J 38=J 39=J 40=J 41=J 43-45=J 47=N 49-50=J 51-52=J 53-55=J 56-57=J 58-60=J 61-62=J 64=N 66=N 68-77=N 78=N 80-82=J 83-84=RJ 86=N 88-92=N 94-103=N 104=N 106=J 107-108=J 109-112=JN 114=N 116-117=R 119-122=N 123=N 125-126=R 128-131=RM 133-136=RJ 138-139=MJ 141-143=MJ 145=N 147=J 149-150=M 151-153=MJ 154-156=MJ 157=M 158-160=MJ 162=N 164-166=J 167-171=J 172-175=MJ 176-178=RJ 179-180=RJ 182=N 184-185=N 187-188=N 189-190=N 191-192=N 193-194=N 195=N 196-198=N 199-201=MJN
+django/references/orm-queryset-extraction.md	7521	1=N 3-4=J 6=N 8-9=J 11=N 13-15=J 16-17=J 18-19=J 21=N 23=J 24=J 25-26=J 27=J 29=N 31=J 33=J 34=J 35-36=J 37-38=J 39=J 40=J 42=J 44=J 45=J 46=J 47=J 48-49=J 50=J 51=J 53-54=J 56=N 58-59=J 61-62=N 64=N 67-69=N 71-72=N 74-75=N 77-78=N 81-84=N 86=N 87=N 89=J 91-97=N 98=N 100=N 102-103=J 104-105=J 106-107=J 108-109=J 111=N 113=M 115-117=M 118=N 120=J 121=J 122=J 123=J 124=J 125=J 126=J 128=J 129=J 130=J 131=J 133=J 134-135=MJ 136-137=J 139=J 140=J 141-142=J 143-144=J 146=J 147=J 148=J 149-150=J 152=N 153=M 154-155=M 156-157=J 159=N 161=J 162-163=J 164-167=RJ 168-170=RJ 172=N 174=J 176=M 177=M 178=M 179=MJ 180-181=M 182=MJ 183=M 185-186=J 188=N 190=J 191=J 192=J 193-195=J 196=MJ 197-198=M
+docs/research/2026-10-09-natural-japanese.md	17862	1=N 3-6=RJ 8-9=N 11=N 13=N 14=N 15=RJ 16=RJ 17=RJ 18=RJ 20-24=RJ 26=N 28=N 29=N 30=RJ 31=RJ 32=RJ 34-35=RJ 37=JN 39=N 41=N 43=RJ 44=JN 45=JN 46=JN 47=J 49=N 51-52=J 54=N 55=N 56=RJ 57=RJ 58=RJ 59=RJ 60=RJ 62=R
+docs/skills-catalog.html	22672	1-8=R 9=R 10=R 11=R 12-13=R 14-86=R 88-101=R 103-115=RMJ 117-167=R 169-205=R 207-237=R 239-242=R 244-250=R 252-256=R 258-261=R 263-304=R
+docs/skills-workflows.html	19521	1-8=R 9=R 10=R 11=R 12-13=R 14-104=RN 106=R 108-110=RJN 112-115=RJ 117-150=RJN 152-157=RJ 159-175=RJN 177-179=RJN 181-200=RJ 202-207=JN 209-210=J 212-218=RJN 220-235=RN 237-241=RN 243-328=RMJN
+exec-plan-migration/SKILL.md	4162	1-3=RJ 4=N 6=N 8-12=RMJ 14-16=RJ 18=N 20-23=RJ 25-27=RJ 29-30=N 31=N 33-39=RJ 41=N 43-49=J 50-57=MJ 58-59=J 60=J 61-62=J 63=J 65-67=J 68-69=R 70-73=MJ 75=N 77-80=J
+exec-plan-migration/references/lifecycle.md	9129	1=N 3-5=J 7=N 9-13=J 15-19=J 21=J 23=N 24=N 25=J 26=J 27=J 28=J 29=J 31-34=J 36=N 38-40=J 42=RN 44=N 45=N 46=RMN 47=RMN 48=RMN 49=RMN 50=RMN 51=RMN 53-57=RJ 59-63=RMJ 65-69=RJ 71-72=N 73=N 75-78=J 80=N 82=J 84-86=J 87-90=M 91-93=J 94-98=J 99-101=J 103-104=J 106=N 108-111=J 113-117=J 118-122=J 123-128=J 129-134=J 135-141=J 143-145=J
+exec-plan-migration/scripts/migrate_plans.py	5175	-
+go/SKILL.md	1052	1-5=RJN 6=N 8=N 10-13=RJ 15-18=J 20-23=J
+go/agents/openai.yaml	43	1-2=R
+go/references/handoff.md	1324	1=N 3=J 5-9=RJ 10-15=RJ 16-22=RJ
+markdown-lint-setup/SKILL.md	2532	1-3=RJ 4=N 6=N 8-9=J 11=N 13-14=RM 15=RM 16-18=J 19-20=J 22=N 24-25=J 26-27=J 28-30=J 31-32=J 33-34=M 36=N 38-39=RM 40-41=J 42-44=RJ 45=J 46-47=J 49=N 51-53=MJ
+markdown-lint-setup/references/configuration.md	3129	1=N 3-4=J 6=N 8=N 10-14=N 15=N 17=J 19=N 21-35=N 36=N 38=J 40=N 42-47=N 48=N 50-51=J 53=N 55-56=J 58-74=N 75=N 77-80=J 82=N 84-93=N 94=N 96-97=J 99=N 101-104=RJ 106-113=MJ 115=J 117=J 118=J 119=M 120=J
+natural-japanese/SKILL.md	3192	1-3=J 4=N 6=N 8-9=J 11=N 13-19=J 21-23=J 25=N 27-29=J 30-32=J 33-35=RJ 36=J 38=N 40-42=J 44-46=J
+natural-japanese/references/replies.md	4328	1=N 3-4=J 6=N 8=J 10=N 11=N 12=N 13=N 14=N 15=N 16=N 17=N 18=N 19=N 20=N 21=N 22=N 23=N 25-27=J 29-31=J 33-35=J 37=N 39-40=J 42=N 43=N 45=N 47-48=J 49-50=J 51=J 53=N 54=N 56=N 58-59=J 60-61=J 62-63=J 64-65=J 66-67=J 68=J
+natural-japanese/references/scanning.md	4168	1=N 3-5=RJ 7=N 9-10=RN 12-16=N 17=N 19-20=RJ 22-26=RJ 28=N 30-32=R 34-37=RJ 39-46=RJ 48=N 50=M 52-53=N 54=N 56-58=RJ 60=N 62-65=RMJ 67-70=RJ
+natural-japanese/references/word-choice.json	37477	-
+natural-japanese/scripts/check_japanese.py	7424	-
+natural-japanese/scripts/deck_lint.py	5229	-
+natural-japanese/scripts/post_check.py	4248	-
+orca-row-classify/SKILL.md	9419	1-9=RN 10=N 12=N 14-18=RJ 20=N 22-23=RJ 24-27=R 28-29=R 30-35=R 36-38=R 39-42=R 43=R 44-45=R 46-48=MJ 50=N 52-75=RJ 76-81=MJ 82-88=RJ 89-93=J 94-96=J 97-98=J 99-102=RJ 103-106=J 107-114=J 115-120=J 121-124=J 126-127=J 128-131=M 133=N 135=R 137-144=N 145=N 147-154=MJ
+orca-session-triage/SKILL.md	26099	1-5=RJ 6-7=R 8-10=RM 11-12=R 13-15=RM 16=R 17-18=RM 19=N 21=N 23-25=J 27-28=J 29=J 31=N 33-233=RMJ 234-271=RMJ 272-276=RM 277-285=RMJ 286-301=RMJ 302-309=RJ 310-311=R 312=R 313=R 314=R 315-317=R 318-320=R 322=N 324-332=M 334=N 336-339=RJ 340-342=J 343=MJ 344=J 345=J 346-347=J 348-351=J 352-355=J 356-357=J 358-359=J 360=J 361-363=J 365=N 367=J
+orca-session-triage/references/answer-page.md	1607	1=N 3-4=J 6-9=J 10-11=J 12-14=RJ 15-17=J 18-21=RJ 22-25=RJ 26-27=J
+orca-session-triage/references/cleanup.md	27364	1=N 3-5=MJ 7-79=RMJ 81-82=MJ 84-86=RMJ 88=J 90-107=RJ 108-112=RJ 113-128=RMJ 129-133=R 134-138=RMJ 139-148=RJ 150-173=RMJ 174-224=RJ 225-228=R 229-244=RJ 245-254=RJ 255-259=RM 260-262=RJ 263-265=RJ 266-275=RMJ 276-279=RJ 281-283=MJ 285=N 287-298=RJ 300-309=RMJ 311-327=RMJ 328=M 330-331=R 333=N 335-346=RJ 348-351=J 352-353=J 354-361=RJ 362-364=RJ 366-377=RMJ
+orca-session-triage/references/delivery.md	7616	1=N 3=N 5-9=J 11-13=J 15=J 16-17=J 19-25=RJ 27=N 29-30=J 31-34=RJ 35-50=RJ 51-56=J 57-60=RJ 61-63=RMJ 64-70=RJ 71-75=MJ 76-77=J 78-81=J 82-90=RJ 91-95=RMJ 96-100=RMJ 101-104=J 105-116=RMJ 117-119=J
+orca-session-triage/references/hourly-prompt.md	719	1=J 3=J
+orca-session-triage/references/hourly-state.md	26181	1=N 3-9=RJ 11-23=R 25-33=RJ 35=N 36=N 37=RM 38=RMJ 39=RMJ 40=RMJ 41=RJ 42=RMJ 43=RJ 45-50=R 52-57=R 59-67=R 69=N 71-76=RJ 78-80=R 81-83=R 84-86=R 88-89=R 91=N 93=R 94-104=RJ 106-114=RJ 116-119=R 120-126=R 128-139=RMJ 141-142=RJ 143-145=RJ 147=N 149-182=RMJ 184-192=RMJ 193-194=RJ 195-199=RJ 200-203=RJ 204-208=RJ 209-212=R 214-218=RJ 220-224=RJ 226-231=RJ 233-236=RJ 238-240=RJ 242-283=RMJ 285=N 287-297=RJ 299-303=RJ
+orca-session-triage/references/hourly.md	53255	1=N 3-135=RMJ 137-188=RMJ 190-197=R 199-218=RMJ 220=N 222-254=RM 256-259=R 261-292=RMJ 294-308=RMJ 310-314=RMJ 316-325=RMJ 327-335=RMJ 337-339=RJ 341-344=RJ 346-350=MJ 352-356=R 358-369=MJ 370-411=RJ 413-417=R 419-455=RMJ 457-532=RMJ 534-541=RMJ 543-549=RJ 550-552=J 553-555=J 556-572=RMJ 573-580=RMJ 581-584=RJ 585=J 586-588=R 589-594=RMJ 596-599=RM 601=N 603=M 605-611=J 613=N 615-618=J 620=N 622-629=R 631-632=J 634-637=RJ 638-640=RJ 641-643=RMJ 644-646=MJ 648-656=RMJ 658-668=RMJ 670=N 672-674=MJ 675-679=MJ 680-682=J 683-686=J 687-689=J 691-697=J 699-702=RM 704-708=RJ 710=N 712-717=RJ 719-723=N 724=N 726-728=RJ 730-733=RJ 734-738=RMJ 739-743=R 744-750=RJ 752=N 754-762=RMJ 764-769=RM
+orca-session-triage/references/next-step.md	7395	1=N 3-5=RJ 7=J 9=N 10=N 11=J 12=J 13=J 14=J 15=J 16=RJ 17=J 18=RJ 19=J 20=RMJ 21=RJ 22=R 23=R 24=RJ 25=J 26=RJ 27=MJ 28=J 29=J 30=RJ 31=J 33-36=MJ 37-38=J 39-43=RMJ 44-45=J 46-48=J 49=RJ 50-51=RJ 53=N 55-57=RJ 59-60=R 62=N 63=N 64=RJ 65=RJ 66=RJ 68-72=RJ 73=RJ 75-86=RJ
+orca-session-triage/references/observed-triage-facts.md	4023	1=N 3=N 5=RN 6=RJ 7=RN 8=RN 9=RN 10=RN 11=J 12=J 13=RN 14=J 15=J 16=RM 17=RN
+orca-session-triage/references/retro.md	11573	1=N 3=N 5-10=RJ 12=N 14-22=RJ 24-31=RJ 33-37=RJ 39-43=RJ 45=N 47-54=RJ 56-62=R 63=R 64-69=RJ 70-72=RJ 73=R 74-79=RJ 80-84=M 86-87=R 89=N 91-96=RJ 98-112=RJ 114-121=R 123-128=R 130=N 132-133=R 135-138=R 139-141=R 142-143=R 145=N 147-153=RJ 155-159=R 161=N 163-180=RJ 182-184=RJ 186-189=RJ 191-192=N 193=R 194=R 195=R 196=R 197=R 199-202=JN
+orca-session-triage/scripts/answer_evidence.py	22788	-
+orca-session-triage/scripts/answer_sync.py	20466	-
+orca-session-triage/scripts/ask_state.py	10542	-
+orca-session-triage/scripts/bash_timeout.py	2695	-
+orca-session-triage/scripts/cleanup_hourly_tabs.py	23465	-
+orca-session-triage/scripts/close_tabs.py	19423	-
+orca-session-triage/scripts/codex_inputs.py	7283	-
+orca-session-triage/scripts/codex_retro.py	6661	-
+orca-session-triage/scripts/commitment_store.py	3487	-
+orca-session-triage/scripts/handoff.py	70136	-
+orca-session-triage/scripts/hourly_read.py	40188	-
+orca-session-triage/scripts/hourly_runs.py	17654	-
+orca-session-triage/scripts/hourly_runtime.py	10210	-
+orca-session-triage/scripts/hourly_shells.py	3743	-
+orca-session-triage/scripts/hourly_state.py	175316	-
+orca-session-triage/scripts/inbox_alert.py	8314	-
+orca-session-triage/scripts/inbox_read.py	86028	-
+orca-session-triage/scripts/inbox_watch_service.py	9154	-
+orca-session-triage/scripts/issue-schedule.py	6853	-
+orca-session-triage/scripts/json_output.py	933	-
+orca-session-triage/scripts/lane_input.py	17388	-
+orca-session-triage/scripts/lead_compact.py	4427	-
+orca-session-triage/scripts/lead_decisions.py	51087	-
+orca-session-triage/scripts/merged_pr_head.py	2373	-
+orca-session-triage/scripts/orca_agent_status.py	1361	-
+orca-session-triage/scripts/precheck.py	4952	-
+orca-session-triage/scripts/retro.py	84077	-
+orca-session-triage/scripts/retro_evidence.py	5563	-
+orca-session-triage/scripts/retro_ledger.py	2695	-
+orca-session-triage/scripts/retro_service.py	3965	-
+orca-session-triage/scripts/retro_sources.py	13317	-
+orca-session-triage/scripts/rm_check.py	175415	-
+orca-session-triage/scripts/scan_sessions.py	278713	-
+orca-session-triage/scripts/stall_watch.py	67579	-
+orca-session-triage/scripts/stop_check.py	59907	-
+orca-session-triage/scripts/timeline.py	31697	-
+orca-session-triage/scripts/triage_providers.py	10721	-
+orca-session-triage/scripts/triage_roles.py	1575	-
+orca-session-triage/scripts/worktree_notes.py	1673	-
+plan-exec/SKILL.md	3506	1-3=JN 4=N 6=N 8-10=J 12-13=J 15=N 17-18=J 20-21=MJ 22=N 24=J 26=N 27=N 28=N 29=N 30=N 31=N 32=N 33=N 35-36=MJ 38=N 40-44=J 46=N 48-49=J 50-51=M 52=J 53-54=J 55=J 56=J 58-60=J 62=N 64-65=J 67=J 68=J 69-70=J 71=J 73=J 75-77=J 79-81=J 82=J 84-85=R
+pr/CREDITS.md	604	1=N 3=RN
+pr/LICENSE.txt	1068	-
+pr/SKILL.md	2518	1-8=JN 9=N 11=N 13-14=J 16=N 18-19=R 21-22=RJ 23-25=RJ 26-28=RJ 30=RJ 32-33=RJ 35=N 37-40=RJ 42=N 44-47=RM 49=N 51=M 52-53=MJ 54-55=MJ 56=J
+pr/UPSTREAM.md	1053	1=N 3=N 5=N 7=RJ
+pr/agents/openai.yaml	93	1-3=R
+pr/assets/review-first.md	814	1=N 3=N 5=N 7=N 9=N 11=N 13=N 15=N 17=N 19=N
+pr/assets/show-me.md	321	1=N 3=N 5=N 7=N 8=N 10=N 12=N 14=N 16=N 18=N
+pr/references/review-first.md	2437	1=N 3-6=RJN 8-9=RMJ 11=N 13-15=J 16-18=J 19-22=J 23-25=J 26-28=J 30=N 32-34=J 36=N 38-39=J
+pr/references/screenshots.md	2943	1=N 3-4=J 6=N 8=J 9=J 10-12=RJ 14-15=J 17=N 18=N 20=N 22-23=N 25=N 27-28=N 29=N 31-33=J 35=N 37=J 38-40=J 41-43=RJ 44=J 45-46=RMJ 48=N 50-52=MJ 54-55=N 56=N 57=N 58=N 60-63=RJ 65-66=M
+pr/references/show-me.md	4099	1=N 3-4=RJ 6=J 8=N 9=N 11=N 13=N 15=N 16=N 18=N 20=N 22=N 24=N 26=N 27=N 29=N 31=J 33=N 35=J 37=J 39-44=N 45=N 47=J 49-54=N 55=N 57=J 59-63=N 64=N 66=J 68-72=N 73=N 75=J 77-84=N 85=N 87=J 89=N 91-97=N 98=N 100=N 102-106=N 107-110=N 111=N 113=N 115-120=N 121-123=N 124=N 126=N 128-129=N 130-134=N 135=N 137=J 139-143=N 144=N 146=N 148=J 150=J 152=N 154=J 156=J 158=J 160=N 162=J 164=JN
+pr/scripts/pr_template.py	17989	-
+real-browser-verify/SKILL.md	3919	1-3=JN 4=N 6=N 8-10=J 12=N 14-18=RJ 20=N 22=N 23-25=M 26-28=M 29-30=M 32=N 33-35=J 36=RN 38=N 39-41=J 42=J 43-46=J 47-48=J 49-50=J 51-54=J 56=N 57-59=J 60-61=M 62=M 63-64=J 66=N 67=M 68=M 70=N 72-74=J
+real-browser-verify/references/desktop-app.md	2649	1=N 3-7=R 9=N 11-13=RJ 14-15=J 16-17=R 19-20=N 21=N 23=R 24=R 25=R 26=R 27-28=R 29=R 30-31=R 32=R 34-36=J 38=N 40-41=RJ 42=R 43=RJ 44-45=RJ
+real-browser-verify/scripts/desktop/drive.m	9277	-
+real-browser-verify/scripts/desktop/noactivate.m	1426	-
+real-browser-verify/scripts/desktop/send.m	585	-
+real-browser-verify/scripts/desktop_app.py	13103	-
+repo-local-git-hooks/SKILL.md	1267	1-3=J 4=N 6=N 8=RJ 10=N 12-14=RM 15-17=RJ 19=N 21-22=M 24=N 26-28=J
+repo-local-git-hooks/agents/openai.yaml	258	1-4=R
+repo-local-git-hooks/references/fix.md	2710	1=N 3=N 5=R 7-8=N 9=N 11=R 13-16=N 17=N 19=N 21=M 22=RJ 23=RJ 25=N 27=J 29-31=N 32=N 34=J 36-40=N 41=N 43=RJ 45=N 47=M 48=M 49=J 50=M 51=M 53-55=N 56=N 58=M 60=N 62=M 64-66=N 68-70=N 71=N 73=MJ
+repo-local-git-hooks/scripts/audit_git_hooks.sh	3660	-
+review-response/SKILL.md	3086	1-3=J 4=N 6=N 8=N 10-11=J 12=J 14=N 16-17=RJ 18-19=R 20-25=RJ 26-29=R 30-34=RMJ 35-36=J 37-38=J 40=N 42-46=J 47-49=J 50-51=J 53=N 55-56=MJ 57-58=J 59-60=M
+review-response/references/shared-prs.md	1038	1=N 3-4=J 6-8=J 9-11=RMJ 12-13=J 14-15=MJ 16-18=J
+review-response/references/triage.md	1814	1=N 3=J 5=N 7-11=J 13=N 15=N 16=N 17=J 18=J 19=J 20=J 21=J 22=J 24-26=J 28=N 30-31=J 32-33=J 34=J 35-36=J
+review-response/scripts/asana_tasks.py	8536	-
+review-response/scripts/render_status.py	7905	-
+review-response/scripts/watch_checks.py	7386	-
+review-response/scripts/watch_prs.py	22553	-
+ruff.toml	57	-
+ship/SKILL.md	2843	1-3=J 4=N 6=N 8-11=J 13=N 15-17=J 18-22=MJ 23-28=MJ 29-32=J 33-34=J 35-39=MJ 40-41=J 43=N 45-49=J 51-52=J
+ship/references/pre-commit-review.md	1318	1=N 3-6=RJ 8-9=J 10-15=RMJ 16-18=RJ 20-21=J
+ship/references/review-completion.md	1707	1=N 3-5=RMJ 7-8=R 9-11=R 13-14=J 15=J 16-21=RMJ 22-23=J 25-29=RMJ
+tests/test_adoption_submit_scripts.py	6013	-
+tests/test_adoption_triage_scripts.py	41573	-
+tests/test_ast_grep_snapshots.py	3161	-
+tests/test_check_plans.py	4358	-
+tests/test_claude_cloud_dispatch_scripts.py	11225	-
+tests/test_codex_retro_scripts.py	3951	-
+tests/test_deck_lint_scripts.py	3611	-
+tests/test_devenv_init_scripts.py	2284	-
+tests/test_hourly_shells_scripts.py	4434	-
+tests/test_issue_schedule_scripts.py	4523	-
+tests/test_migrate_plans.py	7405	-
+tests/test_natural_japanese_scripts.py	14944	-
+tests/test_orca_ask_state_scripts.py	102397	-
+tests/test_orca_session_close_tabs_scripts.py	18619	-
+tests/test_orca_session_handoff_scripts.py	46203	-
+tests/test_orca_session_lead_decisions_scripts.py	24090	-
+tests/test_orca_session_retro_scripts.py	66404	-
+tests/test_orca_session_stall_watch_scripts.py	52132	-
+tests/test_orca_session_timeline_scripts.py	20656	-
+tests/test_orca_session_triage_providers_scripts.py	33512	-
+tests/test_orca_session_triage_scripts.py	975277	-
+tests/test_post_check_scripts.py	2258	-
+tests/test_pr_scripts.py	15803	-
+tests/test_real_browser_verify_scripts.py	4093	-
+tests/test_retro_sources_scripts.py	13769	-
+tests/test_review_response_scripts.py	84449	-
+tests/test_skill_entry_scripts.py	3114	-
+tests/test_skill_frontmatter.py	2112	-
+tests/test_yomiyasu_scripts.py	4174	-
+ty.toml	84	-
+worker-contract/SKILL.md	1991	1-3=J 4=N 6=N 8=J 10=N 12-13=N 15=J 16=N 18=N 19-21=J 22=J 23-24=J 26=N 27-28=J 29-30=J 32-33=M 35-40=N 41=N 43=N 45=J 46-47=M 48=J 49-50=J 51=J
+yomiyasu/LICENSE	1064	-
+yomiyasu/SKILL.md	40886	1-7=RJ 8=N 10=N 12=J 14=N 15=J 16=J 17=J 19=N 21-22=J 23=J 24=J 25=J 26=J 28=J 30-31=J 33-34=J 36-39=J 41-42=J 44-46=J 48-49=J 51-52=J 54-56=J 58=J 60-61=J 63-64=J 66=J 68-69=J 71-73=J 75-77=J 79=J 81-85=J 87=N 89=N 90=RJ 91=RJ 92=J 93=J 94=RJ 96=N 97=RMJ 98=J 99=J 100=J 102-103=RJ 105-106=RMJ 108-109=N 110=N 112=RMJ 114-120=N 121=N 123=M 125=N 126=J 127=J 128=M 130-131=RMJ 133-134=N 135=N 137=RM 139=N 141=J 143=N 144=N 146=N 148=N 150=N 151=N 152=N 154=N 155=N 157=N 158=N 160-161=N 163=N 164=N 165=N 166=N 167=R 168=R 169=R 170=RM 171=N 173=RJ 175=M 176=MJ
+yomiyasu/UNICODE-LICENSE.txt	1995	-
+yomiyasu/assets/algo-artis.png	29045	-
+yomiyasu/references/audience.md	23345	1=N 3=RJ 5=N 7=N 8=N 9=J 10=J 11=J 12=J 13=J 14=J 15=J 16=J 17=J 18=J 19=J 20=J 21=J 23=J 24=J 25=J 26=J 28=N 30=J 31=J 32=J 33=J 35=N 37=J 38=J 39=J 40=J 42=N 44=J 45=J 46=J 48=J 50-53=N 54=N 56=J 57=J 58=J 59=J 61=N 63=RJ 64=RJ 65=J 67=N 69=N 70=N 71=J 72=J 73=J 74=J 75=J 76=J 78=J 80=N 82=N 83=N 84=J 85=J 86=J 88=J 89=J 91=N 93=N 94=N 95=J 96=J 97=J 98=J 99=J 100=J 102=J 104=J 105=J 106=J 107=J 109=J 111=N 113=J 114=J 115=J 117=N 119=J 120=J 121=J 122=J 123=J 124=J 126=N 128=J 129=J 130=R 131=J 133=N 135=J 136=RM 137=RJ 138=J 139=RMJ 141=N 143=RJ 145=N 146=N 147=RJ 148=R 149=RJ 150=R 151=RJ 152=RJ 153=RJ 154=RJ 155=RJ 156=RJ 157=RJ 158=RJ 159=RJ 161=R 162=R 163=R 164=R 165=R 167=N 169=N 170=N 171=N 172=N
+yomiyasu/references/calques.md	14224	1=N 3=RJ 5=N 7=J 8=J 9=J 10=J 11=J 13=N 15=J 16=J 18=J 20=N 22=RJ 23=J 24=RJ 25=RJ 26=RJ 27=RJ 28=RJ 30=N 32=J 33=J 34=J 35=J 36=J 37=J 38=J 39=J 40=J 41=J 42=J 44=N 46=R 48=N 49=N 50=N 51=N 52=N 53=N 54=N 55=N 56=N 57=N 58=N 59=N 60=N 61=N 62=N 63=N 64=N 65=N
+yomiyasu/references/doc-types/article.md	1338	1=N 3-4=RN 6=N 8=J 9=J 10=J 12=N 14=RJ 15=J 17=N 19=J 20=J 22=N 24=N 25=N 26=N 27=N
+yomiyasu/references/doc-types/essay.md	4954	1=N 3-4=RN 6=N 8=J 9=J 11=N 13=J 14=J 15=J 16=J 17=J 18=J 20=N 22=J 23=RJ 24=J 25=J 26=J 27=J 28=RJ 30=N 32=N 33=N 34=N 35=N 36=N 37=N 38=N
+yomiyasu/references/doc-types/formal.md	2933	1=N 3-4=RN 6=N 8=J 9=J 10=J 11=RJ 13=N 15=J 16=J 17=J 19=N 21=J 22=J 23=J 24=J 25=J 27=N 29=N 30=N 31=N 32=N 33=N
+yomiyasu/references/doc-types/incident.md	1841	1=N 3-4=RN 6=N 8=J 9=RJ 10=J 11=J 13=N 15=J 16=J 17=J 19=N 21=J 22=J 24=N 26=N 27=N 28=N 29=N
+yomiyasu/references/doc-types/mail.md	6344	1=N 3-4=RN 6=N 8=J 10=RJ 11=J 12=J 13=J 14=RJ 15=RJ 17=N 19=J 20=J 21=J 22=J 23=J 25=N 27=J 28=J 29=R 30=RMJ 31=RMJ 32=RJ 33=J 35=N 37=N 38=N 39=N 40=N 41=N 42=N 43=N
+yomiyasu/references/doc-types/manual.md	1619	1=N 3-4=RN 6=N 8=J 9=J 10=J 11=J 12=J 14=N 16=J 17=J 18=J 20=N 22=J 23=J 25=N 27=N 28=N 29=N 30=N
+yomiyasu/references/doc-types/minutes.md	1356	1=N 3-4=RN 6=N 8=J 9=J 10=J 11=J 13=N 15=J 16=J 18=N 20=J 21=J 23=N 25=N 26=N 27=N 28=N
+yomiyasu/references/doc-types/paper.md	5838	1=N 3-4=RN 6=N 8=J 10=J 11=J 12=J 13=J 14=J 15=J 16=RJ 18=N 20=J 21=J 22=J 23=J 24=J 26=N 28=J 29=J 30=R 31=RJ 32=RMJ 33=R 34=J 36=N 38=N 39=N 40=N 41=N 42=N 43=N 44=N 45=N
+yomiyasu/references/doc-types/pr.md	1736	1=N 3-4=RN 6=N 8=J 9=J 10=J 11=J 13=N 15=J 16=J 17=RMJ 19=N 21=J 22=J 24=N 26=N 27=N 28=N 29=N
+yomiyasu/references/doc-types/promo.md	6197	1=N 3-4=RN 6=N 8=J 10=J 11=RJ 12=J 13=J 14=RJ 15=J 16=J 17=J 18=J 20=N 22=J 24=J 25=J 26=J 28=N 30=J 31=J 32=J 33=J 35=N 37=N 38=N 39=N 40=N 41=N 42=N 43=N 44=N 45=N 46=N 47=N
+yomiyasu/references/doc-types/proposal.md	1408	1=N 3-4=RN 6=N 8=J 9=J 10=J 12=N 14=J 15=J 16=J 18=N 20=J 21=J 23=N 25=N 26=N 27=N 28=N
+yomiyasu/references/doc-types/script.md	3864	1=N 3-4=RN 6=N 8=J 10=J 11=J 12=J 13=RJ 14=J 16=N 18=RMJ 19=J 20=J 21=J 23=N 25=J 26=J 27=J 28=J 29=J 31=N 33=N 34=N 35=N 36=N 37=N 38=N 39=N 40=N
+yomiyasu/references/doc-types/slides.md	4606	1=N 3-4=RN 6=N 8=J 9=J 10=RJ 11=J 12=J 14=N 16=J 17=J 18=J 19=RMJ 20=RMJ 21=J 23=N 25=J 26=J 27=J 28=J 30=N 32=N 33=N 34=N 35=N 36=N 37=N 38=N 39=N 40=N 41=N
+yomiyasu/references/domains/business.md	9007	1=N 3-4=J 6=N 8=N 10=J 11=N 12=J 13-15=J 17=N 18=N 19=N 20=N 21=N 22=N 24=N 26=N 28-30=J 32-34=J 36-37=J 39=J 41-43=J 45=N 47=N 49-53=J
+yomiyasu/references/domains/essay.md	4732	1=N 3-4=J 6=N 8=N 10=J 12=N 13=N 14=N 16=N 18=N 20-21=J 23-25=J 27=J 29=J 31=N 33=N 35-39=J
+yomiyasu/references/domains/tech.md	7532	1=N 3-4=JN 6=N 8=N 10-13=MJ 15-16=J 18=N 20=N 22=J 24=J 26=N 27=N 28=N 29=N 30=N 31=N 33=J 35=N 37=N 39-44=J
+yomiyasu/references/fact-recovery-details.md	18765	1=N 3=RN 5=N 7=J 9=J 10=J 11=J 12=J 13=J 14=J 15=J 16=J 17=J 19=N 21=N 23=N 24=N 25=N 26=N 28=N 30=N 32-33=N 34-35=N 36=N 38=J 40=N 42=N 43=N 44=N 45=N 46=N 47=N 48=N 49=N 51=N 53=N 55-56=N 57=N 59=RMJ 61=N 63=N 65=N 66=N 67=J 68=J 69=J 70=J 71=J 72=J 74=J 75=J 77=N 79=N 80=N 81=J 82=J 83=J 84=J 85=J 86=J 87=J 89=J 90=J 92=J 94=JN 95=JN 96=JN 97=JN 98=JN 99=J 101=JN 103=N 105=N 106=N 107=JN 108=JN 109=J 111=J 112=J 113=J 114=J 116=N 118=R 120=R 121=R 122=R 123=RM 125=RJ 127-135=N 136=N 138=R 140=R 141=RJ 142=RMJ 143=R 144=RJ 145=RJ 146=RM 148=N 150=N 151=N 152=J 153=J 154=J 155=J 156=J 157=J 158=J 159=J 160=RJ 161=J 163=N 165=RJ 166=J 167=J 168=J 169=RJ
+yomiyasu/references/fact-recovery.md	18025	1=N 3=RJ 5=N 7=J 8=J 9=J 11=J 13=N 15=J 16=J 17=JN 18=J 19=J 20=J 21=J 22=JN 23=J 24=J 25=RJ 27-28=N 29-32=N 33=N 35=RJ 36=RMJ 37=RMJ 38=J 40=N 42=J 44=J 45=J 46=J 47=J 48=J 49=J 51=J 53=JN 54=J 55=J 56=J 57=J 58=R 59=J 61=N 63=J 65=N 66=N 67=N 68=N 69=N 70=N 71=N 72=N 73=N 74=N 75=N 77=N 79=N 81-82=N 83=N 85=J 86=RJ 87=J 88=J 89=JN 90=J 91=J 92=J 93=J
+yomiyasu/references/gemini-syntax.md	58291	1=N 3-4=JN 6=N 8=N 10=N 12-13=JN 15-16=JN 18-19=JN 21-22=JN 24-25=JN 27-28=JN 30-31=JN 33=N 35=N 37=N 39=J 41-47=JN 49=N 50=N 51=N 52=N 53=N 54=N 56-57=JN 59=N 60=N 61=N 62=N 63=N 64=N 65=N 66=N 68=N 70=N 72-77=J 79=N 80=N 81=N 82=N 83=N 84=N 85=N 87=N 89=N 91-92=J 94=N 95=N 96=N 97=N 98=N 99=N 100=N 102=N 104=N 106-107=J 108=N 109=J 110=J 112-113=J 115=J 117=N 118=N 119=N 120=N 121=N 122=N 123=N 125=N 127=N 129-132=J 134=N 135=N 136=N 137=N 138=N 139=JN 140=JN 142=N 144=N 146-148=J 150=N 151=N 152=N 153=N 154=N 155=N 156=N 157=N 158=N 160-161=J 163=N 165=N 167-169=J 171=N 173-176=JN 178=N 180=N 182=JN 184=N 185=N 186=N 187=N 189=N 191=N 193=J 195=N 196=N 197=N 198=N 200=J 202=J 204=N 206=N 208-209=J 211=N 213=N 215-217=J 219=N 221=N 223=J 225=J 226=J 227=J 228=J 229=J 230=J 231=J 233=J 235-236=JN 238=N 239=N 240=N 241=N 242=N 244=N 246=N 247=N 248=N 249=N 250=N 251=N 252=N 254=N 256=N 258-262=RMJN 264=J 265=M 266=M 267=M 269=MJ 271=N 272=N 273=N 274=N 275=N
+yomiyasu/references/lists/fact-gaps.txt	4115	-
+yomiyasu/references/lists/feelings.txt	4229	-
+yomiyasu/references/lists/hedges.txt	303	-
+yomiyasu/references/lists/intensifiers.txt	1388	-
+yomiyasu/references/lists/katakana-terms.txt	1967	-
+yomiyasu/references/lists/nominalization.txt	2253	-
+yomiyasu/references/lists/renyo-nouns.txt	2663	-
+yomiyasu/references/lists/thin-evaluation.txt	3413	-
+yomiyasu/references/persona.md	23979	1=N 3=JN 5=N 7=J 8=J 10=N 12=J 13=J 14=JN 15=R 16=R 18=N 19=N 20=JN 21=JN 22=JN 23=JN 24=JN 25=JN 26=JN 28=J 30=N 32=JN 33=N 34=N 35=N 36=N 37=N 38=J 39=J 40=J 42-43=N 44=N 46=J 48=N 50=N 51=N 52=J 53=J 54=J 55=J 56=J 57=J 58=J 59=J 60=J 62=J 64=N 66=J 67=J 68=J 69=J 70=J 71=J 72=J 73=J 75=N 77=J 78=J 79=J 80=J 82=N 84=J 86=N 87=N 88=J 89=J 90=J 92=J 93=J 94=J 95=J 96=J 97=J 98=J 99=J 101=N 102=N 103=N 104=N 105=N 106=N 107=N 108=N 110=N 112=J 113=J 114=J 115=J 116=J 117=J 119=N 121=J 122=N 123=N 124=N 125=J 126=J 127=J 128=J
+yomiyasu/references/rephrase-test.md	9493	1=N 3=N 5=N 7=J 9=J 10=J 11=J 12=J 14=J 16=N 18=N 19=N 20=JN 21=JN 22=JN 23=JN 24=JN 25=JN 27=J 28=J 30=N 32=J 34=J 35=J 36=J 37=RMJ 38=J 40=J 42=N 44=N 45=N 46=N 47=N 48=N 49=N 50=N 51=N 52=N 54=N 56=N 57=N 58=N 59=N 60=JN 61=N 63=N 65=N 66=N 67=RMJN 69=N 71=J 72=J 73=J
+yomiyasu/references/review-points.md	39801	1=N 3=RJ 5=RJ 7=N 9=RJ 10=RJ 11=R 12=RJ 13=RJ 14=RJ 16=N 18=N 20=RJ 22=N 24=RJ 26=RJ 28=RMJ 30=RMJ 32=RMJ 34=RMJ 36=RJ 38=RJ 40=J 42=N 44=RJN 46=N 48=RJ 49=RJ 50=RJ 51=RJ 52=RJ 53=J 54=J 55=J 56=RJ 58=N 60=RJ 62=N 64=RJ 66=N 68=RJ 70=N 72=RJ 74=N 76=RJ 78=N 80=RJ 82=N 84=RJ 86=N 88=RJ 90=N 92=RJ 94=N 96=J 97=J 98=RJ 99=RJ 100=J 101=RJ 102=RJ 103=RN 104=RJ 105=RN 106=RJ 107=R 108=RJ 109=RJ 111=N 113=RJ 115=J 117=RJ 119=N 121=RJ 123=N 125=J 126=J 127=J 128=J 130=N 132=RJ 134=J 135=J 136=J 137=J 138=J 139=J 140=J 141=J
+yomiyasu/references/slop-catalog.md	50474	1=N 3=J 5=N 7=N 9-10=J 12=N 13=N 14=JN 15=JN 16=N 17=JN 18=N 19=N 20=JN 21=JN 22=N 23=JN 24=JN 25=JN 27=N 29=N 31=J 33-34=J 36=N 37=N 38=JN 39=N 40=JN 41=JN 42=N 43=JN 44=N 45=JN 46=JN 47=JN 48=JN 49=JN 50=JN 52=N 54=N 56=J 58=N 59=N 60=N 61=JN 62=JN 63=JN 65=N 67=N 69=J 71=N 72=N 73=N 75=J 77=N 79=N 81=J 83=J 85=N 86=N 87=JN 88=JN 89=JN 90=JN 91=JN 92=JN 93=JN 94=RMJN 95=RMJN 96=RMJN 98=N 100=N 102=J 104=N 105=N 106=JN 107=JN 108=JN 109=JN 110=RMJN 111=JN 112=JN 113=JN 114=JN 116=N 118=N 120=J 122=N 123=N 124=JN 125=JN 126=JN 127=RMJN 128=JN 129=JN 131=N 133=J 135=N 136=N 137=JN 138=JN 139=JN 140=JN 141=JN 142=JN 144=J 146=J 147=J 148=J 150=J 152=N 154=N 156=RMJ 158=N 159=N 160=JN 161=RMJN 162=RMJN 163=RMJN 165=N 167=N 169=RJ 171=N 172=N 173=RJN 174=RJN 175=RJN 176=RJN 177=RJN 178=RJN 179=RJN 180=RJN 181=RJN 182=RJN 183=RJN 185=JN 187=RN
+yomiyasu/scripts/markdown_visibility.py	69726	-
+yomiyasu/scripts/yomiyasu_check.py	344156	-
+yomiyasu/scripts/yomiyasu_diff.py	766254	-
+yomiyasu/scripts/yomiyasu_hook.py	47387	-
+yomiyasu/scripts/yomiyasu_lint.py	392938	-
