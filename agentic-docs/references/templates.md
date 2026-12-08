@@ -11,36 +11,14 @@ scripts/bootstrap_docs.py --target /path/to/repo --dry-run
 scripts/bootstrap_docs.py --target /path/to/repo
 ```
 
-The script copies `assets/templates/` into the target repository and replaces
-`YYYY-MM-DD` with today's date. It skips existing files unless `--force` is
-provided.
-
-Use templates only for bootstrap. For an existing project, edit in place and
-preserve local conventions.
-
-## Template Catalog
-
-- `assets/templates/AGENTS.md`
-- `assets/templates/ARCHITECTURE.md`
-- `assets/templates/docs/index.md`
-- `assets/templates/docs/design-docs/index.md`
-- `assets/templates/docs/design-docs/core-beliefs.md`
-- `assets/templates/docs/PLANS.md`
-- `assets/templates/docs/QUALITY_SCORE.md`
-- `assets/templates/docs/exec-plans/plan-template.md`
-- `assets/templates/docs/exec-plans/tech-debt-tracker.md`
-- `assets/templates/docs/product-specs/index.md`
-- `assets/templates/docs/generated/README.md`
-- `assets/templates/docs/references/README.md`
+Review the dry-run output before generating a scaffold. For an existing project,
+edit its documents in place and preserve local conventions.
 
 ## Plan Check
 
-`scripts/check_plans.py --root /path/to/repo` fails when `docs/exec-plans/`
-keeps completed plans, an active plan exceeds 150 lines, or an active plan has
-history headings outside code fences, such as `Progress`, `Decision Log`, or
-`進捗`. It checks shape only; whether the text is forward-looking stays a
-judgment call. Vendor it into the target
-repository when CI or a stop hook should enforce plan shape.
+Vendor `scripts/check_plans.py` when the target repository needs plan validation
+in CI or a stop hook. Run it with `--root /path/to/repo`. Review whether the
+remaining steps still describe future work.
 
 ## Optional Templates
 

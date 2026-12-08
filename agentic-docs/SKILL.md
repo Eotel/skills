@@ -5,10 +5,6 @@ description: Create or reorganize repository documentation for agentic work. Use
 
 # Agentic Docs
 
-Use this skill to make repository knowledge discoverable, resumable, and
-verifiable for coding agents. Keep this file as the routing layer; load
-references only when needed.
-
 ## Portability And Privacy
 
 Treat this skill as portable infrastructure. It must be safe to commit to a
@@ -69,7 +65,6 @@ Tighten links, freshness, or verification instead.
 - `references/templates.md`: template catalog and generation workflow.
 - `references/design-md-format.md`: Google Labs DESIGN.md format reference for visual design tokens.
 - `scripts/bootstrap_docs.py`: copy the generic docs scaffold into a target repo.
-- `scripts/check_plans.py`: fail on kept completed plans, history headings, or
-  active plans over 150 lines.
+- `scripts/check_plans.py`: run when validating active plans or checking for completed plans.
 - `assets/templates/`: generic templates used by the script.
 - `assets/optional/`: opt-in templates not copied by the bootstrap script (currently `DESIGN.md`).

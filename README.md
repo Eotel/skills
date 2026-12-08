@@ -19,8 +19,11 @@ Before withdrawing `exec-plan-migration` from a shared installation, follow its
 
 ## Authoring
 
-Authoring rules, script and test conventions, and validation commands live in
-[`AGENTS.md`](AGENTS.md).
+See [`AGENTS.md`](AGENTS.md) for authoring decisions. Run
+`python3 -m unittest discover -s tests` for the offline checks. When editing
+skill metadata, use the installed skill-creator's `scripts/quick_validate.py`
+with PyYAML. It reports Claude Code extension keys as unexpected; the accepted
+extensions are listed in `tests/test_skill_frontmatter.py`.
 
 ## Python checks
 
