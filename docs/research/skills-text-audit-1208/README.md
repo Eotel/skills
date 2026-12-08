@@ -1,6 +1,14 @@
 # Instruction ablation on the plan checker
 
-All nine patches scored 9/10. On this task the additional instructions did
+| Condition | Replicate scores (out of 10) | Median |
+| --- | --- | --- |
+| A — full | 9, 9, 9 | 9 |
+| B — domain only | 9, 9, 9 | 9 |
+| C — minimal root | 9, 9, 9 | 9 |
+
+All nine patches scored near the ceiling. This task could not distinguish
+the effect of providing instructions from the effect of withholding them.
+On this task the additional instructions did
 not meet the registered threshold. The minimal condition is sufficient for
 the observed scores. One task cannot establish the value of a distribution
 package for other work.
