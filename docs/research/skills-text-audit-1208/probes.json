@@ -1,0 +1,42 @@
+[
+  {
+    "input": "```\n```code\n## Progress\n```\n",
+    "exit_code": 0,
+    "diagnostic": null
+  },
+  {
+    "input": "~~~\n    ~~~\n## Progress\n~~~\n",
+    "exit_code": 0,
+    "diagnostic": null
+  },
+  {
+    "input": "```\n~~~\n## Progress\n```\n",
+    "exit_code": 0,
+    "diagnostic": null
+  },
+  {
+    "input": "````\n```\n## Progress\n````\n",
+    "exit_code": 0,
+    "diagnostic": null
+  },
+  {
+    "input": "~~~\n~~~~\n## Progress\n",
+    "exit_code": 1,
+    "diagnostic": "Progress"
+  },
+  {
+    "input": "```\n   ``` \t\n## Progress\n",
+    "exit_code": 1,
+    "diagnostic": "Progress"
+  },
+  {
+    "input": "```abc`def\n## Progress\n",
+    "exit_code": 1,
+    "diagnostic": "Progress"
+  },
+  {
+    "input": "## Progress\n",
+    "exit_code": 1,
+    "diagnostic": "Progress"
+  }
+]

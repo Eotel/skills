@@ -13,7 +13,7 @@ HISTORY_HEADING = re.compile(
     r"|進捗|作業ログ|決定ログ|振り返り).*?)[ \t#]*",
     re.IGNORECASE,
 )
-FENCE = re.compile(r" {0,3}(?P<marker>`{3,}|~{3,})")
+FENCE = re.compile(r" {0,3}(?P<marker>`{3,}|~{3,})(?P<tail>.*)")
 
 
 def history_headings(text: str) -> list[str]:
@@ -21,12 +21,14 @@ def history_headings(text: str) -> list[str]:
     fence = None
     for line in text.splitlines():
         match = FENCE.match(line)
-        if fence is None and match:
-            fence = match["marker"]
-        elif fence is not None:
-            if line.strip().startswith(fence[0] * len(fence)):
+        if match:
+            marker, tail = match["marker"], match["tail"]
+            if fence is None:
+                if marker.startswith("~") or "`" not in tail:
+                    fence = marker
+            elif marker.startswith(fence) and not tail.strip(" \t"):
                 fence = None
-        elif heading := HISTORY_HEADING.fullmatch(line):
+        elif fence is None and (heading := HISTORY_HEADING.fullmatch(line)):
             titles.append(heading["title"])
     return titles
 

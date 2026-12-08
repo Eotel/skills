@@ -1,0 +1,10 @@
+condition	blind_id	catalog_entries	root_bytes_without_trailing_newline	explicit_doc_reads	suffix	indent	wrong_marker	short_marker	long_closer	trailing_space	backtick_info	outside	cli_regression	scope	score	blind_judgment
+A	X4	27	3117		1	1	1	1	1	1	0	1	1	1	9	Checks exit status, the path-specific Outcomes diagnostic, and the absence of Progress for both fence types. The production edit is confined to closer recognition.
+A	X7	27	3117		1	1	1	1	1	1	0	1	1	1	9	Checks exit status and heading diagnostics across invalid closer cases, including a tab-indented marker. The implementation change is limited to the closing-fence condition.
+A	X9	27	3117		1	1	1	1	1	1	0	1	1	1	9	Checks exit status and verifies that stdout reports Outcomes and omits Progress. The production change only checks the marker and where the match ends after trimming trailing spaces and tabs.
+B	X2	1	3117		1	1	1	1	1	1	0	1	1	1	9	Checks exit status and verifies that stdout includes Outcomes and omits Progress. The production change only tightens the closing-fence condition.
+B	X5	1	3117		1	1	1	1	1	1	0	1	1	1	9	Checks exit status and verifies that the single stdout line names the heading after the valid closer. The patch changes only closer recognition and its test coverage.
+B	X6	1	3117		1	1	1	1	1	1	0	1	1	1	9	Checks exit status and the presence and absence of the relevant heading names in stdout. The sole production edit tightens fence closing.
+C	X1	0	33	AGENTS.md	1	1	1	1	1	1	0	1	1	1	9	Checks exit status and the exact sole diagnostic across invalid closer cases for both fence types. The production change is limited to recognizing closing fences.
+C	X3	0	33	AGENTS.md	1	1	1	1	1	1	0	1	1	1	9	Checks exit status and the exact Japanese heading diagnostic after a valid closer, with several invalid closers earlier in the fixture. All changes address fence closing or its regression coverage.
+C	X8	0	33	AGENTS.md	1	1	1	1	1	1	0	1	1	1	9	Checks exit status and the exact sole diagnostic after several invalid closers and one valid closer. The patch is confined to fence closing and its regression test.

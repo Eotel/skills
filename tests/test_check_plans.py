@@ -109,6 +109,24 @@ class CheckPlansTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout)
 
+    def test_fence_like_content_keeps_history_headings_inside_the_example(self) -> None:
+        write(self.root, "docs/exec-plans/active/plan.md",
+              "~~~md\n~~~suffix\n    ~~~\n## Progress\n  ~~~~ \t\n## Decision Log\n")
+
+        result = run_check(self.root)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Progress", result.stdout)
+        self.assertIn("Decision Log", result.stdout)
+
+    def test_backtick_in_info_string_leaves_following_heading_visible(self) -> None:
+        write(self.root, "docs/exec-plans/active/plan.md", "```example`name\n## Progress\n")
+
+        result = run_check(self.root)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Progress", result.stdout)
+
     def test_accepts_forward_looking_active_plans(self) -> None:
         write(self.root, "docs/exec-plans/active/plan.md", "# Plan\n\n## Next\n\n- do it\n")
 

@@ -1,5 +1,6 @@
 """Skill scripts run by their path even where the first python3 on PATH is macOS's 3.9."""
 
+import ast
 import os
 import shutil
 import subprocess
@@ -13,8 +14,15 @@ SNAPSHOTS = {"yomiyasu"}
 
 
 def entry_scripts() -> list[Path]:
-    return sorted(path for path in ROOT.glob("*/scripts/*.py")
-                  if path.parts[-3] not in SNAPSHOTS and '__name__ == "__main__"' in path.read_text())
+    scripts = []
+    for script in ROOT.glob("*/scripts/**/*.py"):
+        if script.relative_to(ROOT).parts[0] in SNAPSHOTS:
+            continue
+        module = ast.parse(script.read_text(encoding="utf-8"))
+        if any(isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'"
+               for node in module.body):
+            scripts.append(script)
+    return sorted(scripts)
 
 
 def find_python(request: str) -> str | None:
@@ -27,6 +35,14 @@ def find_python(request: str) -> str | None:
 
 
 class EntryScriptTests(unittest.TestCase):
+    def test_entry_points_select_supported_python_and_keep_sibling_imports(self) -> None:
+        for script in entry_scripts():
+            with self.subTest(script=str(script.relative_to(ROOT))):
+                lines = script.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(lines[0], "#!/usr/bin/env -S uv run --no-project --no-config --python >=3.12")
+                self.assertNotIn("# /// script", lines)
+                self.assertTrue(os.access(script, os.X_OK), "entry point must be executable")
+
     def test_help_exits_zero_with_python39_first_on_path(self) -> None:
         old = find_python("3.9")
         if old is None:

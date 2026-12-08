@@ -36,6 +36,13 @@ class FrontmatterTests(unittest.TestCase):
         self.assertEqual(frontmatter_keys(text), ["name", "description", "context", "modle", "hooks"])
         self.assertEqual(unknown_keys(text), ["modle"])
 
+    def test_readme_catalog_matches_distributed_skills(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        catalog = re.search(r"^## Skills[ \t]*$\n(.*?)(?=^## |\Z)", readme, re.MULTILINE | re.DOTALL)
+        assert catalog is not None, "missing Skills catalog in README.md"
+        listed = re.findall(r"^- `([a-z0-9-]+)`", catalog[1], re.MULTILINE)
+        self.assertCountEqual(listed, [skill.parent.name for skill in ROOT.glob("*/SKILL.md")])
+
     def test_every_skill_uses_known_keys(self) -> None:
         skills = sorted(ROOT.glob("*/SKILL.md"))
         self.assertTrue(skills)
