@@ -646,8 +646,8 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
                     reasons.append(
                         f"「{question.get('header') or ask_id[:8]}」は backlog-post の投稿の確認 {ask_id[:8]} です。"
                         "backlog-post は、問いの文面と選択肢の名前が完全に一致する答えだけを投稿の許可として数えます。"
-                        "言い換えや追記をせず、次の問いをそのまま伺ってください。"
-                        "この確認とは別の問いなら、その問いが扱う ask の ID を「ask <ID>」の形で引用してください: "
+                        "この確認とは別の問いなら、その問いが扱う ask の ID を「ask <ID>」の形で引用してください。"
+                        "この確認を伺うなら、言い換えや追記をせず、次の問いをそのまま伺ってください: "
                         + json.dumps(expected, ensure_ascii=False))
     return reasons
 
