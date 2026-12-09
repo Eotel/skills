@@ -24,6 +24,7 @@ INJECTED = re.compile(r"<(?P<tag>task-notification|system-reminder|environment_c
                       r"|local-command-caveat)\b[^>]*>.*?</(?P=tag)>", re.S)
 SENT_WITHIN = timedelta(minutes=2)
 QUEUED_WITHIN = timedelta(hours=1)
+PASTED = re.compile(r'<pasted_content id="(?P<id>[^"]*)">(?P<text>.*?)</pasted_content(?: id="(?P=id)")?>', re.S)
 CLAUDE_SHIP = re.compile(r"\s*<command-message>ship</command-message>\s*<command-name>/ship</command-name>\s*"
                          r"<command-args>(.*?)</command-args>\s*", re.S)
 OPTION_CODE = re.compile(r"^([a-z0-9])\s*:\s*\S")
@@ -47,7 +48,7 @@ def user_prompt(row: dict[str, Any]) -> str:
             text = None
         if not isinstance(text, str) or text.lstrip().startswith(("# AGENTS.md instructions", codex_inputs.REPLY_OPEN)):
             return ""
-    clean = INJECTED.sub("", text)
+    clean = PASTED.sub(lambda paste: paste["text"], INJECTED.sub("", text))
     if command := CLAUDE_SHIP.fullmatch(clean):
         clean = f"/ship {command[1]}"
     return " ".join(clean.split())

@@ -14671,6 +14671,30 @@ class StopCheckTests(unittest.TestCase):
         self.assertIn("来週にしてください", reason)
         self.assertIn(f"triage-notify --answered {ask_id}:<質問番号>", reason)
 
+    def test_a_relay_the_lane_recorded_as_pasted_content_is_not_typed_input(self) -> None:
+        ask_id = "a1234567-1234-4567-8888-123456789abc"
+        ask = {"id": ask_id, "kind": "ask", "host": "mac-a", "worktree": "lane", "handle": "term_lane",
+               "ts": "2026-12-09T10:15:21+00:00"}
+        relay = "指揮から（転送）:\n金額変更は各月請求を変更しない。\n影響があれば ask で知らせて。"
+        transcript = self.root / "lane.jsonl"
+        write_jsonl(transcript, [
+            {**user(f'<pasted_content id="7741">\n{relay}\n</pasted_content id="7741">'),
+             "timestamp": "2026-12-09T10:16:28Z"},
+            {**user("来週にしてください"), "timestamp": "2026-12-09T10:17:00Z"}])
+        status = write_agent_status(self.root / "last-status.db", {"lane:leaf": {
+            "worktreeId": "repo::/w/lane", "providerSession": {"transcriptPath": str(transcript)}}})
+        events = self.root / "events.jsonl"
+        write_jsonl(events.with_name(events.name + ".delivery"), [
+            {"type": "send-intent", "id": "intent-1", "ts": "2026-12-09T19:15:53+09:00", "to": "term_lane", "text": relay}])
+        orca = self.root / "orca"
+        orca.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps({"ok": True, "result": {
+            "terminals": [{"handle": "term_lane", "tabId": "lane", "leafId": "leaf"}]}}) + "'\n")
+        orca.chmod(0o700)
+        with patch.dict(os.environ, {"TRIAGE_HOST": "mac-a", "TRIAGE_AGENT_STATUS_FILE": str(status),
+                                     "ORCA_BOARD_EVENTS": str(events)}):
+            typed = stopcheck.lane_input.direct_prompts({ask_id: ask}, str(orca))
+        self.assertEqual([prompt for prompt, _ in typed[ask_id]], ["来週にしてください"])
+
     def test_an_ask_the_scheduled_tab_sent_itself_is_not_unread(self) -> None:
         inbox = self.root / "inbox.jsonl"
         cursor = self.root / "read.offset"
