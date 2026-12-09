@@ -404,6 +404,12 @@ def unbound_question_reasons(index: int, question: dict, asks: list[inbox_read.O
     return []
 
 
+def backlog_confirmation(ask: dict) -> bool:
+    """An ask backlog-post sent to confirm a post: it counts an answer only to the question as printed."""
+    report = ask.get("backlog_report")
+    return isinstance(report, dict) and report.get("phase") == "review"
+
+
 def followup_reasons(questions: list[dict], bindings: dict[int, list[str]], entries: list[dict],
                      state_dir: Path) -> list[str]:
     """Once per pair, the asks the same lane sent after a bound ask, unless the question cites them."""
@@ -423,11 +429,14 @@ def followup_reasons(questions: list[dict], bindings: dict[int, list[str]], entr
                 continue
             for item in fresh:
                 shown[f"{ask_id}>{item.get('id')}"] = datetime.now(timezone.utc).isoformat()
+            advice = ("backlog-post の投稿の確認なので、問いに後続の ask の ID を追記しないでください。"
+                      "前提が変わっていなければ同じ問いをもう一度呼ぶと通ります。変わっていれば、担当に確認を作り直させてください。"
+                      if backlog_confirmation(ask) else
+                      "前提が変わっていないかを読み、後続の ask の ID を「後続 <ID>」の形で問いに引用して伺い直してください。"
+                      "変わっていなければ、同じ問いをもう一度呼ぶと通ります。")
             reasons.append(f"「{question.get('header') or question.get('question')}」の ask {ask_id[:8]}"
                            f"（{inbox_read.source_of(ask)}）の後に、同じ作業場から ask が届いています（"
-                           + " / ".join(inbox_read.followup_line(item) for item in fresh)
-                           + "）。前提が変わっていないかを読み、後続の ask の ID を「後続 <ID>」の形で問いに引用して伺い直してください。"
-                             "変わっていなければ、同じ問いをもう一度呼ぶと通ります。")
+                           + " / ".join(inbox_read.followup_line(item) for item in fresh) + "）。" + advice)
     if reasons:
         scan_sessions.write_json_atomically(path, shown)
     return reasons
@@ -624,31 +633,32 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
         for key in dict.fromkeys(keys):
             ask_id, _, number = key.partition(":")
             ask = asks.get(ask_id, {})
-            report = ask.get("backlog_report")
-            if not (isinstance(report, dict) and report.get("phase") == "review"):
+            if not backlog_confirmation(ask):
                 continue
             parts = ask.get("questions") or []
             for part in ([parts[int(number) - 1]] if number.isdigit() and 0 < int(number) <= len(parts) else parts):
                 if not isinstance(part, dict):
                     continue
                 expected = inbox_read.ask_user_question(part)
-                if question.get("question") != expected["question"] or labels != sorted(
-                        option["label"] for option in expected["options"]):
+                if (question.get("question") != expected["question"]
+                        or bool(question.get("multiSelect")) != expected["multiSelect"]
+                        or labels != sorted(option["label"] for option in expected["options"])):
                     reasons.append(
                         f"「{question.get('header') or ask_id[:8]}」は backlog-post の投稿の確認 {ask_id[:8]} です。"
                         "backlog-post は、問いの文面と選択肢の名前が完全に一致する答えだけを投稿の許可として数えます。"
-                        "言い換えや追記をせず、次の問いをそのまま伺ってください: "
+                        "言い換えや追記をせず、次の問いをそのまま伺ってください。"
+                        "この確認とは別の問いなら、その問いが扱う ask の ID を「ask <ID>」の形で引用してください: "
                         + json.dumps(expected, ensure_ascii=False))
     return reasons
 
 
 def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]], previous: list[dict],
                orca: str) -> dict | None:
-    if not bindings or (path := binding_file(hook_input, state_dir)) is None:
-        return None
     if reworded := reworded_backlog_confirmations((hook_input.get("tool_input") or {}).get("questions") or [],
                                                   bindings, previous):
         return deny(reworded)
+    if not bindings or (path := binding_file(hook_input, state_dir)) is None:
+        return None
     cwd = str(Path(hook_input["cwd"]).resolve())
     entries = hourly_state.inbox_entries()
     answers = inbox_read.answer_records(inbox_read.answers_path())

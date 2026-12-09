@@ -289,9 +289,8 @@ class AskStateTests(unittest.TestCase):
 
         self.assertEqual(self.claimed(), [])
 
-    def test_a_reworded_backlog_post_confirmation_is_refused_with_the_question_to_ask_as_is(self) -> None:
-        # 12/09 11:47: the hourly tab reworded backlog-post's confirmation 061b6d42, the user allowed the post,
-        # and backlog-post, which matches the exact question and choice, did not count it.
+    def backlog_confirmation(self, *later: dict) -> dict:
+        """Record backlog-post's confirmation ask, then `later` asks, and return the question as printed."""
         original = {"context": "SAMPLE-1「件名」にコメントを投稿します。\n通知先：利用者\n\n投稿する本文：\n\n本文\n\n",
                     "impact": "このコメントは、課題を閲覧できる全員に表示されます。",
                     "question": f"この内容で投稿を許可しますか？\n確認 {self.ASK[:8]}", "header": "Backlog 投稿",
@@ -300,21 +299,43 @@ class AskStateTests(unittest.TestCase):
                                 {"label": "この内容で投稿を許可", "description": "確認した操作を一度だけ実行できます。"}]}
         self.write_lines(self.inbox, [{"id": self.ASK, "ts": self.AT, "kind": "ask", "worktree": "worker",
                                       "text": "確認", "backlog_report": {"phase": "review", "key": "SAMPLE-1"},
-                                      "questions": [original]}])
+                                      "questions": [original]}, *later])
         shown = json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"][0]
-        exact = {key: shown[key] for key in ("question", "header", "multiSelect", "options")}
+        return {key: shown[key] for key in ("question", "header", "multiSelect", "options")}
+
+    def test_a_reworded_backlog_post_confirmation_is_refused_with_the_question_to_ask_as_is(self) -> None:
+        # 12/09 11:47: the hourly tab reworded backlog-post's confirmation 061b6d42, the user allowed the post,
+        # and backlog-post, which matches the exact question and choice, did not count it.
+        exact = self.backlog_confirmation()
         reworded = {**exact, "question": f"ask {self.ASK[:8]}:1 SAMPLE-1 の返信案を直しました。本文\n"
                                          f"この内容で投稿を許可しますか？ 確認 {self.ASK[:8]}",
                     "options": [{"label": "この内容で投稿を許可（推奨）", "description": "投稿します。"},
                                 {"label": "投稿を保留", "description": "投稿しません。"}]}
 
         refused = self.lead_asks(reworded, "toolu_120")
-        allowed = self.lead_asks(exact, "toolu_121")
+        several = self.lead_asks({**exact, "multiSelect": True}, "toolu_121")
+        allowed = self.lead_asks(exact, "toolu_122")
 
         reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn(json.dumps(exact["question"], ensure_ascii=False), reason)
+        self.assertIn("permissionDecisionReason", several.stdout)
         self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
+
+    def test_a_backlog_post_confirmation_with_a_later_ask_passes_when_asked_again_unchanged(self) -> None:
+        # 12/09 11:47: told of the lane's later ask 1ca66abf, the hourly tab cited it in the confirmation as
+        # the guard asked, which made the confirmation one backlog-post could not count.
+        later = "c3d5ca83-1234-4567-8888-123456789abc"
+        exact = self.backlog_confirmation({"id": later, "ts": "2026-11-14T09:05:00Z", "kind": "ask",
+                                           "worktree": "worker", "text": "データ操作は要りません。"})
+
+        first = self.lead_asks(exact, "toolu_123")
+        again = self.lead_asks(exact, "toolu_124")
+
+        reason = json.loads(first.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn(f"後続: {later[:8]}", reason)
+        self.assertNotIn("「後続 <ID>」の形で問いに引用", reason)
+        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
 
     def test_a_question_bound_by_the_ask_id_alone_is_refused_while_another_tab_asks_it(self) -> None:
         self.ask()
