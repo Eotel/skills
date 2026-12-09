@@ -611,10 +611,44 @@ def binding_file(hook_input: dict, state_dir: Path) -> Path | None:
     return state_dir / "ask-tool-bindings" / f"{key}.json"
 
 
+def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, list[str]],
+                                   entries: list[dict]) -> list[str]:
+    """backlog-post counts a permission only when the answered question and the chosen option are its
+    confirmation as inbox_read.ask_user_question shows it, so a reworded one cannot permit the post."""
+    asks = {item["id"]: item for item in entries if item.get("kind") == "ask" and item.get("id")}
+    reasons = []
+    for index, keys in bindings.items():
+        question = questions[index] if index < len(questions) else {}
+        labels = sorted(str(option.get("label")) for option in question.get("options") or []
+                        if isinstance(option, dict))
+        for key in dict.fromkeys(keys):
+            ask_id, _, number = key.partition(":")
+            ask = asks.get(ask_id, {})
+            report = ask.get("backlog_report")
+            if not (isinstance(report, dict) and report.get("phase") == "review"):
+                continue
+            parts = ask.get("questions") or []
+            for part in ([parts[int(number) - 1]] if number.isdigit() and 0 < int(number) <= len(parts) else parts):
+                if not isinstance(part, dict):
+                    continue
+                expected = inbox_read.ask_user_question(part)
+                if question.get("question") != expected["question"] or labels != sorted(
+                        option["label"] for option in expected["options"]):
+                    reasons.append(
+                        f"「{question.get('header') or ask_id[:8]}」は backlog-post の投稿の確認 {ask_id[:8]} です。"
+                        "backlog-post は、問いの文面と選択肢の名前が完全に一致する答えだけを投稿の許可として数えます。"
+                        "言い換えや追記をせず、次の問いをそのまま伺ってください: "
+                        + json.dumps(expected, ensure_ascii=False))
+    return reasons
+
+
 def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]], previous: list[dict],
                orca: str) -> dict | None:
     if not bindings or (path := binding_file(hook_input, state_dir)) is None:
         return None
+    if reworded := reworded_backlog_confirmations((hook_input.get("tool_input") or {}).get("questions") or [],
+                                                  bindings, previous):
+        return deny(reworded)
     cwd = str(Path(hook_input["cwd"]).resolve())
     entries = hourly_state.inbox_entries()
     answers = inbox_read.answer_records(inbox_read.answers_path())

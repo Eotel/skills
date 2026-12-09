@@ -289,6 +289,33 @@ class AskStateTests(unittest.TestCase):
 
         self.assertEqual(self.claimed(), [])
 
+    def test_a_reworded_backlog_post_confirmation_is_refused_with_the_question_to_ask_as_is(self) -> None:
+        # 12/09 11:47: the hourly tab reworded backlog-post's confirmation 061b6d42, the user allowed the post,
+        # and backlog-post, which matches the exact question and choice, did not count it.
+        original = {"context": "SAMPLE-1「件名」にコメントを投稿します。\n通知先：利用者\n\n投稿する本文：\n\n本文\n\n",
+                    "impact": "このコメントは、課題を閲覧できる全員に表示されます。",
+                    "question": f"この内容で投稿を許可しますか？\n確認 {self.ASK[:8]}", "header": "Backlog 投稿",
+                    "multiSelect": False, "recommended": "投稿を保留",
+                    "options": [{"label": "投稿を保留", "description": "投稿せず、報告を未完了で管理します。"},
+                                {"label": "この内容で投稿を許可", "description": "確認した操作を一度だけ実行できます。"}]}
+        self.write_lines(self.inbox, [{"id": self.ASK, "ts": self.AT, "kind": "ask", "worktree": "worker",
+                                      "text": "確認", "backlog_report": {"phase": "review", "key": "SAMPLE-1"},
+                                      "questions": [original]}])
+        shown = json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"][0]
+        exact = {key: shown[key] for key in ("question", "header", "multiSelect", "options")}
+        reworded = {**exact, "question": f"ask {self.ASK[:8]}:1 SAMPLE-1 の返信案を直しました。本文\n"
+                                         f"この内容で投稿を許可しますか？ 確認 {self.ASK[:8]}",
+                    "options": [{"label": "この内容で投稿を許可（推奨）", "description": "投稿します。"},
+                                {"label": "投稿を保留", "description": "投稿しません。"}]}
+
+        refused = self.lead_asks(reworded, "toolu_120")
+        allowed = self.lead_asks(exact, "toolu_121")
+
+        reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn(json.dumps(exact["question"], ensure_ascii=False), reason)
+        self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
+
     def test_a_question_bound_by_the_ask_id_alone_is_refused_while_another_tab_asks_it(self) -> None:
         self.ask()
         state = json.loads(self.state.read_text())

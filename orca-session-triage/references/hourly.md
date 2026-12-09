@@ -123,6 +123,11 @@ open question, or a delivered answer. It names the rest with the answers that
 mention only the lane or its PR numbers: confirm each one, then mark it by id.
 When rephrasing a lane's question for AskUserQuestion, include its ask ID in the
 question. Use `<ask id>:<number>` for a specific question in a multi-question ask.
+Never rephrase a backlog-post confirmation (an ask whose `backlog_report` phase is
+`review`): backlog-post permits the post only for an answer to the question and
+option exactly as `inbox_read.py questions` prints them, from the lead's or the
+hourly tab's transcripts, so the AskUserQuestion hook refuses any rewording or
+addition and names the question to ask.
 When `send --ask` delivers an answer, it records the same answer and time in
 each hourly question whose `covers` names that ask and each known
 `answer:<lane>::<ask id>` decision key. Numbered answers settle only the
