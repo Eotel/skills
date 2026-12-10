@@ -1041,14 +1041,16 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
         taken = claim_conflicts(held, ids, by, open_keys)
         if session is not None:
             taken = list(dict.fromkeys([*taken, *(claim for ident in ids for claim in overlapping_claims(held, ident, open_keys)
-                                                   if claim.session is not None and claim.session != session)]))
+                                                   if claim.session is not None
+                                                   and (claim.session, claim.call) != (session, call))]))
         if expected is not None and set(taken) != set(expected):
             raise ValueError(f"{', '.join(ids)}: claim が更新されています。再確認してください")
         if taken and not take_over:
             return taken
         # Taking over an ask also takes its questions another worktree claimed one by one.
-        written = dict.fromkeys([*ids, *(claim.id for claim in taken
-                                         if any(claim.id.startswith(f"{claimed}:") for claimed in ids))])
+        replaced_parts = (claim.id for claimed in ids for claim in overlapping_claims(held, claimed, open_keys)
+                          if take_over and claim.id.startswith(f"{claimed}:"))
+        written = dict.fromkeys([*ids, *replaced_parts])
         lines = []
         for claimed in written:
             previous = held.get(claimed) or held.get(claimed.partition(":")[0])
@@ -1058,7 +1060,7 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
                 record["lead_takeover"] = lead
             if session is not None:
                 record.update(session=session, call=call)
-            elif previous and previous.by == by and previous.session is not None:
+            elif not take_over and previous and previous.by == by and previous.session is not None:
                 record.update(session=previous.session, call=previous.call)
             lines.append(json.dumps(record, ensure_ascii=False) + "\n")
         with writing(path, lines=lines) as write_file:

@@ -1656,13 +1656,13 @@ def stamped_answer(answer: str, answered_at: str) -> str:
 
 
 def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = False, prechecked: bool = False,
-                  delivered_after_post: frozenset[str] = frozenset()) -> dict:
+                  delivered_after_post: frozenset[str] = frozenset(), entries: list[dict] | None = None) -> dict:
     key = answering.id if answering.id is not None else asked_under(data, str(answering.decision))
     if key not in data["questions"]:
         raise ValueError(f"unknown question id: {key}")
     question = data["questions"][key]
     if not answering.replace_reason and not (skip_recorded and question.get("replaced")):
-        entries = inbox_entries()
+        entries = inbox_entries() if entries is None else entries
         closed = backlog_closures(entries)
         bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
                                               lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)

@@ -330,7 +330,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                                        and ask_state.covered(ref, manual_records, entries))
                 changed.append(hourly_state.record_answer(data, hourly_state.Answering(id=key, answer=text, answered_at=when),
                                                           prechecked=bool(refs) and (is_delivery or bool(bindings)),
-                                                          delivered_after_post=after_post))
+                                                          delivered_after_post=after_post, entries=entries if is_delivery else None))
             recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
             new = [lead_decisions.Decision(id=uuid.uuid4().hex, decision=key, answer=text, decided_at=when,
                                            from_ask=key not in explicit, sender=recorded_sender)

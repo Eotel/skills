@@ -347,6 +347,14 @@ class AskStateTests(unittest.TestCase):
         allowed = self.lead_asks(approval, "toolu_paired_backlog", second["questions"][1])
         self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly"), (f"{self.ASK}:2", "/w/hourly")])
+        duplicate = self.lead_asks(approval, "toolu_other_backlog", second["questions"][1])
+        self.assertIn("重ねて伺わない", duplicate.stdout)
+        self.state.write_text(json.dumps({"version": 1, "left": {}, "handoffs": {}, "questions": {},
+                                          "lead": {"worktree": "/w/hourly"}}))
+        taken = self.run_tool("inbox_read.py", "claim", self.ASK, "--by", "/w/hourly", "--take-over")
+        self.assertEqual(taken.returncode, 0, taken.stderr)
+        recovered = self.lead_asks(approval, "toolu_recovered_backlog", second["questions"][1])
+        self.assertEqual((recovered.returncode, recovered.stdout), (0, ""), recovered.stderr)
 
     def test_withdrawn_or_replaced_backlog_review_leaves_no_pending_question(self) -> None:
         self.backlog_confirmation()
