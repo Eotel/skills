@@ -46,6 +46,7 @@ import hourly_runtime
 import inbox_read
 import json_output
 import lead_decisions
+import retro
 import scan_sessions
 import triage_providers
 import triage_roles
@@ -2786,21 +2787,30 @@ def main(argv: list[str] | None = None) -> int:
                 data["comments"].setdefault(workspace, {"run": None})
             planned_answers = []
             sync_answers = args.action in ("answered", "answered-many") and path.resolve() == Path(DEFAULT_STATE).expanduser().resolve()
+            save_correction = writes and sync_answers and any(item.get("replaced") for item in items)
+            retry = "answered-many --skip-recorded"
+            if save_correction:
+                with retro.locked(inbox_read.answers_path().resolve().with_suffix(".append.lock")):
+                    save(path, data)
             if sync_answers:
                 import answer_sync
-                planned_answers = answer_sync.hourly_answers(list(zip(answer_positions, items, strict=True)))
+                try:
+                    planned_answers = answer_sync.hourly_answers(list(zip(answer_positions, items, strict=True)))
+                except OSError as error:
+                    if save_correction:
+                        raise ValueError(f"定時の訂正は保存済みです。{retry} で回答ログに再同期してください。{error}") from error
+                    raise
                 entries = inbox_entries()
                 claude_only = {row["id"] for row in entries if inbox_read.backlog_confirmation_pair(row)}
                 planned_answers = [answer for answer in planned_answers if answer.how == inbox_read.HOURLY_CORRECTION
                                    or not any(ref.partition(":")[0] in claude_only for ref in answer.ids)]
-            if writes:
+            if writes and not save_correction:
                 save(path, data)
             for answer in planned_answers:
                 try:
                     inbox_read.record_answers(inbox_read.answers_path(), answer.ids, answer.how, answer.answer,
                                               at=answer.at, sender=answer.sender)
                 except OSError as error:
-                    retry = "answered-many --skip-recorded" if args.action == "answered-many" else "answered"
                     label = f"行 {answer.line}、" if answer.line is not None else ""
                     raise ValueError(f"定時の state は保存済みです。inbox の {', '.join(answer.ids)} に追記できません。"
                                      f"{label}質問 ID {answer.question} を指定し、hourly_state.py {retry} で再実行してください。"

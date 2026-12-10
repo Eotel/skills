@@ -672,10 +672,9 @@ def open_handoffs(handed: Iterable[HandOff], answered: Mapping[str, Decision], r
     for key in keys:
         item = history[key][-1] if key in history else None
         latest_id = binding.ask_id if (binding := bound_asks.get(key)) else None
-        if latest_id and inbox_read.backlog_confirmation(asks.get(latest_id.partition(":")[0], {})):
-            whole = latest_id.partition(":")[0]
-            if whole in closed_backlog:
-                continue
+        if ((ref := ask_state.handoff_target(key, latest_id, ask_entries, questions))
+                and ref[0] in closed_backlog and inbox_read.backlog_confirmation(asks.get(ref[0], {}))):
+            continue
         answer = handoff_resolution(key, answered.get(key), item is not None, latest_id, answers, asks, questions)
         if answer is not None:
             settled.append({"decision": key, "answer": answer})
