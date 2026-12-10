@@ -337,6 +337,22 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly"), (f"{self.ASK}:2", "/w/hourly")])
 
+    def test_withdrawn_or_replaced_backlog_review_leaves_no_pending_question(self) -> None:
+        self.backlog_confirmation()
+        first = json.loads(self.inbox.read_text())
+        first["questions"].append({**self.question, "header": "別件の補足"})
+        first["backlog_report"]["report"] = "report-id"
+        next_id = "banswertest"
+        next_review = {**first, "id": next_id, "worktree": "replacement"}
+        for extra, wanted in (
+            ({**first, "kind": "info", "withdraws": [f"{self.ASK}:1"]}, []),
+            (next_review, [f"{next_id}:1", f"{next_id}:2"]),
+        ):
+            with self.subTest(wanted=wanted):
+                self.write_lines(self.inbox, [first, extra])
+                batch = json.loads(self.run_tool("inbox_read.py", "questions").stdout)
+                self.assertEqual([item["id"] for item in batch["items"]], wanted)
+
     def test_backlog_confirmation_records_hold_notes_and_rejects_partial_answers(self) -> None:
         approval = self.backlog_confirmation()
         row = json.loads(self.inbox.read_text())

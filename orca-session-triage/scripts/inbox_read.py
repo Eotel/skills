@@ -622,13 +622,31 @@ def is_handoff(item: dict) -> bool:
     return "—— 送る直前に道具が足した事実 ——" in str(item.get("text") or "").splitlines()
 
 
+def superseded_backlog_asks(entries: list[dict]) -> set[str]:
+    current = {}
+    superseded = set()
+    for entry in entries:
+        if not backlog_confirmation(entry) or not entry.get("id"):
+            continue
+        review = entry["backlog_report"]
+        report_id = review.get("report")
+        if not report_id:
+            continue
+        scope = review.get("space"), review.get("key"), report_id
+        if previous := current.get(scope):
+            superseded.add(previous)
+        current[scope] = entry["id"]
+    return superseded
+
+
 def open_asks(entries: list[dict], answered: frozenset[str]) -> list[OpenAsk]:
     """Asks with an id that no answer covers, oldest first, leaving handoffs to lead_decisions.
     An answer to `<id>` covers the ask; answers
     to every `<id>:<n>` cover an ask with structured questions."""
+    closed = answered | superseded_backlog_asks(entries)
     found = []
     for item in entries:
-        if item.get("kind") != "ask" or not item.get("id") or item["id"] in answered or is_handoff(item):
+        if item.get("kind") != "ask" or not item.get("id") or item["id"] in closed or is_handoff(item):
             continue
         questions = questions_of(item)
         left = tuple(number for number in range(1, len(questions) + 1) if f"{item['id']}:{number}" not in answered)
@@ -649,7 +667,8 @@ def withdrawal_times(entries: list[dict]) -> dict[str, datetime]:
                     or not (opened := asked_at(ask)) or opened > at
                     or any(ask.get(key) != report.get(key) for key in ("host", "repo", "worktree"))):
                 continue
-            withdrawn[ref] = min(at, withdrawn.get(ref, at))
+            identifier = ask["id"] if backlog_confirmation_pair(ask) else ref
+            withdrawn[identifier] = min(at, withdrawn.get(identifier, at))
     return withdrawn
 
 
