@@ -13,12 +13,13 @@ the worktree for the records it owns. Nothing is sent to another agent.
 
 ## Run
 
-Pass what the user typed after the command as its arguments, unchanged:
+Run `scripts/join_lane.py` (path relative to this skill) with what the user
+typed after the command as its arguments, unchanged:
 
-    <this skill>/scripts/join_lane.py <what the user typed>
+    scripts/join_lane.py <what the user typed>
 
 The brief is the issue or PR Orca links to the worktree when nothing is given,
-the file when one brief file is given, a brief naming the URLs when only issue
+the file when one `.md` brief file is given, a brief naming the URLs when only issue
 or PR URLs are given, and otherwise the text as the first instruction (its
 issue and PR URLs also become the lane's records). `--help` has the details.
 

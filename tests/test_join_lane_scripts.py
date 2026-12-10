@@ -46,19 +46,29 @@ class JoinLaneTests(unittest.TestCase):
     def test_what_the_user_typed_becomes_the_brief_its_records_or_the_first_instruction(self) -> None:
         brief = self.root / "brief.md"
         brief.write_text("# 指示書\n", encoding="utf-8")
+        (self.root / "README").write_text("", encoding="utf-8")
         joined = {"joined": True, "instructions": "指示書に従ってください"}
         cases = {
             "nothing": ((), ["--join"]),
-            "brief": ((str(brief),), ["--join", "--brief", str(brief.resolve())]),
-            "issue only": ((ISSUE,), ["--join", "--topic", ISSUE]),
+            "brief": ((str(brief),), ["--join", f"--brief={brief.resolve()}"]),
+            "issue only": ((ISSUE,), ["--join", f"--topic={ISSUE}"]),
             "instruction": (("README", "を直す", ISSUE, "の", "2", "番"),
-                            ["--join", "--topic", ISSUE, "-p", f"README を直す {ISSUE} の 2 番"]),
+                            ["--join", f"--topic={ISSUE}", f"--prompt=README を直す {ISSUE} の 2 番"]),
+            "a word that names a file": (("README",), ["--join", "--prompt=README"]),
+            "text that starts with a dash": (("-v", "を外す"), ["--join", "--prompt=-v を外す"]),
         }
         for name, (words, expected) in cases.items():
             with self.subTest(name):
                 done, argv = self.join(*words, result=joined)
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, "指示書に従ってください"), done.stderr)
                 self.assertEqual(argv, expected)
+
+    def test_a_mac_without_spawn_lane_is_told_where_to_run_it(self) -> None:
+        done = subprocess.run([sys.executable, str(SCRIPT), "--spawn-lane", str(self.root / "missing"), "README を直す"],
+                              capture_output=True, text=True, cwd=self.root, check=False)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn(str(self.root / "missing"), done.stdout)
+        self.assertNotIn("Traceback", done.stderr)
 
     def test_a_stop_names_the_reason_and_the_next_step(self) -> None:
         stopped = {"started": False, "why": "呼び出し元の agent を作業場の担当にできない", "error_code": "not_joinable",

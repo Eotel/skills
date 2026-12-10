@@ -3,7 +3,7 @@
 
 usage: join_lane.py [--spawn-lane PATH] [WORD ...]
   WORD  what the user typed after /join-lane, unchanged. Nothing: the issue or PR Orca links
-        to the worktree. One brief file: that brief. GitHub issue or PR URLs (or Backlog view
+        to the worktree. One .md file: that brief. GitHub issue or PR URLs (or Backlog view
         URLs) only: a brief that names them. Any other text: the first instruction, with the
         URLs in it also passed as the lane's records (--topic).
   --spawn-lane  Eotel harness spawn-lane (default: $ORCA_BRIEFS_BIN/spawn-lane, else
@@ -34,12 +34,13 @@ def default_spawn_lane() -> Path:
 
 def lane_options(words: list[str]) -> list[str]:
     text = " ".join(words).strip()
-    if len(words) == 1 and not RECORD.fullmatch(text) and Path(text).expanduser().is_file():
-        return ["--brief", str(Path(text).expanduser().resolve())]
+    brief = Path(text).expanduser()
+    if len(words) == 1 and brief.suffix == ".md" and brief.is_file():
+        return [f"--brief={brief.resolve()}"]
     records = list(dict.fromkeys(RECORD.findall(text)))
-    options = [option for record in records for option in ("--topic", record)]
+    options = [f"--topic={record}" for record in records]
     if RECORD.sub("", text).strip(" \t\n,、"):
-        options += ["-p", text]
+        options.append(f"--prompt={text}")
     return options
 
 
@@ -54,13 +55,18 @@ def outcome(stdout: str) -> dict:
     return {}
 
 
-def main() -> int:
+def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--spawn-lane", type=Path, default=default_spawn_lane())
-    parser.add_argument("words", nargs="*")
-    args = parser.parse_args()
-    launched = subprocess.run([str(args.spawn_lane), "--join", *lane_options(args.words)],
-                              capture_output=True, text=True, check=False)
+    head = argv[:2] if argv[:1] == ["--spawn-lane"] else argv[:1] if argv[:1] in (["-h"], ["--help"]) else []
+    args = parser.parse_args(head)
+    try:
+        launched = subprocess.run([str(args.spawn_lane), "--join", *lane_options(argv[len(head):])],
+                                  capture_output=True, text=True, check=False)
+    except OSError as exc:
+        print(f"担当になれませんでした: spawn-lane を実行できません（{args.spawn_lane}: {exc.strerror}）")
+        print("次の操作: spawn-lane のある指揮の Mac（Eotel harness の controller）で実行する")
+        return 1
     sys.stderr.write(launched.stderr)
     result = outcome(launched.stdout)
     if result.get("joined"):
@@ -77,4 +83,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
