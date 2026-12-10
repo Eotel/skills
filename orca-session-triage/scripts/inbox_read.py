@@ -730,10 +730,11 @@ def backlog_post_receipts(entries: list[dict], retired: Mapping[str, datetime]) 
             and all(item.get(field) == reviews[ask].get(field) for field in ("space", "key", "report"))}
 
 
-def posted_backlog_approvals(entries: list[dict], retired: Mapping[str, datetime]) -> set[str]:
+def posted_backlog_approvals(entries: list[dict], retired: Mapping[str, datetime]) -> dict[str, dict]:
     receipts = backlog_post_receipts(entries, retired)
-    sources = {ref.partition(":")[0] for item in receipts.values() if isinstance(ref := item.get("approved_ask"), str)}
-    return receipts.keys() | sources
+    sources = {ref.partition(":")[0]: item for item in receipts.values()
+               if isinstance(ref := item.get("approved_ask"), str)}
+    return sources | receipts
 
 
 def backlog_sends_in_progress(entries: list[dict]) -> dict[str, tuple[str, str]]:
