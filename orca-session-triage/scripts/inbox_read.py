@@ -736,11 +736,18 @@ def posted_backlog_approvals(entries: list[dict], retired: Mapping[str, datetime
     return receipts.keys() | sources
 
 
-def backlog_sends_in_progress(entries: list[dict]) -> dict[str, str]:
+def backlog_sends_in_progress(entries: list[dict]) -> dict[str, tuple[str, str]]:
     closed = withdrawal_times(entries)
-    return {ask: key for row in entries if (report := row.get("backlog_report") or {}).get("phase") == "sending"
-            and isinstance(ask := report.get("ask"), str) and ask not in closed
-            and isinstance(key := report.get("key"), str)}
+    active = {}
+    for row in entries:
+        report = row.get("backlog_report") or {}
+        if (report.get("phase") != "sending" or not isinstance(ask := report.get("ask"), str) or ask in closed
+                or not isinstance(key := report.get("key"), str)):
+            continue
+        active[ask] = key, ask
+        if isinstance(source := report.get("approved_ask"), str):
+            active[source.partition(":")[0]] = key, ask
+    return active
 
 
 def ledger_owners(proposal_ids: list[str]) -> dict[str, str]:

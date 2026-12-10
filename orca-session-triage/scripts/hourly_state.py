@@ -2802,8 +2802,9 @@ def main(argv: list[str] | None = None) -> int:
                         for item in items:
                             for ident, parts in ask_state.references(item, entries, bindings=bindings):
                                 if ident in sending and (not parts or 1 in parts):
-                                    raise ValueError(f"確認 {ident} の送信は確定済みです。"
-                                                     f"backlog-post {sending[ident]} --reconcile-report {ident} で投稿結果を照合してください。")
+                                    key, sent_review = sending[ident]
+                                    raise ValueError(f"確認 {sent_review} の送信は確定済みです。"
+                                                     f"backlog-post {key} --reconcile-report {sent_review} で投稿結果を照合してください。")
                     save(path, data)
             if sync_answers:
                 import answer_sync
