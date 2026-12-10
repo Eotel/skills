@@ -672,7 +672,7 @@ def withdrawal_times(entries: list[dict]) -> dict[str, datetime]:
     withdrawn: dict[str, datetime] = {}
     for index, report in enumerate(entries):
         item = report.get("backlog_report")
-        if isinstance(item, dict) and item.get("phase") == "withdrawn" and (ask := asks.get(item.get("ask"))):
+        if isinstance(item, dict) and item.get("phase") in ("withdrawn", "posted") and (ask := asks.get(item.get("ask"))):
             scope = ask.get("backlog_report") or {}
             if ((at := asked_at(report)) and (opened := asked_at(ask)) and opened <= at
                     and scope.get("mode") == "approval"
@@ -920,6 +920,9 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
             permissions[key] = ClaimPermission(False, f"新しい確認 {replacement} を参照してください")
             continue
         report = reports.get(ask_id, {})
+        if backlog_confirmation_pair(report) and not {f"{ask_id}:1", f"{ask_id}:2"} <= open_keys:
+            permissions[key] = ClaimPermission(False, "この確認は受付を終了したか、片方の回答が記録されています")
+            continue
         if backlog_confirmation(report) and key not in open_keys:
             permissions[key] = ClaimPermission(False, "この確認は受付を終了しています")
             continue
@@ -969,14 +972,28 @@ def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: st
 
 
 def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str],
-                  take_over: bool = False, *, expected: tuple[Claim, ...] | None = None) -> list[Claim]:
+                  take_over: bool = False, *, expected: tuple[Claim, ...] | None = None,
+                  live_inbox: Path | None = None) -> list[Claim]:
     """Append one claim line per id under a lock, unless another worktree already claims an open ask or
     question they cover: then return those claims and write nothing, so two tabs never both go on to ask."""
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     with ExitStack() as locks:
+        if live_inbox is not None:
+            inbox = locks.enter_context(live_inbox.open("rb"))
+            fcntl.flock(inbox, fcntl.LOCK_SH)
         lock = locks.enter_context(path.with_name(path.name + ".lock").open("a+"))
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if live_inbox is not None:
+            answers = answers_path().resolve()
+            answers.parent.mkdir(parents=True, exist_ok=True)
+            log_lock = locks.enter_context(answers.with_suffix(".append.lock").open("a"))
+            fcntl.flock(log_lock, fcntl.LOCK_EX)
+            entries = inbox_entries(live_inbox)
+            open_keys = open_claim_keys(open_asks(entries, answered_ids(answers) | set(withdrawal_times(entries))))
+            for ident in ids:
+                if not {f"{ident}:1", f"{ident}:2"} <= open_keys:
+                    raise ValueError(f"確認 {ident} は受付を終了したか、片方の回答が記録されています")
         stream = locks.enter_context(path.open("a+", encoding="utf-8")) if path.exists() else None
         if stream is not None:
             fcntl.flock(stream, fcntl.LOCK_EX)
@@ -1559,7 +1576,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     try:
                         taken = record_claims(claims_path(), [ident], by, open_keys, args.take_over,
-                                              expected=permission.previous)
+                                              expected=permission.previous, live_inbox=inbox if ident in paired else None)
                     except ValueError as error:
                         print(f"inbox-read: claim 拒否 {ident} | {error}", file=sys.stderr)
                         continue

@@ -1641,6 +1641,9 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
         ref = question_ask(question, entries)
         if ref and (replacement := inbox_read.superseded_backlog_asks(entries).get(ref[0])):
             raise ValueError(f"確認 {ref[0]} は更新されています。新しい確認 {replacement} を参照してください。")
+        if ref and ref[0] in inbox_read.withdrawal_times(entries) and any(
+                row.get("id") == ref[0] and inbox_read.backlog_confirmation(row) for row in entries):
+            raise ValueError(f"確認 {ref[0]} は受付を終了しています。")
     if question.get("withdrawn_at"):
         return {"id": key, **question, "state": "withdrawn", "recorded": False}
     if skip_recorded and question["answer"] is not None and not answering.replace_reason:
@@ -2762,10 +2765,9 @@ def main(argv: list[str] | None = None) -> int:
                 import answer_sync
                 planned_answers = answer_sync.hourly_answers(list(zip(answer_positions, items, strict=True)))
                 entries = inbox_entries()
-                claude_only = inbox_read.superseded_backlog_asks(entries).keys() | {
-                    row["id"] for row in entries if inbox_read.backlog_confirmation_pair(row)}
-                planned_answers = [answer for answer in planned_answers
-                                   if not any(ref.partition(":")[0] in claude_only for ref in answer.ids)]
+                claude_only = {row["id"] for row in entries if inbox_read.backlog_confirmation_pair(row)}
+                planned_answers = [answer for answer in planned_answers if answer.how == inbox_read.HOURLY_CORRECTION
+                                   or not any(ref.partition(":")[0] in claude_only for ref in answer.ids)]
             if writes:
                 save(path, data)
             for answer in planned_answers:

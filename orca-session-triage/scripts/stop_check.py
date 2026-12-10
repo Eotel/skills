@@ -747,7 +747,8 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
                             or not ask_state.same_workspace(claim.by, cwd)):
                         raise ValueError(f"確認 {whole} の claim または受付状態が変わりました。新しい確認を参照してください。")
                 inbox_read.record_answers(log, list(replies), inbox_read.HOURLY_ANSWER, notes=replies,
-                                          sender={"worktree": cwd, "session": hook_input["session_id"]},
+                                          sender={"worktree": cwd, "session": hook_input["session_id"],
+                                                  "call": hook_input["tool_use_id"]},
                                           only_unanswered=True)
         return
     for index, question in enumerate(questions):
