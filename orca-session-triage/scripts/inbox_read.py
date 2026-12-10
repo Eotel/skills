@@ -737,7 +737,7 @@ def posted_backlog_approvals(entries: list[dict], retired: Mapping[str, datetime
     return sources | receipts
 
 
-def backlog_sends_in_progress(entries: list[dict]) -> dict[str, tuple[str, str]]:
+def backlog_sends_in_progress(entries: list[dict]) -> dict[str, tuple[str, str, int | None]]:
     closed = withdrawal_times(entries)
     active = {}
     for row in entries:
@@ -745,9 +745,10 @@ def backlog_sends_in_progress(entries: list[dict]) -> dict[str, tuple[str, str]]
         if (report.get("phase") != "sending" or not isinstance(ask := report.get("ask"), str) or ask in closed
                 or not isinstance(key := report.get("key"), str)):
             continue
-        active[ask] = key, ask
+        active[ask] = key, ask, None
         if isinstance(source := report.get("approved_ask"), str):
-            active[source.partition(":")[0]] = key, ask
+            source_id, _, number = source.partition(":")
+            active[source_id] = key, ask, int(number) if number.isdigit() else None
     return active
 
 

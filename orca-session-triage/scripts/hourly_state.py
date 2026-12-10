@@ -2796,13 +2796,20 @@ def main(argv: list[str] | None = None) -> int:
                 with retro.locked(inbox_read.answers_path().resolve().with_suffix(".append.lock")):
                     entries = inbox_entries()
                     sending = inbox_read.backlog_sends_in_progress(entries)
-                    if sending:
+                    posted = inbox_read.posted_backlog_approvals(entries, inbox_read.withdrawal_times(entries))
+                    if sending or posted:
                         bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
                                                               lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
                         for item in items:
                             for ident, parts in ask_state.references(item, entries, bindings=bindings):
-                                if ident in sending and (not parts or 1 in parts):
-                                    key, sent_review = sending[ident]
+                                if receipt := posted.get(ident):
+                                    source = receipt.get("approved_ask") or ""
+                                    number = source.partition(":")[2]
+                                    approved_part = int(number) if ident != receipt["ask"] and number.isdigit() else 1
+                                    if not parts or approved_part in parts:
+                                        raise ValueError(f"確認 {ident} は投稿済みです（コメント ID {receipt['comment_id']}）。")
+                                if (target := sending.get(ident)) and (not parts or (target[2] or 1) in parts):
+                                    key, sent_review, _ = target
                                     raise ValueError(f"確認 {sent_review} の送信は確定済みです。"
                                                      f"backlog-post {key} --reconcile-report {sent_review} で投稿結果を照合してください。")
                     save(path, data)
