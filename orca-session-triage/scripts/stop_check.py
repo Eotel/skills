@@ -714,6 +714,7 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
     claims = inbox_read.read_claims(inbox_read.claims_path())
     questions = response.get("questions") or (hook_input.get("tool_input") or {}).get("questions") or []
     annotations = response.get("annotations") or {}
+    replies = {}
     for index, question in enumerate(questions):
         wording = question.get("question")
         answer = response["answers"].get(wording)
@@ -725,36 +726,44 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
                 and (whole := key.partition(":")[0]) not in recorded and key not in withdrawn
                 and whole not in withdrawn and (claim := claims.get(key)) is not None
                 and ask_state.same_workspace(claim.by, cwd)]
-        if keys:
-            inbox_read.record_answers(log, keys, inbox_read.HOURLY_ANSWER, text,
-                                      sender={"worktree": cwd, "session": hook_input["session_id"]})
+        replies.update(dict.fromkeys(keys, text))
+    if replies:
+        inbox_read.record_answers(log, list(replies), inbox_read.HOURLY_ANSWER, notes=replies,
+                                  sender={"worktree": cwd, "session": hook_input["session_id"]})
 
 
 # An option that sends something out of this session: a post, merge, send, push, or production change.
 OUTWARD = re.compile(r"投稿|merge|マージ|送(?:る|り|っ|信)|push|本番", re.IGNORECASE)
 
 
-def incomplete_backlog_answers(hook_input: dict, entries: list[dict]) -> list[str]:
+def backlog_answer_problems(hook_input: dict, entries: list[dict], state_dir: Path) -> list[str]:
     if hook_input.get("tool_name") != "AskUserQuestion":
         return []
     response = hook_input.get("tool_response")
-    if not isinstance(response, dict) or not isinstance(answers := response.get("answers"), dict):
+    if (not isinstance(response, dict) or not isinstance(answers := response.get("answers"), dict)
+            or (path := binding_file(hook_input, state_dir)) is None or not path.is_file()):
         return []
-    shown = (hook_input.get("tool_input") or {}).get("questions") or []
-    returned = response.get("questions") or shown
-    received = {question["question"]: answers.get(question["question"])
-                if question["question"] == result.get("question") else None
-                for question, result in zip(shown, returned)
-                if isinstance(question, dict) and isinstance(result, dict) and "question" in question}
-    incomplete = []
+    binding = read_json(path)
+    if not isinstance(binding, dict) or binding.get("cwd") != str(Path(hook_input["cwd"]).resolve()):
+        return []
+    bound = {key.partition(":")[0] for refs in binding.get("parts", {}).values() for key in refs}
+    returned = response.get("questions") or (hook_input.get("tool_input") or {}).get("questions") or []
+    received = {question.get("question") for question in returned if isinstance(question, dict)}
+    superseded = inbox_read.superseded_backlog_asks(entries)
+    problems = []
     for ask in entries:
-        if not inbox_read.backlog_confirmation_pair(ask):
+        if ask.get("id") not in bound or not inbox_read.backlog_confirmation_pair(ask):
+            continue
+        ask_id = ask["id"]
+        if replacement := superseded.get(ask_id):
+            problems.append(f"確認 {ask_id} は更新されています。新しい確認 {replacement} を参照してください。")
             continue
         prompts = [inbox_read.ask_user_question(part)["question"] for part in ask["questions"]]
-        if any(prompt in received for prompt in prompts) and not all(
-                isinstance(answer := received.get(prompt), str) and answer.strip() for prompt in prompts):
-            incomplete.append(ask["id"])
-    return incomplete
+        if not all(prompt in received and isinstance(answer := answers.get(prompt), str) and answer.strip()
+                   for prompt in prompts):
+            problems.append(f"確認 {ask_id} の承認と補足の両方を照合できませんでした。"
+                            "担当が --withdraws で確認全体を取り下げてから作り直してください。")
+    return problems
 
 
 def noted_outward_answers(hook_input: dict[str, Any], entries: list[dict]) -> list[str]:
@@ -826,11 +835,7 @@ def reissued_answers(hook_input: dict[str, Any], state: Path, entries: list[dict
 def answer_decision(hook_input: dict[str, Any], state: Path | None = None,
                     entries: list[dict] | None = None) -> dict[str, Any] | None:
     """A PostToolUse decision that puts the checks in front of Claude, or None."""
-    reasons = []
-    if incomplete := incomplete_backlog_answers(hook_input, entries or []):
-        identifiers = "、".join(incomplete)
-        reasons.append(f"確認 {identifiers} の承認と補足の片方しか回答されていません。"
-                       "担当が --withdraws で確認全体を取り下げてから作り直してください。")
+    reasons = backlog_answer_problems(hook_input, entries or [], Path(STATE_DIR).expanduser())
     if noted := noted_outward_answers(hook_input, entries or []):
         reasons.append("外へ出す操作の選択肢に、メモが付いた答えがあります。" + " / ".join(noted) +
                        "。担当へ許可として渡す前に、選択肢とメモの読みを 1 問で確かめてください。"

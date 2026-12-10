@@ -222,7 +222,8 @@ def candidate_answers(inbox: Path, path: Path, orca: str,
         if (previous := closed_at.get(ref)) is None or at < previous:
             closed_at[ref] = at
     pending = {ask.report["id"]: ask for ask in inbox_read.open_asks(entries, frozenset(closed_at))
-               if ask.report.get("handle") and ask.open_questions and (wanted is None or ask.report["id"] in wanted)}
+               if ask.report.get("handle") and ask.open_questions and not inbox_read.backlog_confirmation_pair(ask.report)
+               and (wanted is None or ask.report["id"] in wanted)}
     by_handle = {ask.report["handle"]: ask.report for ask in reversed(list(pending.values()))}
     prompts = direct_prompts(by_handle, orca, require_handle=True)
     matches: dict[tuple[str, datetime, str], list[tuple[str, str]]] = {}

@@ -363,12 +363,15 @@ class AskStateTests(unittest.TestCase):
                 self.write_lines(self.inbox, [first, extra])
                 batch = json.loads(self.run_tool("inbox_read.py", "questions").stdout)
                 self.assertEqual([item["id"] for item in batch["items"]], wanted)
+        continued = self.run_tool("inbox_read.py", "questions", "--after", f"{self.ASK}:2")
+        self.assertEqual([item["id"] for item in json.loads(continued.stdout)["items"]], [f"{next_id}:1", f"{next_id}:2"])
 
     def test_backlog_confirmation_records_hold_notes_and_rejects_partial_answers(self) -> None:
         approval = self.backlog_confirmation()
         row = json.loads(self.inbox.read_text())
         row["questions"].append({**self.question, "question": f"確認 {self.ASK[:8]} の補足はありますか？",
                                  "header": "別件の補足"})
+        row["backlog_report"]["report"] = "report-id"
         self.write_lines(self.inbox, [row])
         supplement = json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"][1]
         call = "toolu_backlog_response"
@@ -376,12 +379,12 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual(allowed.stdout, "", allowed.stderr)
 
         def post(answers: dict, notes: str = "", *, normalize: bool = False) -> dict:
-            questions = [approval, supplement]
+            questions = ([{**approval, "question": approval["question"].replace("\n", " ")}, supplement]
+                         if normalize else [approval, supplement])
             hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
                     "tool_name": "AskUserQuestion", "tool_input": {"questions": questions},
                     "hook_event_name": "PostToolUse", "tool_response": {
-                        "questions": ([{**approval, "question": approval["question"].replace("\n", " ")}, supplement]
-                                      if normalize else questions), "answers": answers,
+                        "questions": questions, "answers": answers,
                         "annotations": {approval["question"]: {"notes": notes}} if notes else {},
                     }}
             result = self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
@@ -397,6 +400,13 @@ class AskStateTests(unittest.TestCase):
         noted = post({approval["question"]: choice, supplement["question"]: "補足なし"}, "投稿前に確認してください。")
         self.assertIn("メモが付いた答え", noted["reason"])
         self.assertFalse(self.answers.exists())
+
+        replacement = {**row, "id": "new-confirmation", "worktree": "replacement"}
+        self.write_lines(self.inbox, [row, replacement])
+        complete = {approval["question"]: choice, supplement["question"]: "補足なし"}
+        self.assertIn(replacement["id"], post(complete)["reason"])
+        self.assertFalse(self.answers.exists())
+        self.write_lines(self.inbox, [row])
 
         hold = approval["options"][0]["label"]
         note = "本文の金額を修正してください。"

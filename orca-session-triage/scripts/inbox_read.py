@@ -622,10 +622,10 @@ def is_handoff(item: dict) -> bool:
     return "—— 送る直前に道具が足した事実 ——" in str(item.get("text") or "").splitlines()
 
 
-def superseded_backlog_asks(entries: list[dict]) -> set[str]:
+def superseded_backlog_asks(entries: list[dict]) -> dict[str, str]:
     current = {}
-    superseded = set()
-    for entry in entries:
+    superseded = {}
+    for entry in reversed(entries):
         if not backlog_confirmation(entry) or not entry.get("id"):
             continue
         review = entry["backlog_report"]
@@ -633,17 +633,17 @@ def superseded_backlog_asks(entries: list[dict]) -> set[str]:
         if not report_id:
             continue
         scope = review.get("space"), review.get("key"), report_id
-        if previous := current.get(scope):
-            superseded.add(previous)
-        current[scope] = entry["id"]
+        latest = current.setdefault(scope, entry["id"])
+        if latest != entry["id"]:
+            superseded[entry["id"]] = latest
     return superseded
 
 
-def open_asks(entries: list[dict], answered: frozenset[str]) -> list[OpenAsk]:
+def open_asks(entries: list[dict], answered: frozenset[str], *, include_superseded: bool = False) -> list[OpenAsk]:
     """Asks with an id that no answer covers, oldest first, leaving handoffs to lead_decisions.
     An answer to `<id>` covers the ask; answers
     to every `<id>:<n>` cover an ask with structured questions."""
-    closed = answered | superseded_backlog_asks(entries)
+    closed = answered if include_superseded else answered | superseded_backlog_asks(entries).keys()
     found = []
     for item in entries:
         if item.get("kind") != "ask" or not item.get("id") or item["id"] in closed or is_handoff(item):
@@ -817,7 +817,8 @@ def same_answer_session(sender: Mapping[str, str | None] | None, source: Mapping
 def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: str | None = None,
                    sender: Mapping[str, str | None] | None = None, sent_text: str | None = None,
                    answer_at: str | None = None, transcript_input: str | None = None,
-                   hold_id: str | None = None, hold_due_at: str | None = None) -> None:
+                   hold_id: str | None = None, hold_due_at: str | None = None,
+                   notes: Mapping[str, str] | None = None) -> None:
     """Append one line per answered id with its source worktree/session; lock concurrent writers' lines whole.
 
     Both send and `answered` use this writer, so handoff can identify this run's own delivered answers.
@@ -825,8 +826,10 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp = at or datetime.now().astimezone().isoformat(timespec="seconds")
     source = {**answer_sender(), "handle": os.environ.get("ORCA_TERMINAL_HANDLE")} if sender is None else sender
+    note_by_id = dict.fromkeys(ids, note)
+    note_by_id.update(notes or {})
     lines = [json.dumps({"id": answer, "ts": stamp, "how": how, "sender": source,
-                               **({"note": note} if note else {}),
+                               **({"note": note_by_id[answer]} if note_by_id[answer] else {}),
                                **({"sent_text": sent_text} if sent_text is not None else {}),
                                **({"input": transcript_input} if transcript_input is not None else {}),
                                **({"hold_id": hold_id} if hold_id else {}),
@@ -837,7 +840,7 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
         if write_file:
             with path.open("a", encoding="utf-8") as stream:
                 fcntl.flock(stream, fcntl.LOCK_EX)
-                stream.writelines(lines)
+                stream.write("".join(lines))
                 stream.flush()
                 os.fsync(stream.fileno())
 
@@ -1581,7 +1584,8 @@ def main(argv: list[str] | None = None) -> int:
                           file=sys.stderr)
                     return 1
             elif args.action == "questions":
-                order = [question.id for question in pending_questions(open_asks(entries, frozenset()))]
+                order = [question.id for question in pending_questions(
+                    open_asks(entries, frozenset(), include_superseded=True))]
                 print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims, args.provider),
                                  ensure_ascii=False, indent=2))
             elif args.json or args.out:
