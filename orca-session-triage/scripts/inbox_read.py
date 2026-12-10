@@ -730,6 +730,13 @@ def backlog_post_receipts(entries: list[dict], retired: Mapping[str, datetime]) 
             and all(item.get(field) == reviews[ask].get(field) for field in ("space", "key", "report"))}
 
 
+def backlog_sends_in_progress(entries: list[dict]) -> dict[str, str]:
+    closed = withdrawal_times(entries)
+    return {ask: key for row in entries if (report := row.get("backlog_report") or {}).get("phase") == "sending"
+            and isinstance(ask := report.get("ask"), str) and ask not in closed
+            and isinstance(key := report.get("key"), str)}
+
+
 def ledger_owners(proposal_ids: list[str]) -> dict[str, str]:
     """The lane holding each proposal that has one, by adoption-triage's `ledger.py owner`; ADOPTION_TRIAGE_SCRIPT,
     ADOPTION_TRIAGE_EVENTS, and ADOPTION_TRIAGE_IMPORTS select another ledger, as adoption_handoff.py does."""

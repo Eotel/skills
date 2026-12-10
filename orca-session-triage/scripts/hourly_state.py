@@ -2792,6 +2792,16 @@ def main(argv: list[str] | None = None) -> int:
             retry = "answered-many --skip-recorded"
             if save_correction:
                 with retro.locked(inbox_read.answers_path().resolve().with_suffix(".append.lock")):
+                    entries = inbox_entries()
+                    sending = inbox_read.backlog_sends_in_progress(entries)
+                    if sending:
+                        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                                              lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+                        for item in items:
+                            for ident, parts in ask_state.references(item, entries, bindings=bindings):
+                                if ident in sending and (not parts or 1 in parts):
+                                    raise ValueError(f"確認 {ident} の送信は確定済みです。"
+                                                     f"backlog-post {sending[ident]} --reconcile-report {ident} で投稿結果を照合してください。")
                     save(path, data)
             if sync_answers:
                 import answer_sync
