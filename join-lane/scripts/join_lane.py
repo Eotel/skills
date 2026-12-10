@@ -7,7 +7,7 @@ usage: join_lane.py [--spawn-lane PATH] [WORD ...]
         URLs) only: a brief that names them. Any other text: the first instruction, with the
         URLs in it also passed as the lane's records (--topic).
   --spawn-lane  Eotel harness spawn-lane (default: $ORCA_BRIEFS_BIN/spawn-lane, else
-        ~/.local/share/eotel-harness/current/bin/spawn-lane; Orca sets no ORCA_BRIEFS_BIN
+        ~/.local/bin/spawn-lane, which only the lead's Mac links; Orca sets no ORCA_BRIEFS_BIN
         for an agent it started).
 Prints the instructions the lane follows and exits 0, or prints why spawn-lane stopped and what
 to pass, and exits 1.
@@ -30,7 +30,7 @@ RECORD = re.compile(r"(https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+"
 def default_spawn_lane() -> Path:
     if released := os.environ.get("ORCA_BRIEFS_BIN"):
         return Path(released) / "spawn-lane"
-    return Path.home() / ".local/share/eotel-harness/current/bin/spawn-lane"
+    return Path.home() / ".local/bin/spawn-lane"
 
 
 def brief_file(text: str) -> Path | None:

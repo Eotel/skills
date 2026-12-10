@@ -98,6 +98,18 @@ class JoinLaneTests(unittest.TestCase):
         self.assertIn(str(self.root / "missing"), done.stdout)
         self.assertNotIn("Traceback", done.stderr)
 
+    def test_a_reporter_mac_does_not_run_the_spawn_lane_its_release_carries(self) -> None:
+        released = self.root / ".local/share/eotel-harness/current/bin/spawn-lane"
+        released.parent.mkdir(parents=True)
+        released.write_text(f"#!/bin/sh\ntouch {self.root / 'called'}\n", encoding="utf-8")
+        released.chmod(0o755)
+        env = {key: value for key, value in os.environ.items() if key != "ORCA_BRIEFS_BIN"}
+        done = subprocess.run([sys.executable, str(SCRIPT), "--", "README を直す"], capture_output=True, text=True,
+                              cwd=self.root, env={**env, "HOME": str(self.root)}, check=False)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("指揮の Mac", done.stdout)
+        self.assertFalse((self.root / "called").exists())
+
     def test_a_stop_names_the_reason_and_the_next_step(self) -> None:
         stopped = {"started": False, "why": "呼び出し元の agent を作業場の担当にできない", "error_code": "not_joinable",
                    "next_action": "作業場の agent のタブを確認する"}
