@@ -694,12 +694,14 @@ def question_ask(item: dict, entries: list[dict]) -> tuple[str, frozenset[int]] 
     return ids[0], frozenset(int(number) for number in found[2].split("+")) if found and found[2] else frozenset()
 
 
-def active_question_records(questions: dict, entries: list[dict]) -> dict:
+def active_question_records(questions: dict, entries: list[dict], *,
+                            bindings: Mapping[str, ask_state.HandoffBinding] | None = None) -> dict:
     closed = backlog_closures(entries)
     if not closed:
         return questions
-    bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
-                                          lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+    if bindings is None:
+        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                              lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
     return {key: question for key, question in questions.items()
             if not any(ident in closed for ident, _ in ask_state.references(question, entries, bindings=bindings))}
 
@@ -709,6 +711,17 @@ def backlog_closures(entries: list[dict]) -> dict[str, str | None]:
     reviews = {item["id"] for item in entries if item.get("id") and inbox_read.backlog_confirmation(item)}
     return {**{key.partition(":")[0]: None for key in withdrawn if key.partition(":")[0] in reviews},
             **inbox_read.superseded_backlog_asks(entries)}
+
+
+def recorded_backlog_corrections(ask_id: str, number: int, entries: list[dict]) -> list[str]:
+    state = read(Path(os.environ.get("TRIAGE_HOURLY_STATE") or DEFAULT_STATE).expanduser())
+    bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                          lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+    return [replacement["replaced_at"] for question in state["questions"].values()
+            if (changes := question.get("replaced"))
+            and any(ident == ask_id and (not parts or number in parts)
+                    for ident, parts in ask_state.references(question, entries, bindings=bindings))
+            for replacement in changes[-1:]]
 
 
 def withdrawn_by(ask: tuple[str, frozenset[int]] | None, entries: list[dict]) -> list[dict]:
@@ -1646,7 +1659,7 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
     if key not in data["questions"]:
         raise ValueError(f"unknown question id: {key}")
     question = data["questions"][key]
-    if not answering.replace_reason:
+    if not answering.replace_reason and not (skip_recorded and question.get("replaced")):
         entries = inbox_entries()
         closed = backlog_closures(entries)
         bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
@@ -1665,7 +1678,7 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
             else recorded_at(answering.answered_at))
     answer = answering.answer if prechecked else stamped_answer(answering.answer, when)
     earlier = {name: question.get(name) for name in ("answer", "answered_at", "answered_in")}
-    if answering.replace_reason and question["answer"] != answer:
+    if answering.replace_reason:
         # A checked reading replaces the answer; the one it replaces stays beside it with the reason.
         question.setdefault("replaced", []).append(
             {**earlier, "reason": answering.replace_reason, "replaced_at": stamp()})
@@ -1962,7 +1975,7 @@ def pending(data: dict, decisions: dict[str, lead_decisions.Decision],
     asked questions never recorded (`unrecorded`, from unrecorded_questions). An unanswered question carries
     `reissued` (withdrawn_by) from the inbox `entries`."""
     questions, settled = [], []
-    active = active_question_records(data["questions"], entries or [])
+    active = active_question_records(data["questions"], entries or [], bindings=bindings)
     open_keys = inbox_read.open_claim_keys(inbox_read.open_asks(
         entries or [], inbox_read.answered_ids(inbox_read.answers_path()) | set(inbox_read.withdrawal_times(entries or []))))
     references = question_references({key: item for key, item in active.items()
@@ -2685,7 +2698,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = {"left": left_matches}
             elif args.action == "asking":
                 decided, bindings, resolved = current_decisions(data, args.decisions_file, args.handed_off_file)
-                active = {**data, "questions": active_question_records(data["questions"], inbox_entries())}
+                active = {**data, "questions": active_question_records(data["questions"], inbox_entries(), bindings=bindings)}
                 result = [item for item in ask_state.asking(active, None, bindings) if item["id"] not in resolved]
             elif args.action == "requests-needing-owner":
                 result = owner_report(data, live, intake)

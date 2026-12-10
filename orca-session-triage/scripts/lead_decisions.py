@@ -667,9 +667,15 @@ def open_handoffs(handed: Iterable[HandOff], answered: Mapping[str, Decision], r
     last = {}
     bound_asks = ask_state.handoff_bindings((key, item.ask_id) for key, items in history.items()
                                            for item in items if item.ask_id)
+    closed_backlog = inbox_read.superseded_backlog_asks(entries).keys() | {
+        key.partition(":")[0] for key in inbox_read.withdrawal_times(entries)}
     for key in keys:
         item = history[key][-1] if key in history else None
         latest_id = binding.ask_id if (binding := bound_asks.get(key)) else None
+        if latest_id and inbox_read.backlog_confirmation(asks.get(latest_id.partition(":")[0], {})):
+            whole = latest_id.partition(":")[0]
+            if whole in closed_backlog:
+                continue
         answer = handoff_resolution(key, answered.get(key), item is not None, latest_id, answers, asks, questions)
         if answer is not None:
             settled.append({"decision": key, "answer": answer})
