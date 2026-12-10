@@ -1598,11 +1598,15 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "answered":
                 if args.ids is not None:
                     ids = checked_answer_ids(args.ids, entries)
+                    paired = {entry["id"] for entry in entries if entry.get("id") and backlog_confirmation_pair(entry)}
+                    if any(key.partition(":")[0] in paired for key in ids):
+                        raise ValueError("Backlog の承認と補足は Claude Code の専用画面で回答してください")
                     refused = []
                 else:
                     before = datetime.fromisoformat(args.before)
                     before = before if before.tzinfo else before.astimezone()
-                    earlier = [ask for ask in asks if ask.at is not None and ask.at < before]
+                    earlier = [ask for ask in asks if ask.at is not None and ask.at < before
+                               and not backlog_confirmation_pair(ask.report)]
                     found = answer_evidence.from_arguments(args, answers_path())
                     shared = answer_evidence.shared_questions(entries)
                     ids = [ask.report["id"] for ask in earlier
