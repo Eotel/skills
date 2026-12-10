@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --no-project --no-config --python >=3.12
 """Make the agent that runs this the triage lane of the Orca worktree it runs in.
 
 usage: join_lane.py [--spawn-lane PATH] [WORD ...]
