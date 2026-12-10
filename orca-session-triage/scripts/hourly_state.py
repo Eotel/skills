@@ -696,8 +696,12 @@ def question_ask(item: dict, entries: list[dict]) -> tuple[str, frozenset[int]] 
 
 def active_question_records(questions: dict, entries: list[dict]) -> dict:
     closed = backlog_closures(entries)
+    if not closed:
+        return questions
+    bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                          lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
     return {key: question for key, question in questions.items()
-            if not any(ident in closed for ident, _ in ask_state.references(question, entries))}
+            if not any(ident in closed for ident, _ in ask_state.references(question, entries, bindings=bindings))}
 
 
 def backlog_closures(entries: list[dict]) -> dict[str, str | None]:
@@ -1642,13 +1646,16 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
     if key not in data["questions"]:
         raise ValueError(f"unknown question id: {key}")
     question = data["questions"][key]
-    entries = inbox_entries()
-    closed = backlog_closures(entries)
-    for ident, _ in ask_state.references(question, entries):
-        if replacement := closed.get(ident):
-            raise ValueError(f"確認 {ident} は更新されています。新しい確認 {replacement} を参照してください。")
-        if ident in closed:
-            raise ValueError(f"確認 {ident} は受付を終了しています。")
+    if not answering.replace_reason:
+        entries = inbox_entries()
+        closed = backlog_closures(entries)
+        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                              lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+        for ident, _ in ask_state.references(question, entries, bindings=bindings):
+            if replacement := closed.get(ident):
+                raise ValueError(f"確認 {ident} は更新されています。新しい確認 {replacement} を参照してください。")
+            if ident in closed:
+                raise ValueError(f"確認 {ident} は受付を終了しています。")
     if question.get("withdrawn_at"):
         return {"id": key, **question, "state": "withdrawn", "recorded": False}
     if skip_recorded and question["answer"] is not None and not answering.replace_reason:
@@ -1658,7 +1665,7 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
             else recorded_at(answering.answered_at))
     answer = answering.answer if prechecked else stamped_answer(answering.answer, when)
     earlier = {name: question.get(name) for name in ("answer", "answered_at", "answered_in")}
-    if answering.replace_reason and question["answer"] is not None and question["answer"] != answer:
+    if answering.replace_reason and question["answer"] != answer:
         # A checked reading replaces the answer; the one it replaces stays beside it with the reason.
         question.setdefault("replaced", []).append(
             {**earlier, "reason": answering.replace_reason, "replaced_at": stamp()})
@@ -1671,7 +1678,7 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
                         answered_by=inbox_read.answer_sender())
     elif not prechecked and not question.get("answered_by"):
         question["answered_by"] = inbox_read.answer_sender()
-    return {"id": key, **question, **({"correction_requested_at": stamp()} if answering.replace_reason else {})}
+    return {"id": key, **question}
 
 
 ASKED_KEYS = frozenset(("ask", "row", "final_message", "decision", "question", "asked_at", "covers", "session", "header"))
@@ -2773,9 +2780,6 @@ def main(argv: list[str] | None = None) -> int:
                 claude_only = {row["id"] for row in entries if inbox_read.backlog_confirmation_pair(row)}
                 planned_answers = [answer for answer in planned_answers if answer.how == inbox_read.HOURLY_CORRECTION
                                    or not any(ref.partition(":")[0] in claude_only for ref in answer.ids)]
-            if args.action in ("answered", "answered-many"):
-                for item in items:
-                    item.pop("correction_requested_at", None)
             if writes:
                 save(path, data)
             for answer in planned_answers:

@@ -101,7 +101,7 @@ def hourly_answers(items: list[tuple[int | None, dict]]) -> list[InboxAnswer]:
             if number is None:
                 raise
             raise ValueError(f"nothing was recorded\nline {number}: {error}") from error
-        replacement = item.get("correction_requested_at") or (item.get("replaced") or [{}])[-1].get("replaced_at")
+        replacement = (item.get("replaced") or [{}])[-1].get("replaced_at")
         grouped: dict[tuple[str, str], list[str]] = {}
         for key in checked:
             whole, _, part = key.partition(":")
@@ -117,7 +117,8 @@ def hourly_answers(items: list[tuple[int | None, dict]]) -> list[InboxAnswer]:
                     newest = max(parts, key=lambda item: datetime.fromisoformat(item["ts"]))
                     previous = {**newest, "note": answer_text(parts)}
             if previous is None or previous.get("how") not in inbox_read.SUBSTANTIVE_ANSWERS:
-                how, at = inbox_read.HOURLY_ANSWER, item["answered_at"]
+                how, at = (inbox_read.HOURLY_CORRECTION, replacement) if replacement else (
+                    inbox_read.HOURLY_ANSWER, item["answered_at"])
             elif (replacement and previous.get("note") != item["answer"] and previous.get("ts")
                   and datetime.fromisoformat(previous["ts"]) <= datetime.fromisoformat(replacement)):
                 how, at = inbox_read.HOURLY_CORRECTION, replacement
