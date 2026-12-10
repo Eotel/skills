@@ -132,7 +132,9 @@ text, option labels or `multiSelect` differ, and names the question to ask.
 If the Backlog confirmation includes a separate question for additional instructions, use both
 questions from the same batch in one AskUserQuestion call and relay the two answers with their
 question numbers. A request to change the post or a condition on posting belongs in the approval
-question's hold response.
+question's hold response. If only one answer was recorded, or `inbox questions` reports
+the confirmation under `incomplete_backlog_reviews`, have the author withdraw the entire
+confirmation and prepare it again.
 When `send --ask` delivers an answer, it records the same answer and time in
 each hourly question whose `covers` names that ask and each known
 `answer:<lane>::<ask id>` decision key. Numbered answers settle only the

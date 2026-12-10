@@ -637,7 +637,7 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
                 if (question.get("question") != expected["question"]
                         or bool(question.get("multiSelect")) != expected["multiSelect"]
                         or labels != sorted(option["label"] for option in expected["options"])
-                        or len(parts) == 2 and question.get("options") != expected["options"]):
+                        or inbox_read.backlog_confirmation_pair(ask) and question != expected):
                     reasons.append(
                         f"「{question.get('header') or ask_id[:8]}」は backlog-post の投稿の確認 {ask_id[:8]} です。"
                         "backlog-post は、問いの文面と選択肢の名前が完全に一致する答えだけを投稿の許可として数えます。"
@@ -648,9 +648,9 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
     for ask_id in dict.fromkeys(key.partition(":")[0] for key in sorted(keys)):
         ask = asks.get(ask_id, {})
         parts = inbox_read.questions_of(ask)
-        if (inbox_read.backlog_confirmation(ask) and len(parts) == 2
-                and not {f"{ask_id}:1", f"{ask_id}:2"} <= keys):
+        if inbox_read.backlog_confirmation_pair(ask) and not {f"{ask_id}:1", f"{ask_id}:2"} <= keys:
             reasons.append(f"確認 {ask_id[:8]} の承認と補足は同じ質問画面で伺ってください。"
+                           "片方が回答済みの場合は、担当が確認全体を取り下げてから作り直してください。"
                            + json.dumps([inbox_read.ask_user_question(part) for part in parts], ensure_ascii=False))
     return reasons
 
@@ -730,7 +730,24 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
 OUTWARD = re.compile(r"投稿|merge|マージ|送(?:る|り|っ|信)|push|本番", re.IGNORECASE)
 
 
-def noted_outward_answers(hook_input: dict[str, Any]) -> list[str]:
+def incomplete_backlog_answers(hook_input: dict, entries: list[dict]) -> list[str]:
+    if hook_input.get("tool_name") != "AskUserQuestion":
+        return []
+    response = hook_input.get("tool_response")
+    if not isinstance(response, dict) or not isinstance(answers := response.get("answers"), dict):
+        return []
+    incomplete = []
+    for ask in entries:
+        if not inbox_read.backlog_confirmation_pair(ask):
+            continue
+        prompts = [inbox_read.ask_user_question(part)["question"] for part in ask["questions"]]
+        if any(prompt in answers for prompt in prompts) and not all(
+                isinstance(answers.get(prompt), str) and answers[prompt].strip() for prompt in prompts):
+            incomplete.append(ask["id"])
+    return incomplete
+
+
+def noted_outward_answers(hook_input: dict[str, Any], entries: list[dict]) -> list[str]:
     """Each answered question, as `header: chosen labels (メモ: notes)`, whose chosen option sends
     something out while the same question carries a note."""
     if hook_input.get("tool_name") != "AskUserQuestion":
@@ -739,12 +756,25 @@ def noted_outward_answers(hook_input: dict[str, Any]) -> list[str]:
     if not isinstance(response, dict):
         return []
     answers, annotations = response.get("answers") or {}, response.get("annotations") or {}
+    if not isinstance(annotations, dict) or not annotations:
+        return []
+    backlog_holds = {}
+    for ask in entries:
+        if not inbox_read.backlog_confirmation(ask) or not inbox_read.questions_of(ask):
+            continue
+        first = ask["questions"][0]
+        prompt = inbox_read.ask_user_question(first)
+        if any(option["label"] == "投稿を保留" for option in first["options"]):
+            label = "投稿を保留" + (inbox_read.RECOMMENDED_MARK if first.get("recommended") == "投稿を保留" else "")
+            backlog_holds[prompt["question"]] = (prompt, label)
     found = []
     for question in response.get("questions") or (hook_input.get("tool_input") or {}).get("questions") or []:
         text = question.get("question", "")
         note = (annotations.get(text) or {}).get("notes") if isinstance(annotations.get(text), dict) else None
         answer = answers.get(text)
         if not (isinstance(note, str) and note.strip() and isinstance(answer, str)):
+            continue
+        if backlog_holds.get(text) == (question, answer):
             continue
         picked = set(answer.split(", ")) | {answer}
         chosen = [option for option in question.get("options") or [] if option.get("label") in picked]
@@ -787,7 +817,11 @@ def answer_decision(hook_input: dict[str, Any], state: Path | None = None,
                     entries: list[dict] | None = None) -> dict[str, Any] | None:
     """A PostToolUse decision that puts the checks in front of Claude, or None."""
     reasons = []
-    if noted := noted_outward_answers(hook_input):
+    if incomplete := incomplete_backlog_answers(hook_input, entries or []):
+        identifiers = "、".join(incomplete)
+        reasons.append(f"確認 {identifiers} の承認と補足の片方しか回答されていません。"
+                       "担当が --withdraws で確認全体を取り下げてから作り直してください。")
+    if noted := noted_outward_answers(hook_input, entries or []):
         reasons.append("外へ出す操作の選択肢に、メモが付いた答えがあります。" + " / ".join(noted) +
                        "。担当へ許可として渡す前に、選択肢とメモの読みを 1 問で確かめてください。"
                        "確かめた答えは hourly_state.py answered --replace-reason-file で記録を置き換えます。")

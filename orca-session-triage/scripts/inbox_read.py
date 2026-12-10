@@ -613,6 +613,10 @@ def backlog_confirmation(ask: dict) -> bool:
     return isinstance(report, dict) and report.get("phase") == "review"
 
 
+def backlog_confirmation_pair(ask: dict) -> bool:
+    return backlog_confirmation(ask) and len(questions_of(ask)) == 2
+
+
 def is_handoff(item: dict) -> bool:
     """The facts separator handoff.py adds to every handoff, even without a session signature."""
     return "—— 送る直前に道具が足した事実 ——" in str(item.get("text") or "").splitlines()
@@ -1052,18 +1056,28 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
     taken = {question.id: claim for question in questions
              if (claim := question_claim(claims, question.report["id"], int(question.id.rsplit(":", 1)[1])))}
     claimed = [{"id": question_id, **claim.view()} for question_id, claim in taken.items()]
-    questions = [question for question in questions if question.id not in taken]
+    pairs = {question.report["id"] for question in questions if backlog_confirmation_pair(question.report)}
+    pending = {question.id for question in questions}
+    incomplete = {ask_id for ask_id in pairs if not {f"{ask_id}:1", f"{ask_id}:2"} <= pending}
+    claimed_pairs = {question_id.partition(":")[0] for question_id in taken} & pairs
+    blocked_pairs = incomplete | claimed_pairs
+    questions = [question for question in questions
+                 if question.id not in taken and question.report["id"] not in blocked_pairs]
     if after is not None:
         order = order if order is not None else [question.id for question in questions]
         if after not in order:
             raise ValueError(f"no structured question has id {after}")
         place = {question_id: index for index, question_id in enumerate(order)}
-        questions = [question for question in questions if place.get(question.id, -1) > place[after]]
+        cursor = place[after]
+        ask_id, _, number = after.partition(":")
+        if number == "1" and ask_id in pairs - blocked_pairs:
+            cursor -= 1
+        questions = [question for question in questions if place.get(question.id, -1) > cursor]
     batch = questions[:QUESTIONS_PER_BATCH]
     if len(questions) > len(batch):
         report = batch[-1].report
         if (report["id"] == questions[len(batch)].report["id"]
-                and backlog_confirmation(report) and len(questions_of(report)) == 2):
+                and backlog_confirmation_pair(report)):
             batch.pop()
     left = len(questions) - len(batch)
     shown = [ask_user_question(question.question) for question in batch]
@@ -1076,6 +1090,7 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
                    "handle": question.report.get("handle") or "", "ts": question.report.get("ts") or "",
                    "issue": question.question.get("issue") or ""} for question in batch],
         "remaining": left, "next_after": batch[-1].id if left else None, "claimed": claimed,
+        **({"incomplete_backlog_reviews": sorted(incomplete)} if incomplete else {}),
     }
 
 

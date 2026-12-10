@@ -318,13 +318,62 @@ class AskStateTests(unittest.TestCase):
         second = json.loads(self.run_tool("inbox_read.py", "questions", "--after", first["next_after"]).stdout)
         self.assertEqual([item["id"] for item in first["items"]], ["older:1", "older:2", "older:3"])
         self.assertEqual([item["id"] for item in second["items"]], [f"{self.ASK}:1", f"{self.ASK}:2"])
+        from_old_cursor = self.run_tool("inbox_read.py", "questions", "--after", f"{self.ASK}:1")
+        self.assertEqual(json.loads(from_old_cursor.stdout)["items"], second["items"])
 
+        self.write_lines(self.claims, [{"id": f"{self.ASK}:2", "by": "/w/lead", "ts": self.AT}])
+        claimed = json.loads(self.run_tool("inbox_read.py", "questions", "--provider", "codex").stdout)
+        self.assertEqual([item["id"] for item in claimed["items"]], ["older:1", "older:2", "older:3"])
+        self.assertEqual([item["id"] for item in claimed["claimed"]], [f"{self.ASK}:2"])
+        self.claims.unlink()
+
+        renamed = {**second["questions"][1], "header": "追加の指示"}
+        changed = self.lead_asks(approval, "toolu_changed_backlog", renamed)
+        self.assertIn("permissionDecisionReason", changed.stdout)
         refused = self.lead_asks(approval, "toolu_partial_backlog")
         self.assertIn("同じ質問画面", json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertFalse(self.claimed())
         allowed = self.lead_asks(approval, "toolu_paired_backlog", second["questions"][1])
         self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly"), (f"{self.ASK}:2", "/w/hourly")])
+
+    def test_backlog_confirmation_records_hold_notes_and_rejects_partial_answers(self) -> None:
+        approval = self.backlog_confirmation()
+        row = json.loads(self.inbox.read_text())
+        row["questions"].append({**self.question, "question": f"確認 {self.ASK[:8]} の補足はありますか？",
+                                 "header": "別件の補足"})
+        self.write_lines(self.inbox, [row])
+        supplement = json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"][1]
+        call = "toolu_backlog_response"
+        allowed = self.lead_asks(approval, call, supplement)
+        self.assertEqual(allowed.stdout, "", allowed.stderr)
+
+        def post(answers: dict, notes: str = "") -> dict:
+            questions = [approval, supplement]
+            hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
+                    "tool_name": "AskUserQuestion", "tool_input": {"questions": questions},
+                    "hook_event_name": "PostToolUse", "tool_response": {
+                        "questions": questions, "answers": answers,
+                        "annotations": {approval["question"]: {"notes": notes}} if notes else {},
+                    }}
+            result = self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout) if result.stdout else {}
+
+        choice = "この内容で投稿を許可"
+        partial = post({approval["question"]: choice})
+        self.assertIn("確認全体を取り下げ", partial["reason"])
+        self.assertFalse(self.answers.exists())
+        noted = post({approval["question"]: choice, supplement["question"]: "補足なし"}, "投稿前に確認してください。")
+        self.assertIn("メモが付いた答え", noted["reason"])
+        self.assertFalse(self.answers.exists())
+
+        hold = approval["options"][0]["label"]
+        note = "本文の金額を修正してください。"
+        self.assertEqual(post({approval["question"]: hold, supplement["question"]: "補足なし"}, note), {})
+        records = [json.loads(line) for line in self.answers.read_text().splitlines()]
+        self.assertEqual([(record["id"], record["note"]) for record in records],
+                         [(f"{self.ASK}:1", f"{hold}\n{note}"), (f"{self.ASK}:2", "補足なし")])
 
     def test_a_reworded_backlog_post_confirmation_is_refused_with_the_question_to_ask_as_is(self) -> None:
         # 12/09 11:47: the hourly tab reworded backlog-post's confirmation 061b6d42, the user allowed the post,
