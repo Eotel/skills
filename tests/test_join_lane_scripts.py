@@ -64,6 +64,9 @@ class JoinLaneTests(unittest.TestCase):
             "a brief path with a space": (("QA", "Plan.md"), ["--join", f"--brief={(self.root / 'QA Plan.md').resolve()}"]),
             "an issue URL with a trailing slash": ((ISSUE + "/",), ["--join", f"--topic={ISSUE}"]),
             "a PR URL with a fragment": ((PR + "#issuecomment-1",), ["--join", f"--topic={PR}"]),
+            "two URLs joined by a comma": ((f"{ISSUE}/、{PR}",), ["--join", f"--topic={ISSUE}", f"--topic={PR}"]),
+            "an instruction right after a URL": ((f"{PR}#issuecomment-1、表を修正",),
+                                                 ["--join", f"--topic={PR}", f"--prompt={PR}#issuecomment-1、表を修正"]),
         }
         (self.root / "QA Plan.md").write_text("# QA\n", encoding="utf-8")
         for name, (words, expected) in cases.items():
@@ -80,10 +83,13 @@ class JoinLaneTests(unittest.TestCase):
         self.assertIn("term_other", done.stdout)
 
     def test_a_harness_without_join_is_told_to_update(self) -> None:
-        done, _ = self.join("README を直す", result={}, status=2,
-                            stderr="spawn-lane: error: unrecognized arguments: --join")
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("更新", done.stdout)
+        refusals = {"with a brief": "spawn-lane: error: unrecognized arguments: --join",
+                    "without a brief": "spawn-lane: error: the following arguments are required: --brief"}
+        for case, stderr in refusals.items():
+            with self.subTest(case):
+                done, _ = self.join("README を直す", result={}, status=2, stderr=stderr)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("更新", done.stdout)
 
     def test_a_mac_without_spawn_lane_is_told_where_to_run_it(self) -> None:
         done = subprocess.run([sys.executable, str(SCRIPT), "--spawn-lane", str(self.root / "missing"), "README を直す"],

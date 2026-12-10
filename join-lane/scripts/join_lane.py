@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 RECORD = re.compile(r"(https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+"
-                    r"|https://[\w-]+\.backlog\.(?:com|jp)/view/[A-Z][A-Z0-9_]*-\d+)(?:[/?#]\S*)?")
+                    r"|https://[\w-]+\.backlog\.(?:com|jp)/view/[A-Z][A-Z0-9_]*-\d+)(?:[/?#][\w./?#=&%~+:-]*)?")
 
 
 def default_spawn_lane() -> Path:
@@ -84,7 +84,8 @@ def main(argv: list[str]) -> int:
     if result.get("joined"):
         print(result["instructions"])
         return 0
-    if "unrecognized arguments: --join" in launched.stderr:
+    if launched.returncode == 2 and ("unrecognized arguments: --join" in launched.stderr
+                                     or "the following arguments are required: --brief" in launched.stderr):
         print(f"担当になれませんでした: この Mac の harness（{args.spawn_lane}）は --join に対応していません")
         print("次の操作: --join に対応した Eotel harness のリリースに更新してから、もう一度実行する")
         return 1
