@@ -2773,6 +2773,9 @@ def main(argv: list[str] | None = None) -> int:
                 claude_only = {row["id"] for row in entries if inbox_read.backlog_confirmation_pair(row)}
                 planned_answers = [answer for answer in planned_answers if answer.how == inbox_read.HOURLY_CORRECTION
                                    or not any(ref.partition(":")[0] in claude_only for ref in answer.ids)]
+            if args.action in ("answered", "answered-many"):
+                for item in items:
+                    item.pop("correction_requested_at", None)
             if writes:
                 save(path, data)
             for answer in planned_answers:
