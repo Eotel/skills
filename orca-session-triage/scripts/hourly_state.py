@@ -695,11 +695,16 @@ def question_ask(item: dict, entries: list[dict]) -> tuple[str, frozenset[int]] 
 
 
 def active_question_records(questions: dict, entries: list[dict]) -> dict:
-    withdrawn = inbox_read.withdrawal_times(entries)
-    closed = inbox_read.superseded_backlog_asks(entries).keys() | {
-        item["id"] for item in entries if item.get("id") in withdrawn and inbox_read.backlog_confirmation(item)}
+    closed = backlog_closures(entries)
     return {key: question for key, question in questions.items()
-            if not (ref := question_ask(question, entries)) or ref[0] not in closed}
+            if not any(ident in closed for ident, _ in ask_state.references(question, entries))}
+
+
+def backlog_closures(entries: list[dict]) -> dict[str, str | None]:
+    withdrawn = inbox_read.withdrawal_times(entries)
+    reviews = {item["id"] for item in entries if item.get("id") and inbox_read.backlog_confirmation(item)}
+    return {**{key.partition(":")[0]: None for key in withdrawn if key.partition(":")[0] in reviews},
+            **inbox_read.superseded_backlog_asks(entries)}
 
 
 def withdrawn_by(ask: tuple[str, frozenset[int]] | None, entries: list[dict]) -> list[dict]:
@@ -742,7 +747,8 @@ def headline(question: str) -> str:
 def workspace_comment(data: dict, workspace: str) -> str:
     """「要判断: 」 and the headline of each question asked in the workspace still open, in the order recorded, then
     the line of its last run; either is left out when there is none, so with neither the comment is empty."""
-    asked = [headline(item["question"]) for item in data["questions"].values()
+    active = active_question_records(data["questions"], inbox_entries())
+    asked = [headline(item["question"]) for item in active.values()
              if item.get("asked_in") == workspace and item["answer"] is None and not item.get("withdrawn_at")]
     lines = [f"{DECISION_MARKER}: " + "／".join(asked)] if asked else []
     run = data["comments"].get(workspace, {}).get("run")
@@ -1636,14 +1642,13 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
     if key not in data["questions"]:
         raise ValueError(f"unknown question id: {key}")
     question = data["questions"][key]
-    if question.get("ask_id") or str(question.get("decision") or "").startswith("ask:"):
-        entries = inbox_entries()
-        ref = question_ask(question, entries)
-        if ref and (replacement := inbox_read.superseded_backlog_asks(entries).get(ref[0])):
-            raise ValueError(f"確認 {ref[0]} は更新されています。新しい確認 {replacement} を参照してください。")
-        if ref and ref[0] in inbox_read.withdrawal_times(entries) and any(
-                row.get("id") == ref[0] and inbox_read.backlog_confirmation(row) for row in entries):
-            raise ValueError(f"確認 {ref[0]} は受付を終了しています。")
+    entries = inbox_entries()
+    closed = backlog_closures(entries)
+    for ident, _ in ask_state.references(question, entries):
+        if replacement := closed.get(ident):
+            raise ValueError(f"確認 {ident} は更新されています。新しい確認 {replacement} を参照してください。")
+        if ident in closed:
+            raise ValueError(f"確認 {ident} は受付を終了しています。")
     if question.get("withdrawn_at"):
         return {"id": key, **question, "state": "withdrawn", "recorded": False}
     if skip_recorded and question["answer"] is not None and not answering.replace_reason:
@@ -1666,7 +1671,7 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
                         answered_by=inbox_read.answer_sender())
     elif not prechecked and not question.get("answered_by"):
         question["answered_by"] = inbox_read.answer_sender()
-    return {"id": key, **question}
+    return {"id": key, **question, **({"correction_requested_at": stamp()} if answering.replace_reason else {})}
 
 
 ASKED_KEYS = frozenset(("ask", "row", "final_message", "decision", "question", "asked_at", "covers", "session", "header"))

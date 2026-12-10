@@ -677,7 +677,9 @@ def withdrawal_times(entries: list[dict]) -> dict[str, datetime]:
             if ((at := asked_at(report)) and (opened := asked_at(ask)) and opened <= at
                     and scope.get("mode") == "approval"
                     and all(scope.get(key) == item.get(key) for key in ("space", "key", "report"))
-                    and (all(ask.get(key) == report.get(key) for key in ("host", "repo", "worktree"))
+                    and (item["phase"] == "posted" and report.get("host") == ask.get("host")
+                         and type(item.get("comment_id")) is int and item["comment_id"] > 0
+                         or all(ask.get(key) == report.get(key) for key in ("host", "repo", "worktree"))
                          or claimed_backlog_review(ask, entries[entries.index(ask) + 1:index], report))):
                 withdrawn[ask["id"]] = min(at, withdrawn.get(ask["id"], at))
         if not report.get("withdraws") or not (at := asked_at(report)):
@@ -991,8 +993,10 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
             fcntl.flock(log_lock, fcntl.LOCK_EX)
             entries = inbox_entries(live_inbox)
             open_keys = open_claim_keys(open_asks(entries, answered_ids(answers) | set(withdrawal_times(entries))))
+            paired = {entry["id"] for entry in entries if entry.get("id") and backlog_confirmation_pair(entry)}
             for ident in ids:
-                if not {f"{ident}:1", f"{ident}:2"} <= open_keys:
+                ask_id = ident.partition(":")[0]
+                if ident not in open_keys or (ask_id in paired and not {f"{ask_id}:1", f"{ask_id}:2"} <= open_keys):
                     raise ValueError(f"確認 {ident} は受付を終了したか、片方の回答が記録されています")
         stream = locks.enter_context(path.open("a+", encoding="utf-8")) if path.exists() else None
         if stream is not None:
@@ -1576,7 +1580,9 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     try:
                         taken = record_claims(claims_path(), [ident], by, open_keys, args.take_over,
-                                              expected=permission.previous, live_inbox=inbox if ident in paired else None)
+                                              expected=permission.previous, live_inbox=inbox if any(
+                                                  entry.get("id") == ident.partition(":")[0]
+                                                  and backlog_confirmation(entry) for entry in entries) else None)
                     except ValueError as error:
                         print(f"inbox-read: claim 拒否 {ident} | {error}", file=sys.stderr)
                         continue

@@ -695,7 +695,13 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
             changes.append(f"ask {', '.join(wanted)}。{hourly_runtime.later_run_note(run)}")
     if changes:
         return deny(list(dict.fromkeys(changes)))
-    if taken := inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys):
+    live_inbox = inbox_read.paths()[0] if any(inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))
+                                             for key in wanted) else None
+    try:
+        taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox)
+    except ValueError as error:
+        return deny([str(error)])
+    if taken:
         return deny([f"ask {claim.id} は {inbox_read.claim_label(claim)}。重ねて伺わないでください。" for claim in taken])
     scan_sessions.write_json_atomically(path, {"cwd": cwd, "parts": bindings})
     return None

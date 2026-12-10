@@ -101,7 +101,7 @@ def hourly_answers(items: list[tuple[int | None, dict]]) -> list[InboxAnswer]:
             if number is None:
                 raise
             raise ValueError(f"nothing was recorded\nline {number}: {error}") from error
-        replacement = (item.get("replaced") or [{}])[-1].get("replaced_at")
+        replacement = item.get("correction_requested_at") or (item.get("replaced") or [{}])[-1].get("replaced_at")
         grouped: dict[tuple[str, str], list[str]] = {}
         for key in checked:
             whole, _, part = key.partition(":")
