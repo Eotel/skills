@@ -326,8 +326,9 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 else:
                     continue
                 text = "\n".join(parts) or answer
-                after_post = frozenset(ref[0] for ref in refs if ref[0] in posted
-                                       and ask_state.covered(ref, manual_records, entries))
+                after_post = frozenset(ref[0] for ref in refs if ask_state.covered(ref, manual_records, entries)
+                                       and any(inbox_read.backlog_approval_for(posted, f"{ref[0]}:{part}" if part else ref[0])
+                                               for part in ref[1] or (None,)))
                 changed.append(hourly_state.record_answer(data, hourly_state.Answering(id=key, answer=text, answered_at=when),
                                                           prechecked=bool(refs) and (is_delivery or bool(bindings)),
                                                           delivered_after_post=after_post, entries=entries if is_delivery else None))

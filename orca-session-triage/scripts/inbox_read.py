@@ -731,25 +731,41 @@ def backlog_post_receipts(entries: list[dict], retired: Mapping[str, datetime]) 
 
 
 def posted_backlog_approvals(entries: list[dict], retired: Mapping[str, datetime]) -> dict[str, dict]:
-    receipts = backlog_post_receipts(entries, retired)
-    sources = {ref.partition(":")[0]: item for item in receipts.values()
-               if isinstance(ref := item.get("approved_ask"), str)}
-    return sources | receipts
+    return backlog_approval_references(entries, backlog_post_receipts(entries, retired).values())
 
 
-def backlog_sends_in_progress(entries: list[dict]) -> dict[str, tuple[str, str, int | None]]:
+def backlog_sends_in_progress(entries: list[dict]) -> dict[str, dict]:
     closed = withdrawal_times(entries)
-    active = {}
-    for row in entries:
-        report = row.get("backlog_report") or {}
-        if (report.get("phase") != "sending" or not isinstance(ask := report.get("ask"), str) or ask in closed
-                or not isinstance(key := report.get("key"), str)):
-            continue
-        active[ask] = key, ask, None
-        if isinstance(source := report.get("approved_ask"), str):
-            source_id, _, number = source.partition(":")
-            active[source_id] = key, ask, int(number) if number.isdigit() else None
-    return active
+    return backlog_approval_references(entries, (item for row in entries
+                                       if (item := row.get("backlog_report") or {}).get("phase") == "sending"
+                                       and isinstance(ask := item.get("ask"), str) and ask not in closed))
+
+
+def backlog_approval_references(entries: list[dict], items: Iterable[dict]) -> dict[str, dict]:
+    paired = {row["id"] for row in entries if row.get("id") and backlog_confirmation_pair(row)}
+    references = {}
+    for item in items:
+        references[item["ask"]] = item
+        if isinstance(source := item.get("approved_ask"), str):
+            ask, _, number = source.partition(":")
+            if ask in paired:
+                references[ask] = item
+            elif number.isdecimal():
+                references[f"{ask}:{int(number)}"] = item
+    return references
+
+
+def backlog_approval_for(references: Mapping[str, dict], ref: str, *, scope: tuple[str, str] | None = None,
+                         approval_only: bool = False) -> dict | None:
+    ask, _, number = ref.partition(":")
+    if number:
+        part = int(number) if number.isdecimal() else None
+        choices = [references.get(f"{ask}:{part}")] if part is not None else []
+        if not approval_only or part == 1:
+            choices.append(references.get(ask))
+    else:
+        choices = [references.get(ask), *(item for part, item in references.items() if part.startswith(f"{ask}:"))]
+    return next((item for item in choices if item and (scope is None or (item.get("space"), item.get("key")) == scope)), None)
 
 
 def ledger_owners(proposal_ids: list[str]) -> dict[str, str]:
