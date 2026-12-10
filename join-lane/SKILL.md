@@ -14,9 +14,12 @@ the worktree for the records it owns. Nothing is sent to another agent.
 ## Run
 
 Run `scripts/join_lane.py` (path relative to this skill) with what the user
-typed after the command as its arguments, unchanged:
+typed after the command as one quoted argument after `--`, unchanged:
 
-    scripts/join_lane.py <what the user typed>
+    scripts/join_lane.py -- '<what the user typed>'
+
+It needs an Eotel harness release whose `spawn-lane` has `--join`; on an older
+one it stops and says to update.
 
 The brief is the issue or PR Orca links to the worktree when nothing is given,
 the file when one `.md` brief file is given, a brief naming the URLs when only issue

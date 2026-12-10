@@ -3,7 +3,7 @@
 
 usage: join_lane.py [--spawn-lane PATH] [WORD ...]
   WORD  what the user typed after /join-lane, unchanged. Nothing: the issue or PR Orca links
-        to the worktree. One .md file: that brief. GitHub issue or PR URLs (or Backlog view
+        to the worktree. A .md file: that brief. GitHub issue or PR URLs (or Backlog view
         URLs) only: a brief that names them. Any other text: the first instruction, with the
         URLs in it also passed as the lane's records (--topic).
   --spawn-lane  Eotel harness spawn-lane (default: $ORCA_BRIEFS_BIN/spawn-lane, else
@@ -23,7 +23,8 @@ import re
 import subprocess
 import sys
 
-RECORD = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+|https://[\w-]+\.backlog\.(?:com|jp)/view/[A-Z][A-Z0-9_]*-\d+")
+RECORD = re.compile(r"(https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+"
+                    r"|https://[\w-]+\.backlog\.(?:com|jp)/view/[A-Z][A-Z0-9_]*-\d+)(?:[/?#]\S*)?")
 
 
 def default_spawn_lane() -> Path:
@@ -32,11 +33,20 @@ def default_spawn_lane() -> Path:
     return Path.home() / ".local/share/eotel-harness/current/bin/spawn-lane"
 
 
+def brief_file(text: str) -> Path | None:
+    if not text.endswith(".md"):
+        return None
+    try:
+        path = Path(text).expanduser()
+    except RuntimeError:
+        return None
+    return path.resolve() if path.is_file() else None
+
+
 def lane_options(words: list[str]) -> list[str]:
     text = " ".join(words).strip()
-    brief = Path(text).expanduser()
-    if len(words) == 1 and brief.suffix == ".md" and brief.is_file():
-        return [f"--brief={brief.resolve()}"]
+    if brief := brief_file(text):
+        return [f"--brief={brief}"]
     records = list(dict.fromkeys(RECORD.findall(text)))
     options = [f"--topic={record}" for record in records]
     if RECORD.sub("", text).strip(" \t\n,、"):
@@ -58,10 +68,12 @@ def outcome(stdout: str) -> dict:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--spawn-lane", type=Path, default=default_spawn_lane())
-    head = argv[:2] if argv[:1] == ["--spawn-lane"] else argv[:1] if argv[:1] in (["-h"], ["--help"]) else []
+    head = argv[:2] if argv[:1] == ["--spawn-lane"] else argv if argv in (["-h"], ["--help"]) else []
     args = parser.parse_args(head)
+    words = argv[len(head):]
+    words = words[1:] if words[:1] == ["--"] else words
     try:
-        launched = subprocess.run([str(args.spawn_lane), "--join", *lane_options(argv[len(head):])],
+        launched = subprocess.run([str(args.spawn_lane), "--join", *lane_options(words)],
                                   capture_output=True, text=True, check=False)
     except OSError as exc:
         print(f"担当になれませんでした: spawn-lane を実行できません（{args.spawn_lane}: {exc.strerror}）")
@@ -72,10 +84,17 @@ def main(argv: list[str]) -> int:
     if result.get("joined"):
         print(result["instructions"])
         return 0
+    if "unrecognized arguments: --join" in launched.stderr:
+        print(f"担当になれませんでした: この Mac の harness（{args.spawn_lane}）は --join に対応していません")
+        print("次の操作: --join に対応した Eotel harness のリリースに更新してから、もう一度実行する")
+        return 1
     if result.get("brief_already_delivered"):
-        print(f"この作業場は担当になっています（{result.get('handle')}）。指示書 {result.get('brief')} に従って進めてください。")
-        return 0
-    reason = result.get("why") or launched.stdout.strip() or f"spawn-lane が終了コード {launched.returncode} で停止しました"
+        print(f"担当になれませんでした: 指示書は別の agent {result.get('handle')} に送達済みです")
+        print("次の操作: 送達先の agent のタブで作業する")
+        return 1
+    stderr = launched.stderr.strip().splitlines()
+    reason = (result.get("why") or (stderr[-1] if stderr else "")
+              or f"spawn-lane が終了コード {launched.returncode} で停止しました")
     print(f"担当になれませんでした: {reason}")
     if result.get("next_action"):
         print(f"次の操作: {result['next_action']}")
