@@ -29,6 +29,7 @@ from __future__ import annotations
 from contextlib import suppress
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+import fcntl
 from functools import cache
 import hashlib
 import json
@@ -148,7 +149,8 @@ def question_decision(hook_input: dict[str, Any], orca: str, state_dir: Path,
 
 def direct_input_reasons(asks: dict[str, dict], labels: dict[str, list[str]], numbers: dict[str, set[int]],
                          unmatched: set[str], state_dir: Path, orca: str) -> list[str]:
-    prompts = lane_input.direct_prompts(asks, orca)
+    prompts = lane_input.direct_prompts({key: ask for key, ask in asks.items()
+                                         if not inbox_read.backlog_confirmation_pair(ask)}, orca)
     if not prompts:
         return []
     path = state_dir / "ask-lane-input-shown.json"
@@ -404,12 +406,6 @@ def unbound_question_reasons(index: int, question: dict, asks: list[inbox_read.O
     return []
 
 
-def backlog_confirmation(ask: dict) -> bool:
-    """An ask backlog-post sent to confirm a post: it counts an answer only to the question as printed."""
-    report = ask.get("backlog_report")
-    return isinstance(report, dict) and report.get("phase") == "review"
-
-
 def followup_reasons(questions: list[dict], bindings: dict[int, list[str]], entries: list[dict],
                      state_dir: Path) -> list[str]:
     """Once per pair, the asks the same lane sent after a bound ask, unless the question cites them."""
@@ -431,7 +427,7 @@ def followup_reasons(questions: list[dict], bindings: dict[int, list[str]], entr
                 shown[f"{ask_id}>{item.get('id')}"] = datetime.now(timezone.utc).isoformat()
             advice = ("backlog-post の投稿の確認なので、問いに後続の ask の ID を追記しないでください。"
                       "前提が変わっていなければ同じ問いをもう一度呼ぶと通ります。変わっていれば、担当に確認を作り直させてください。"
-                      if backlog_confirmation(ask) else
+                      if inbox_read.backlog_confirmation(ask) else
                       "前提が変わっていないかを読み、後続の ask の ID を「後続 <ID>」の形で問いに引用して伺い直してください。"
                       "変わっていなければ、同じ問いをもう一度呼ぶと通ります。")
             reasons.append(f"「{question.get('header') or question.get('question')}」の ask {ask_id[:8]}"
@@ -498,8 +494,11 @@ def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str
             if token.lower().partition(":")[0] not in acknowledged]
         tokens = cited or [token for token in re.findall(rf"(?<![\w-]){ASK_REFERENCE}(?![\w-])", presented)
                            if token.lower().partition(":")[0] not in acknowledged]
-        named = [ref for token in tokens if (ref := ask_state.reference(token, entries))]
-        if cited and len(cited) != len(named):
+        exact = [(entry["id"], frozenset((number,))) for entry in entries if inbox_read.backlog_confirmation_pair(entry)
+                 for number, part in enumerate(entry["questions"], start=1)
+                 if text == inbox_read.ask_user_question(part)["question"]]
+        named = exact or [ref for token in tokens if (ref := ask_state.reference(token, entries))]
+        if not exact and cited and len(cited) != len(named):
             continue
         numbered = [ref for ref in named if ref[1] and (entry := next(e for e in entries if e.get("id") == ref[0]))
                     and max(ref[1]) <= len(inbox_read.questions_of(entry))]
@@ -633,7 +632,7 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
         for key in dict.fromkeys(keys):
             ask_id, _, number = key.partition(":")
             ask = asks.get(ask_id, {})
-            if not backlog_confirmation(ask):
+            if not inbox_read.backlog_confirmation(ask):
                 continue
             parts = ask.get("questions") or []
             for part in ([parts[int(number) - 1]] if number.isdigit() and 0 < int(number) <= len(parts) else parts):
@@ -642,13 +641,23 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
                 expected = inbox_read.ask_user_question(part)
                 if (question.get("question") != expected["question"]
                         or bool(question.get("multiSelect")) != expected["multiSelect"]
-                        or labels != sorted(option["label"] for option in expected["options"])):
+                        or labels != sorted(option["label"] for option in expected["options"])
+                        or inbox_read.backlog_confirmation_pair(ask) and question != expected):
                     reasons.append(
                         f"「{question.get('header') or ask_id[:8]}」は backlog-post の投稿の確認 {ask_id[:8]} です。"
                         "backlog-post は、問いの文面と選択肢の名前が完全に一致する答えだけを投稿の許可として数えます。"
                         "この確認とは別の問いなら、その問いが扱う ask の ID を「ask <ID>」の形で引用してください。"
                         "この確認を伺うなら、言い換えや追記をせず、次の問いをそのまま伺ってください: "
                         + json.dumps(expected, ensure_ascii=False))
+    keys = {key for values in bindings.values() for key in values}
+    for ask_id in dict.fromkeys(key.partition(":")[0] for key in sorted(keys)):
+        ask = asks.get(ask_id, {})
+        parts = inbox_read.questions_of(ask)
+        if inbox_read.backlog_confirmation_pair(ask) and (
+                keys != {f"{ask_id}:1", f"{ask_id}:2"} or len(questions) != len(parts)):
+            reasons.append(f"確認 {ask_id[:8]} の承認と補足は同じ質問画面で伺ってください。"
+                           "片方が回答済みの場合は、担当が確認全体を取り下げてから作り直してください。"
+                           + json.dumps([inbox_read.ask_user_question(part) for part in parts], ensure_ascii=False))
     return reasons
 
 
@@ -686,7 +695,16 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
             changes.append(f"ask {', '.join(wanted)}。{hourly_runtime.later_run_note(run)}")
     if changes:
         return deny(list(dict.fromkeys(changes)))
-    if taken := inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys):
+    live_inbox = inbox_read.paths()[0] if any(inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))
+                                             for key in wanted) else None
+    paired = any(inbox_read.backlog_confirmation_pair(originals.get(key.partition(":")[0], {})) for key in wanted)
+    try:
+        taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,
+                                         session=hook_input["session_id"] if paired else None,
+                                         call=hook_input["tool_use_id"] if paired else None)
+    except ValueError as error:
+        return deny([str(error)])
+    if taken:
         return deny([f"ask {claim.id} は {inbox_read.claim_label(claim)}。重ねて伺わないでください。" for claim in taken])
     scan_sessions.write_json_atomically(path, {"cwd": cwd, "parts": bindings})
     return None
@@ -704,9 +722,45 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
     log = inbox_read.answers_path()
     recorded = inbox_read.answered_ids(log)
     withdrawn = inbox_read.withdrawal_times(entries)
-    claims = inbox_read.read_claims(inbox_read.claims_path())
+    claim_path = inbox_read.claims_path()
+    claims = inbox_read.read_claims(claim_path)
     questions = response.get("questions") or (hook_input.get("tool_input") or {}).get("questions") or []
     annotations = response.get("annotations") or {}
+    replies = {}
+    tagged = {key for refs in binding["parts"].values() for key in refs}
+    paired = {f"{ask['id']}:{number}": inbox_read.ask_user_question(part)
+              for ask in entries if inbox_read.backlog_confirmation_pair(ask)
+              and any(f"{ask['id']}:{number}" in tagged for number in (1, 2))
+              for number, part in enumerate(ask["questions"], start=1)}
+    if paired:
+        for key, question in paired.items():
+            whole = key.partition(":")[0]
+            if (key not in tagged or whole in withdrawn or key in withdrawn
+                    or (claim := claims.get(key)) is None or not ask_state.same_workspace(claim.by, cwd)):
+                raise ValueError(f"確認 {whole} の claim または受付状態が変わりました。新しい確認を参照してください。")
+            wording = question["question"]
+            answer = response["answers"][wording]
+            note = (annotations.get(wording) or {}).get("notes") if isinstance(annotations, dict) else None
+            replies[key] = f"{answer}\n{note}" if note else answer
+        with inbox_read.paths()[0].open("rb") as inbox:
+            fcntl.flock(inbox, fcntl.LOCK_SH)
+            with retro.locked(claim_path.with_name(claim_path.name + ".lock")):
+                current = hourly_state.inbox_entries()
+                if problems := backlog_answer_problems(hook_input, current, state_dir):
+                    raise ValueError(" ".join(problems))
+                cancelled = inbox_read.withdrawal_times(current)
+                claims = inbox_read.read_claims(claim_path)
+                for key in paired:
+                    whole = key.partition(":")[0]
+                    if (whole in cancelled or key in cancelled or (claim := claims.get(key)) is None
+                            or not ask_state.same_workspace(claim.by, cwd)
+                            or (claim.session, claim.call) != (hook_input["session_id"], hook_input["tool_use_id"])):
+                        raise ValueError(f"確認 {whole} の claim または受付状態が変わりました。新しい確認を参照してください。")
+                inbox_read.record_answers(log, list(replies), inbox_read.HOURLY_ANSWER, notes=replies,
+                                          sender={"worktree": cwd, "session": hook_input["session_id"],
+                                                  "call": hook_input["tool_use_id"]},
+                                          only_unanswered=True)
+        return
     for index, question in enumerate(questions):
         wording = question.get("question")
         answer = response["answers"].get(wording)
@@ -718,16 +772,49 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
                 and (whole := key.partition(":")[0]) not in recorded and key not in withdrawn
                 and whole not in withdrawn and (claim := claims.get(key)) is not None
                 and ask_state.same_workspace(claim.by, cwd)]
-        if keys:
-            inbox_read.record_answers(log, keys, inbox_read.HOURLY_ANSWER, text,
-                                      sender={"worktree": cwd, "session": hook_input["session_id"]})
+        replies.update(dict.fromkeys(keys, text))
+    if replies:
+        inbox_read.record_answers(log, list(replies), inbox_read.HOURLY_ANSWER, notes=replies,
+                                  sender={"worktree": cwd, "session": hook_input["session_id"]})
 
 
 # An option that sends something out of this session: a post, merge, send, push, or production change.
 OUTWARD = re.compile(r"投稿|merge|マージ|送(?:る|り|っ|信)|push|本番", re.IGNORECASE)
 
 
-def noted_outward_answers(hook_input: dict[str, Any]) -> list[str]:
+def backlog_answer_problems(hook_input: dict, entries: list[dict], state_dir: Path) -> list[str]:
+    if hook_input.get("tool_name") != "AskUserQuestion":
+        return []
+    response = hook_input.get("tool_response")
+    if (not isinstance(response, dict) or not isinstance(answers := response.get("answers"), dict)
+            or (path := binding_file(hook_input, state_dir)) is None or not path.is_file()):
+        return []
+    binding = read_json(path)
+    if not isinstance(binding, dict) or binding.get("cwd") != str(Path(hook_input["cwd"]).resolve()):
+        return []
+    bound = {key.partition(":")[0] for refs in binding.get("parts", {}).values() for key in refs}
+    returned = response.get("questions") or (hook_input.get("tool_input") or {}).get("questions") or []
+    received = {question.get("question") for question in returned if isinstance(question, dict)}
+    superseded = inbox_read.superseded_backlog_asks(entries)
+    problems = []
+    for ask in entries:
+        if ask.get("id") not in bound or not inbox_read.backlog_confirmation(ask):
+            continue
+        ask_id = ask["id"]
+        if replacement := superseded.get(ask_id):
+            problems.append(f"確認 {ask_id} は更新されています。新しい確認 {replacement} を参照してください。")
+            continue
+        if not inbox_read.backlog_confirmation_pair(ask):
+            continue
+        prompts = [inbox_read.ask_user_question(part)["question"] for part in ask["questions"]]
+        if not all(prompt in received and isinstance(answer := answers.get(prompt), str) and answer.strip()
+                   for prompt in prompts):
+            problems.append(f"確認 {ask_id} の承認と補足の両方を照合できませんでした。"
+                            "担当が --withdraws で確認全体を取り下げてから作り直してください。")
+    return problems
+
+
+def noted_outward_answers(hook_input: dict[str, Any], entries: list[dict]) -> list[str]:
     """Each answered question, as `header: chosen labels (メモ: notes)`, whose chosen option sends
     something out while the same question carries a note."""
     if hook_input.get("tool_name") != "AskUserQuestion":
@@ -736,12 +823,25 @@ def noted_outward_answers(hook_input: dict[str, Any]) -> list[str]:
     if not isinstance(response, dict):
         return []
     answers, annotations = response.get("answers") or {}, response.get("annotations") or {}
+    if not isinstance(annotations, dict) or not annotations:
+        return []
+    backlog_holds = {}
+    for ask in entries:
+        if not inbox_read.backlog_confirmation(ask) or not inbox_read.questions_of(ask):
+            continue
+        first = ask["questions"][0]
+        prompt = inbox_read.ask_user_question(first)
+        if any(option["label"] == "投稿を保留" for option in first["options"]):
+            label = "投稿を保留" + (inbox_read.RECOMMENDED_MARK if first.get("recommended") == "投稿を保留" else "")
+            backlog_holds[prompt["question"]] = (prompt, label)
     found = []
     for question in response.get("questions") or (hook_input.get("tool_input") or {}).get("questions") or []:
         text = question.get("question", "")
         note = (annotations.get(text) or {}).get("notes") if isinstance(annotations.get(text), dict) else None
         answer = answers.get(text)
         if not (isinstance(note, str) and note.strip() and isinstance(answer, str)):
+            continue
+        if backlog_holds.get(text) == (question, answer):
             continue
         picked = set(answer.split(", ")) | {answer}
         chosen = [option for option in question.get("options") or [] if option.get("label") in picked]
@@ -783,8 +883,8 @@ def reissued_answers(hook_input: dict[str, Any], state: Path, entries: list[dict
 def answer_decision(hook_input: dict[str, Any], state: Path | None = None,
                     entries: list[dict] | None = None) -> dict[str, Any] | None:
     """A PostToolUse decision that puts the checks in front of Claude, or None."""
-    reasons = []
-    if noted := noted_outward_answers(hook_input):
+    reasons = backlog_answer_problems(hook_input, entries or [], Path(STATE_DIR).expanduser())
+    if noted := noted_outward_answers(hook_input, entries or []):
         reasons.append("外へ出す操作の選択肢に、メモが付いた答えがあります。" + " / ".join(noted) +
                        "。担当へ許可として渡す前に、選択肢とメモの読みを 1 問で確かめてください。"
                        "確かめた答えは hourly_state.py answered --replace-reason-file で記録を置き換えます。")
@@ -1052,7 +1152,9 @@ def main(handoffs_dir: Path | None = None) -> int:
         if decision is None and hook_input.get("tool_name") == "AskUserQuestion":
             try:
                 record_call_answers(hook_input, Path(STATE_DIR).expanduser(), entries)
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except ValueError as error:
+                decision = {"decision": "block", "reason": str(error)}
+            except (OSError, KeyError, TypeError) as error:
                 print(f"stop_check: ask の回答を記録できません: {error}", file=sys.stderr)
         if decision:
             json.dump(decision, sys.stdout, ensure_ascii=False)

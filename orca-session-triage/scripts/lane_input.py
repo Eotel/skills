@@ -130,7 +130,8 @@ def direct_prompts(asks: dict[str, dict[str, Any]], orca: str, *,
                    require_handle: bool = False) -> dict[str, list[tuple[str, datetime]]]:
     host = os.environ.get("TRIAGE_HOST") or socket.gethostname()
     local = {ask_id: (ask, at) for ask_id, ask in asks.items()
-             if ask.get("host") == host and (at := inbox_read.asked_at(ask))}
+             if not inbox_read.backlog_confirmation_pair(ask)
+             and ask.get("host") == host and (at := inbox_read.asked_at(ask))}
     if not local:
         return {}
     try:
@@ -222,7 +223,8 @@ def candidate_answers(inbox: Path, path: Path, orca: str,
         if (previous := closed_at.get(ref)) is None or at < previous:
             closed_at[ref] = at
     pending = {ask.report["id"]: ask for ask in inbox_read.open_asks(entries, frozenset(closed_at))
-               if ask.report.get("handle") and ask.open_questions and (wanted is None or ask.report["id"] in wanted)}
+               if ask.report.get("handle") and ask.open_questions and not inbox_read.backlog_confirmation_pair(ask.report)
+               and (wanted is None or ask.report["id"] in wanted)}
     by_handle = {ask.report["handle"]: ask.report for ask in reversed(list(pending.values()))}
     prompts = direct_prompts(by_handle, orca, require_handle=True)
     matches: dict[tuple[str, datetime, str], list[tuple[str, str]]] = {}
@@ -268,6 +270,9 @@ def unambiguous_answers(choices: dict[str, list[dict]]) -> dict[str, dict]:
 
 
 def export_candidates(inbox: Path, path: Path, orca: str, wanted: set[str]) -> dict[str, list[dict]]:
+    entries = inbox_read.inbox_entries(inbox) if inbox.is_file() else []
+    wanted = wanted - {row["id"] for row in entries if inbox_read.backlog_confirmation_pair(row)}
+
     def related_reports() -> dict[str, list[dict]]:
         entries = inbox_read.inbox_entries(inbox) if inbox.is_file() else []
         asks = [row for row in entries if row.get("kind") == "ask" and row.get("id") and not inbox_read.is_handoff(row)]

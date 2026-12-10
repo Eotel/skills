@@ -46,6 +46,7 @@ import hourly_runtime
 import inbox_read
 import json_output
 import lead_decisions
+import retro
 import scan_sessions
 import triage_providers
 import triage_roles
@@ -694,6 +695,36 @@ def question_ask(item: dict, entries: list[dict]) -> tuple[str, frozenset[int]] 
     return ids[0], frozenset(int(number) for number in found[2].split("+")) if found and found[2] else frozenset()
 
 
+def active_question_records(questions: dict, entries: list[dict], *,
+                            bindings: Mapping[str, ask_state.HandoffBinding] | None = None) -> dict:
+    closed = backlog_closures(entries)
+    if not closed:
+        return questions
+    if bindings is None:
+        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                              lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+    return {key: question for key, question in questions.items()
+            if not any(ident in closed for ident, _ in ask_state.references(question, entries, bindings=bindings))}
+
+
+def backlog_closures(entries: list[dict]) -> dict[str, str | None]:
+    withdrawn = inbox_read.withdrawal_times(entries)
+    reviews = {item["id"] for item in entries if item.get("id") and inbox_read.backlog_confirmation(item)}
+    return {**{key.partition(":")[0]: None for key in withdrawn if key.partition(":")[0] in reviews},
+            **inbox_read.superseded_backlog_asks(entries)}
+
+
+def recorded_backlog_corrections(ask_id: str, number: int, entries: list[dict]) -> list[str]:
+    state = read(Path(os.environ.get("TRIAGE_HOURLY_STATE") or DEFAULT_STATE).expanduser())
+    bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                          lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+    return [replacement["replaced_at"] for question in state["questions"].values()
+            if (changes := question.get("replaced"))
+            and any(ident == ask_id and (not parts or number in parts)
+                    for ident, parts in ask_state.references(question, entries, bindings=bindings))
+            for replacement in changes[-1:]]
+
+
 def withdrawn_by(ask: tuple[str, frozenset[int]] | None, entries: list[dict]) -> list[dict]:
     """The later asks of the lane that withdrew the ask, or one of its questions the record puts (any of them when it
     names none), with `triage-notify --withdraws`: the lane asked again, and the question shown may be the old one."""
@@ -734,7 +765,8 @@ def headline(question: str) -> str:
 def workspace_comment(data: dict, workspace: str) -> str:
     """「要判断: 」 and the headline of each question asked in the workspace still open, in the order recorded, then
     the line of its last run; either is left out when there is none, so with neither the comment is empty."""
-    asked = [headline(item["question"]) for item in data["questions"].values()
+    active = active_question_records(data["questions"], inbox_entries())
+    asked = [headline(item["question"]) for item in active.values()
              if item.get("asked_in") == workspace and item["answer"] is None and not item.get("withdrawn_at")]
     lines = [f"{DECISION_MARKER}: " + "／".join(asked)] if asked else []
     run = data["comments"].get(workspace, {}).get("run")
@@ -966,12 +998,14 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
     ask_entries = {item["id"]: item for item in entries if item.get("kind") == "ask" and item.get("id")}
     known_asks = list(ask_entries.values())
     withdrawn = inbox_read.withdrawal_times(entries)
+    closed_backlog = inbox_read.superseded_backlog_asks(entries).keys() | {
+        key for key in withdrawn if inbox_read.backlog_confirmation(ask_entries.get(key, {}))}
     retained_questions = {key: [number for number in range(1, len(questions) + 1) if f"{key}:{number}" not in withdrawn]
                           for key, ask in ask_entries.items() if (questions := inbox_read.questions_of(ask))}
     answered_ids = [answer.ask_id for answer in answers if answer.source in inbox_read.SUBSTANTIVE_ANSWERS
                     and answer.ask_id and (ask := ask_entries.get(answer.ask_id.partition(":")[0]))
                     and (asked_at := inbox_read.asked_at(ask)) and answer.at >= asked_at]
-    closed_ids = [*answered_ids, *withdrawn]
+    closed_ids = [*answered_ids, *withdrawn, *closed_backlog]
     direct: dict[str, list[tuple[tuple[str, frozenset[int]], lead_decisions.Decision]]] = {}
     for key, decision in latest_decisions.items():
         if ((ref := lead_decisions.answer_key_ref(key, ask_entries))
@@ -1056,7 +1090,7 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
                                   r"コメント.{0,100}(?:問い|質問).{0,160}(?:答え|回答)", next_step)))
         counted = [(at, item, answer_evidence.answers_to(item, answers, retained_questions.get(item["id"]), shared))
                    for at, item in lane
-                   if item.get("kind") == "ask" and item.get("id")
+                   if item.get("kind") == "ask" and item.get("id") and item["id"] not in closed_backlog
                    and retained_questions.get(item["id"]) != []
                    and (item["id"] in open_ids or keys.get(item["id"]) or began is not None and at >= began)]
         # The ledger settles only the proposals the lane waited on, not a question it is asking now.
@@ -1621,7 +1655,8 @@ def stamped_answer(answer: str, answered_at: str) -> str:
     return answer
 
 
-def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = False, prechecked: bool = False) -> dict:
+def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = False, prechecked: bool = False,
+                  delivered_after_post: frozenset[str] = frozenset(), entries: list[dict] | None = None) -> dict:
     key = answering.id if answering.id is not None else asked_under(data, str(answering.decision))
     if key not in data["questions"]:
         raise ValueError(f"unknown question id: {key}")
@@ -1630,12 +1665,24 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
         return {"id": key, **question, "state": "withdrawn", "recorded": False}
     if skip_recorded and question["answer"] is not None and not answering.replace_reason:
         return {"id": key, **question, "state": "already_recorded", "recorded": False}
+    if not answering.replace_reason and not (skip_recorded and question.get("replaced")):
+        entries = inbox_entries() if entries is None else entries
+        closed = backlog_closures(entries)
+        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                              lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+        for ident, _ in ask_state.references(question, entries, bindings=bindings):
+            if ident in delivered_after_post:
+                continue
+            if replacement := closed.get(ident):
+                raise ValueError(f"確認 {ident} は更新されています。新しい確認 {replacement} を参照してください。")
+            if ident in closed:
+                raise ValueError(f"確認 {ident} は受付を終了しています。")
     # A recorded answer keeps its time, so recording the same text again changes nothing.
     when = (question["answered_at"] if question["answer"] is not None and not answering.replace_reason
             else recorded_at(answering.answered_at))
     answer = answering.answer if prechecked else stamped_answer(answering.answer, when)
     earlier = {name: question.get(name) for name in ("answer", "answered_at", "answered_in")}
-    if answering.replace_reason and question["answer"] is not None and question["answer"] != answer:
+    if answering.replace_reason:
         # A checked reading replaces the answer; the one it replaces stays beside it with the reason.
         question.setdefault("replaced", []).append(
             {**earlier, "reason": answering.replace_reason, "replaced_at": stamp()})
@@ -1932,11 +1979,12 @@ def pending(data: dict, decisions: dict[str, lead_decisions.Decision],
     asked questions never recorded (`unrecorded`, from unrecorded_questions). An unanswered question carries
     `reissued` (withdrawn_by) from the inbox `entries`."""
     questions, settled = [], []
+    active = active_question_records(data["questions"], entries or [], bindings=bindings)
     open_keys = inbox_read.open_claim_keys(inbox_read.open_asks(
         entries or [], inbox_read.answered_ids(inbox_read.answers_path()) | set(inbox_read.withdrawal_times(entries or []))))
-    references = question_references({key: item for key, item in data["questions"].items()
+    references = question_references({key: item for key, item in active.items()
                                       if item["answer"] is None and not item.get("withdrawn_at")})
-    for key, item in data["questions"].items():
+    for key, item in active.items():
         if item["answer"] is not None:
             continue
         view = {"id": key, **item}
@@ -2654,7 +2702,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = {"left": left_matches}
             elif args.action == "asking":
                 decided, bindings, resolved = current_decisions(data, args.decisions_file, args.handed_off_file)
-                result = [item for item in ask_state.asking(data, None, bindings) if item["id"] not in resolved]
+                active = {**data, "questions": active_question_records(data["questions"], inbox_entries(), bindings=bindings)}
+                result = [item for item in ask_state.asking(active, None, bindings) if item["id"] not in resolved]
             elif args.action == "requests-needing-owner":
                 result = owner_report(data, live, intake)
             elif args.action == "pending":
@@ -2741,17 +2790,46 @@ def main(argv: list[str] | None = None) -> int:
                 data["comments"].setdefault(workspace, {"run": None})
             planned_answers = []
             sync_answers = args.action in ("answered", "answered-many") and path.resolve() == Path(DEFAULT_STATE).expanduser().resolve()
+            save_correction = writes and sync_answers and any(item.get("replaced") for item in items)
+            retry = "answered-many --skip-recorded"
+            if save_correction:
+                with retro.locked(inbox_read.answers_path().resolve().with_suffix(".append.lock")):
+                    entries = inbox_entries()
+                    sending = inbox_read.backlog_sends_in_progress(entries)
+                    posted = inbox_read.posted_backlog_approvals(entries, inbox_read.withdrawal_times(entries))
+                    if sending or posted:
+                        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                                              lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+                        for item in items:
+                            for ident, parts in ask_state.references(item, entries, bindings=bindings):
+                                for part in parts or (None,):
+                                    ref = f"{ident}:{part}" if part else ident
+                                    if receipt := inbox_read.backlog_approval_for(posted, ref, approval_only=True):
+                                        raise ValueError(f"確認 {ident} は投稿済みです（コメント ID {receipt['comment_id']}）。")
+                                    if target := inbox_read.backlog_approval_for(sending, ref, approval_only=True):
+                                        key, sent_review = target["key"], target["ask"]
+                                        raise ValueError(f"確認 {sent_review} の送信は確定済みです。"
+                                                         f"backlog-post {key} --reconcile-report {sent_review} で投稿結果を照合してください。")
+                    save(path, data)
             if sync_answers:
                 import answer_sync
-                planned_answers = answer_sync.hourly_answers(list(zip(answer_positions, items, strict=True)))
-            if writes:
+                try:
+                    planned_answers = answer_sync.hourly_answers(list(zip(answer_positions, items, strict=True)))
+                except OSError as error:
+                    if save_correction:
+                        raise ValueError(f"定時の訂正は保存済みです。{retry} で回答ログに再同期してください。{error}") from error
+                    raise
+                entries = inbox_entries()
+                claude_only = {row["id"] for row in entries if inbox_read.backlog_confirmation_pair(row)}
+                planned_answers = [answer for answer in planned_answers if answer.how == inbox_read.HOURLY_CORRECTION
+                                   or not any(ref.partition(":")[0] in claude_only for ref in answer.ids)]
+            if writes and not save_correction:
                 save(path, data)
             for answer in planned_answers:
                 try:
                     inbox_read.record_answers(inbox_read.answers_path(), answer.ids, answer.how, answer.answer,
                                               at=answer.at, sender=answer.sender)
                 except OSError as error:
-                    retry = "answered-many --skip-recorded" if args.action == "answered-many" else "answered"
                     label = f"行 {answer.line}、" if answer.line is not None else ""
                     raise ValueError(f"定時の state は保存済みです。inbox の {', '.join(answer.ids)} に追記できません。"
                                      f"{label}質問 ID {answer.question} を指定し、hourly_state.py {retry} で再実行してください。"

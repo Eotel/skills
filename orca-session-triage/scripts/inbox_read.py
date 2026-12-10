@@ -121,6 +121,8 @@ class Claim:
     at: str
     inactive_minutes: int | None = None
     lead_takeover: str | None = None
+    session: str | None = None
+    call: str | None = None
 
     def view(self) -> dict:
         return {"by": self.by, "at": self.at,
@@ -250,7 +252,8 @@ def parsed_claims(text: str) -> dict[str, Claim]:
         if isinstance(record, dict) and all(isinstance(record.get(key), str) for key in ("id", "by", "ts")):
             lead = record.get("lead_takeover")
             found[record["id"]] = Claim(record["id"], record["by"], record["ts"],
-                                        lead_takeover=lead if isinstance(lead, str) else None)
+                                        lead_takeover=lead if isinstance(lead, str) else None,
+                                        session=record.get("session"), call=record.get("call"))
     return found
 
 
@@ -608,18 +611,56 @@ def questions_of(item: dict) -> list:
     return questions if isinstance(questions, list) else []
 
 
+def backlog_confirmation(ask: dict) -> bool:
+    report = ask.get("backlog_report")
+    return isinstance(report, dict) and report.get("phase") == "review"
+
+
+def backlog_confirmation_pair(ask: dict) -> bool:
+    return backlog_confirmation(ask) and len(questions_of(ask)) == 2
+
+
+def claimed_backlog_review(ask: dict, later: Iterable[dict], owner: dict) -> bool:
+    attempt = owner.get("attempt_id")
+    scope = ask.get("backlog_report") or {}
+    fields = ("space", "key", "report")
+    return bool(attempt and scope.get("report") and any(
+        row.get("attempt_id") == attempt
+        and all(row.get(key) == owner.get(key) for key in ("host", "repo", "worktree"))
+        and (item := row.get("backlog_report") or {}).get("phase") == "claimed"
+        and all(item.get(key) == scope.get(key) for key in fields) for row in later))
+
+
 def is_handoff(item: dict) -> bool:
     """The facts separator handoff.py adds to every handoff, even without a session signature."""
     return "—— 送る直前に道具が足した事実 ——" in str(item.get("text") or "").splitlines()
 
 
-def open_asks(entries: list[dict], answered: frozenset[str]) -> list[OpenAsk]:
+def superseded_backlog_asks(entries: list[dict]) -> dict[str, str]:
+    current = {}
+    superseded = {}
+    for entry in reversed(entries):
+        if not backlog_confirmation(entry) or not entry.get("id"):
+            continue
+        review = entry["backlog_report"]
+        report_id = review.get("report")
+        if not report_id:
+            continue
+        scope = review.get("space"), review.get("key"), report_id
+        latest = current.setdefault(scope, entry["id"])
+        if latest != entry["id"]:
+            superseded[entry["id"]] = latest
+    return superseded
+
+
+def open_asks(entries: list[dict], answered: frozenset[str], *, include_superseded: bool = False) -> list[OpenAsk]:
     """Asks with an id that no answer covers, oldest first, leaving handoffs to lead_decisions.
     An answer to `<id>` covers the ask; answers
     to every `<id>:<n>` cover an ask with structured questions."""
+    closed = answered if include_superseded else answered | superseded_backlog_asks(entries).keys() | queued_backlog_reviews(entries)
     found = []
     for item in entries:
-        if item.get("kind") != "ask" or not item.get("id") or item["id"] in answered or is_handoff(item):
+        if item.get("kind") != "ask" or not item.get("id") or item["id"] in closed or is_handoff(item):
             continue
         questions = questions_of(item)
         left = tuple(number for number in range(1, len(questions) + 1) if f"{item['id']}:{number}" not in answered)
@@ -632,7 +673,18 @@ def open_asks(entries: list[dict], answered: frozenset[str]) -> list[OpenAsk]:
 def withdrawal_times(entries: list[dict]) -> dict[str, datetime]:
     asks = {item["id"]: item for item in entries if item.get("kind") == "ask" and item.get("id")}
     withdrawn: dict[str, datetime] = {}
-    for report in entries:
+    for index, report in enumerate(entries):
+        item = report.get("backlog_report")
+        if isinstance(item, dict) and item.get("phase") in ("withdrawn", "posted") and (ask := asks.get(item.get("ask"))):
+            scope = ask.get("backlog_report") or {}
+            if ((at := asked_at(report)) and (opened := asked_at(ask)) and opened <= at
+                    and scope.get("mode") == "approval"
+                    and all(scope.get(key) == item.get(key) for key in ("space", "key", "report"))
+                    and (item["phase"] == "posted" and report.get("host") == ask.get("host")
+                         and type(item.get("comment_id")) is int and item["comment_id"] > 0
+                         or all(ask.get(key) == report.get(key) for key in ("host", "repo", "worktree"))
+                         or claimed_backlog_review(ask, entries[entries.index(ask) + 1:index], report))):
+                withdrawn[ask["id"]] = min(at, withdrawn.get(ask["id"], at))
         if not report.get("withdraws") or not (at := asked_at(report)):
             continue
         for ref in report["withdraws"]:
@@ -640,8 +692,80 @@ def withdrawal_times(entries: list[dict]) -> dict[str, datetime]:
                     or not (opened := asked_at(ask)) or opened > at
                     or any(ask.get(key) != report.get(key) for key in ("host", "repo", "worktree"))):
                 continue
-            withdrawn[ref] = min(at, withdrawn.get(ref, at))
+            identifier = ask["id"] if backlog_confirmation_pair(ask) else ref
+            withdrawn[identifier] = min(at, withdrawn.get(identifier, at))
     return withdrawn
+
+
+def queued_backlog_reviews(entries: list[dict]) -> set[str]:
+    retired = withdrawal_times(entries)
+    active: dict[tuple[str, str], dict[str, dict]] = {}
+    receipts: dict[tuple[str, str], int] = {}
+    for row in entries:
+        item = row.get("backlog_report") or {}
+        space, key, report = (item.get(field) for field in ("space", "key", "report"))
+        if (item.get("mode") == "approval" and backlog_confirmation(row)
+                and isinstance(space, str) and isinstance(key, str) and isinstance(report, str)):
+            active.setdefault((space, key), {})[report] = row
+    for item in backlog_post_receipts(entries, retired).values():
+        scope = item["space"], item["key"]
+        receipts[scope] = max(receipts.get(scope, 0), item["comment_id"])
+    queued = set()
+    for scope, reports in active.items():
+        available = [row for row in reports.values() if row["id"] not in retired]
+        queued.update(row["id"] for row in available[1:])
+        if available:
+            first = available[0]
+            after = (first["backlog_report"].get("snapshot") or {}).get("after", 0)
+            if receipts.get(scope, 0) > after:
+                queued.add(first["id"])
+    return queued
+
+
+def backlog_post_receipts(entries: list[dict], retired: Mapping[str, datetime]) -> dict[str, dict]:
+    reviews = {row["id"]: row["backlog_report"] for row in entries if row.get("id") and backlog_confirmation(row)}
+    return {ask: item for row in entries if (item := row.get("backlog_report") or {}).get("phase") == "posted"
+            and isinstance(ask := item.get("ask"), str) and ask in retired and ask in reviews
+            and type(comment := item.get("comment_id")) is int and comment > 0
+            and all(item.get(field) == reviews[ask].get(field) for field in ("space", "key", "report"))}
+
+
+def posted_backlog_approvals(entries: list[dict], retired: Mapping[str, datetime]) -> dict[str, dict]:
+    return backlog_approval_references(entries, backlog_post_receipts(entries, retired).values())
+
+
+def backlog_sends_in_progress(entries: list[dict]) -> dict[str, dict]:
+    closed = withdrawal_times(entries)
+    return backlog_approval_references(entries, (item for row in entries
+                                       if (item := row.get("backlog_report") or {}).get("phase") == "sending"
+                                       and isinstance(ask := item.get("ask"), str) and ask not in closed))
+
+
+def backlog_approval_references(entries: list[dict], items: Iterable[dict]) -> dict[str, dict]:
+    paired = {row["id"] for row in entries if row.get("id") and backlog_confirmation_pair(row)}
+    references = {}
+    for item in items:
+        references[item["ask"]] = item
+        if isinstance(source := item.get("approved_ask"), str):
+            ask, _, number = source.partition(":")
+            if ask in paired:
+                references[ask] = item
+            elif number.isdecimal():
+                references[f"{ask}:{int(number)}"] = item
+    return references
+
+
+def backlog_approval_for(references: Mapping[str, dict], ref: str, *, scope: tuple[str, str] | None = None,
+                         approval_only: bool = False) -> dict | None:
+    ask, _, number = ref.partition(":")
+    if number:
+        part = int(number) if number.isdecimal() else None
+        choices = [references.get(f"{ask}:{part}")] if part is not None else []
+        if not approval_only or part == 1:
+            choices.append(references.get(ask))
+    else:
+        choices = [references.get(ask), *(item for part, item in references.items() if part.startswith(f"{ask}:"))]
+    return next((item for item in choices if item and (scope is None or (item.get("space"), item.get("key")) == scope)), None)
 
 
 def ledger_owners(proposal_ids: list[str]) -> dict[str, str]:
@@ -789,7 +913,8 @@ def same_answer_session(sender: Mapping[str, str | None] | None, source: Mapping
 def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: str | None = None,
                    sender: Mapping[str, str | None] | None = None, sent_text: str | None = None,
                    answer_at: str | None = None, transcript_input: str | None = None,
-                   hold_id: str | None = None, hold_due_at: str | None = None) -> None:
+                   hold_id: str | None = None, hold_due_at: str | None = None,
+                   notes: Mapping[str, str] | None = None, only_unanswered: bool = False) -> None:
     """Append one line per answered id with its source worktree/session; lock concurrent writers' lines whole.
 
     Both send and `answered` use this writer, so handoff can identify this run's own delivered answers.
@@ -797,21 +922,27 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp = at or datetime.now().astimezone().isoformat(timespec="seconds")
     source = {**answer_sender(), "handle": os.environ.get("ORCA_TERMINAL_HANDLE")} if sender is None else sender
+    note_by_id = dict.fromkeys(ids, note)
+    note_by_id.update(notes or {})
     lines = [json.dumps({"id": answer, "ts": stamp, "how": how, "sender": source,
-                               **({"note": note} if note else {}),
+                               **({"note": note_by_id[answer]} if note_by_id[answer] else {}),
                                **({"sent_text": sent_text} if sent_text is not None else {}),
                                **({"input": transcript_input} if transcript_input is not None else {}),
                                **({"hold_id": hold_id} if hold_id else {}),
                                **({"hold_due_at": hold_due_at} if hold_due_at else {}),
                                **({"answer_at": answer_at} if answer_at is not None else {})},
                                ensure_ascii=False) + "\n" for answer in ids]
-    with writing(path, lines=lines) as write_file:
-        if write_file:
-            with path.open("a", encoding="utf-8") as stream:
-                fcntl.flock(stream, fcntl.LOCK_EX)
-                stream.writelines(lines)
-                stream.flush()
-                os.fsync(stream.fileno())
+    with path.resolve().with_suffix(".append.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if only_unanswered and (set(ids) | {key.partition(":")[0] for key in ids}) & answered_ids(path):
+            raise ValueError("すでに承認または補足が記録されています。--withdraws で確認全体を取り下げてから作り直してください。")
+        with writing(path, lines=lines) as write_file:
+            if write_file:
+                with path.open("a", encoding="utf-8") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                    stream.write("".join(lines))
+                    stream.flush()
+                    os.fsync(stream.fileno())
 
 
 def covering_claims(claims: dict[str, Claim], claimed: str, open_keys: frozenset[str]) -> list[Claim | None]:
@@ -856,11 +987,21 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
 
     keys = list(ids)
     reports = {report.get("id"): report for report in entries if report.get("kind") == "ask"}
+    superseded = superseded_backlog_asks(entries)
     gate = None
     permissions = {}
     for key in keys:
         ask_id = key.partition(":")[0]
+        if replacement := superseded.get(ask_id):
+            permissions[key] = ClaimPermission(False, f"新しい確認 {replacement} を参照してください")
+            continue
         report = reports.get(ask_id, {})
+        if backlog_confirmation_pair(report) and not {f"{ask_id}:1", f"{ask_id}:2"} <= open_keys:
+            permissions[key] = ClaimPermission(False, "この確認は受付を終了したか、片方の回答が記録されています")
+            continue
+        if backlog_confirmation(report) and key not in open_keys:
+            permissions[key] = ClaimPermission(False, "この確認は受付を終了しています")
+            continue
         sources = {str(report[field]) for field in ("handle", "worktree") if report.get(field)}
         if not sources:
             permissions[key] = ClaimPermission(True, "送り元の作業場・端末の記録なし")
@@ -907,33 +1048,58 @@ def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: st
 
 
 def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str],
-                  take_over: bool = False, *, expected: tuple[Claim, ...] | None = None) -> list[Claim]:
+                  take_over: bool = False, *, expected: tuple[Claim, ...] | None = None,
+                  live_inbox: Path | None = None, session: str | None = None, call: str | None = None) -> list[Claim]:
     """Append one claim line per id under a lock, unless another worktree already claims an open ask or
     question they cover: then return those claims and write nothing, so two tabs never both go on to ask."""
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     with ExitStack() as locks:
+        if live_inbox is not None:
+            inbox = locks.enter_context(live_inbox.open("rb"))
+            fcntl.flock(inbox, fcntl.LOCK_SH)
         lock = locks.enter_context(path.with_name(path.name + ".lock").open("a+"))
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if live_inbox is not None:
+            answers = answers_path().resolve()
+            answers.parent.mkdir(parents=True, exist_ok=True)
+            log_lock = locks.enter_context(answers.with_suffix(".append.lock").open("a"))
+            fcntl.flock(log_lock, fcntl.LOCK_EX)
+            entries = inbox_entries(live_inbox)
+            open_keys = open_claim_keys(open_asks(entries, answered_ids(answers) | set(withdrawal_times(entries))))
+            paired = {entry["id"] for entry in entries if entry.get("id") and backlog_confirmation_pair(entry)}
+            for ident in ids:
+                ask_id = ident.partition(":")[0]
+                if ident not in open_keys or (ask_id in paired and not {f"{ask_id}:1", f"{ask_id}:2"} <= open_keys):
+                    raise ValueError(f"確認 {ident} は受付を終了したか、片方の回答が記録されています")
         stream = locks.enter_context(path.open("a+", encoding="utf-8")) if path.exists() else None
         if stream is not None:
             fcntl.flock(stream, fcntl.LOCK_EX)
         held = read_claims(path)
         taken = claim_conflicts(held, ids, by, open_keys)
+        if session is not None:
+            taken = list(dict.fromkeys([*taken, *(claim for ident in ids for claim in overlapping_claims(held, ident, open_keys)
+                                                   if claim.session is not None
+                                                   and (claim.session, claim.call) != (session, call))]))
         if expected is not None and set(taken) != set(expected):
             raise ValueError(f"{', '.join(ids)}: claim が更新されています。再確認してください")
         if taken and not take_over:
             return taken
         # Taking over an ask also takes its questions another worktree claimed one by one.
-        written = dict.fromkeys([*ids, *(claim.id for claim in taken
-                                         if any(claim.id.startswith(f"{claimed}:") for claimed in ids))])
+        replaced_parts = (claim.id for claimed in ids for claim in overlapping_claims(held, claimed, open_keys)
+                          if take_over and claim.id.startswith(f"{claimed}:"))
+        written = dict.fromkeys([*ids, *replaced_parts])
         lines = []
         for claimed in written:
             previous = held.get(claimed) or held.get(claimed.partition(":")[0])
             lead = expected[0].by if expected else previous.lead_takeover if previous and previous.by == by else None
-            record = {"id": claimed, "by": by, "ts": stamp}
+            record: dict[str, str | None] = {"id": claimed, "by": by, "ts": stamp}
             if lead:
                 record["lead_takeover"] = lead
+            if session is not None:
+                record.update(session=session, call=call)
+            elif not take_over and previous and previous.by == by and previous.session is not None:
+                record.update(session=previous.session, call=previous.call)
             lines.append(json.dumps(record, ensure_ascii=False) + "\n")
         with writing(path, lines=lines) as write_file:
             if write_file:
@@ -1047,14 +1213,29 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
     taken = {question.id: claim for question in questions
              if (claim := question_claim(claims, question.report["id"], int(question.id.rsplit(":", 1)[1])))}
     claimed = [{"id": question_id, **claim.view()} for question_id, claim in taken.items()]
-    questions = [question for question in questions if question.id not in taken]
+    pairs = {question.report["id"] for question in questions if backlog_confirmation_pair(question.report)}
+    pending = {question.id for question in questions}
+    incomplete = {ask_id for ask_id in pairs if not {f"{ask_id}:1", f"{ask_id}:2"} <= pending}
+    claimed_pairs = {question_id.partition(":")[0] for question_id in taken} & pairs
+    claude_only = pairs if provider == "codex" else set()
+    blocked_pairs = incomplete | claimed_pairs | claude_only
+    questions = [question for question in questions
+                 if question.id not in taken and question.report["id"] not in blocked_pairs]
     if after is not None:
         order = order if order is not None else [question.id for question in questions]
         if after not in order:
             raise ValueError(f"no structured question has id {after}")
         place = {question_id: index for index, question_id in enumerate(order)}
-        questions = [question for question in questions if place.get(question.id, -1) > place[after]]
+        cursor = place[after]
+        ask_id, _, number = after.partition(":")
+        if number == "1" and ask_id in pairs - blocked_pairs:
+            cursor -= 1
+        questions = [question for question in questions if place.get(question.id, -1) > cursor]
     batch = questions[:QUESTIONS_PER_BATCH]
+    first_backlog = next((index for index, question in enumerate(batch)
+                          if backlog_confirmation_pair(question.report)), None)
+    if first_backlog is not None:
+        batch = batch[:first_backlog] if first_backlog else batch[:2]
     left = len(questions) - len(batch)
     shown = [ask_user_question(question.question) for question in batch]
     from triage_providers import adapter
@@ -1066,6 +1247,8 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
                    "handle": question.report.get("handle") or "", "ts": question.report.get("ts") or "",
                    "issue": question.question.get("issue") or ""} for question in batch],
         "remaining": left, "next_after": batch[-1].id if left else None, "claimed": claimed,
+        **({"incomplete_backlog_reviews": sorted(incomplete)} if incomplete else {}),
+        **({"claude_only_backlog_reviews": sorted(claude_only)} if claude_only else {}),
     }
 
 
@@ -1466,6 +1649,9 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.by.strip():
                     raise ValueError("--by names the worktree asking")
                 ids = checked_answer_ids(args.ids, entries)
+                paired = {item["id"] for item in entries if item.get("id") and backlog_confirmation_pair(item)}
+                ids = list(dict.fromkeys(key.partition(":")[0] if key.partition(":")[0] in paired else key
+                                         for key in ids))
                 by = args.by.strip()
                 permissions = claim_permissions(ids, entries, by, args.since, now=now, claims=claims,
                                                 open_keys=open_keys, take_over=args.take_over)
@@ -1477,7 +1663,9 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     try:
                         taken = record_claims(claims_path(), [ident], by, open_keys, args.take_over,
-                                              expected=permission.previous)
+                                              expected=permission.previous, live_inbox=inbox if any(
+                                                  entry.get("id") == ident.partition(":")[0]
+                                                  and backlog_confirmation(entry) for entry in entries) else None)
                     except ValueError as error:
                         print(f"inbox-read: claim 拒否 {ident} | {error}", file=sys.stderr)
                         continue
@@ -1493,11 +1681,15 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "answered":
                 if args.ids is not None:
                     ids = checked_answer_ids(args.ids, entries)
+                    paired = {entry["id"] for entry in entries if entry.get("id") and backlog_confirmation_pair(entry)}
+                    if any(key.partition(":")[0] in paired for key in ids):
+                        raise ValueError("Backlog の承認と補足は Claude Code の専用画面で回答してください")
                     refused = []
                 else:
                     before = datetime.fromisoformat(args.before)
                     before = before if before.tzinfo else before.astimezone()
-                    earlier = [ask for ask in asks if ask.at is not None and ask.at < before]
+                    earlier = [ask for ask in asks if ask.at is not None and ask.at < before
+                               and not backlog_confirmation_pair(ask.report)]
                     found = answer_evidence.from_arguments(args, answers_path())
                     shared = answer_evidence.shared_questions(entries)
                     ids = [ask.report["id"] for ask in earlier
@@ -1533,7 +1725,8 @@ def main(argv: list[str] | None = None) -> int:
                           file=sys.stderr)
                     return 1
             elif args.action == "questions":
-                order = [question.id for question in pending_questions(open_asks(entries, frozenset()))]
+                order = [question.id for question in pending_questions(
+                    open_asks(entries, frozenset(), include_superseded=True))]
                 print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims, args.provider),
                                  ensure_ascii=False, indent=2))
             elif args.json or args.out:

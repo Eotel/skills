@@ -117,8 +117,11 @@ def hourly_answers(items: list[tuple[int | None, dict]]) -> list[InboxAnswer]:
                     newest = max(parts, key=lambda item: datetime.fromisoformat(item["ts"]))
                     previous = {**newest, "note": answer_text(parts)}
             if previous is None or previous.get("how") not in inbox_read.SUBSTANTIVE_ANSWERS:
-                how, at = inbox_read.HOURLY_ANSWER, item["answered_at"]
-            elif (replacement and previous.get("note") != item["answer"] and previous.get("ts")
+                how, at = (inbox_read.HOURLY_CORRECTION, replacement) if replacement else (
+                    inbox_read.HOURLY_ANSWER, item["answered_at"])
+            elif (replacement and previous.get("ts")
+                  and (previous.get("how") != inbox_read.HOURLY_CORRECTION or previous["ts"] != replacement
+                       or previous.get("note") != item["answer"])
                   and datetime.fromisoformat(previous["ts"]) <= datetime.fromisoformat(replacement)):
                 how, at = inbox_read.HOURLY_CORRECTION, replacement
             else:
@@ -204,6 +207,8 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             sender = inbox_read.answer_sender()
             touched = [ref for value in ids if (ref := ask_state.reference(value, entries))]
             is_delivery = how in inbox_read.DELIVERY_ANSWERS
+            manual_records = [key for key, value in records.items() if value.get("how") in inbox_read.HOURLY_ANSWERS]
+            posted = inbox_read.posted_backlog_approvals(entries, inbox_read.withdrawal_times(entries)) if is_delivery else {}
             relevant = any(ask_state.overlaps(ref, given) for item in questions
                            if not item.get("withdrawn_at") for ref in ask_state.references(item, entries, bindings=bound)
                            for given in touched)
@@ -321,8 +326,12 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 else:
                     continue
                 text = "\n".join(parts) or answer
+                after_post = frozenset(ref[0] for ref in refs if ask_state.covered(ref, manual_records, entries)
+                                       and any(inbox_read.backlog_approval_for(posted, f"{ref[0]}:{part}" if part else ref[0])
+                                               for part in ref[1] or (None,)))
                 changed.append(hourly_state.record_answer(data, hourly_state.Answering(id=key, answer=text, answered_at=when),
-                                                          prechecked=bool(refs) and (is_delivery or bool(bindings))))
+                                                          prechecked=bool(refs) and (is_delivery or bool(bindings)),
+                                                          delivered_after_post=after_post, entries=entries if is_delivery else None))
             recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
             new = [lead_decisions.Decision(id=uuid.uuid4().hex, decision=key, answer=text, decided_at=when,
                                            from_ask=key not in explicit, sender=recorded_sender)

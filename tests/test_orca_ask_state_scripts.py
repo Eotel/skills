@@ -127,10 +127,10 @@ class AskStateTests(unittest.TestCase):
         [answer] = [json.loads(line) for line in self.answers.read_text().splitlines()]
         self.assertEqual((answer["id"], answer["note"]), (f"{self.ASK}:1", "待つ"))
 
-    def lead_asks(self, question: dict, call: str) -> subprocess.CompletedProcess[str]:
+    def lead_asks(self, question: dict, call: str, *extra: dict) -> subprocess.CompletedProcess[str]:
         self.state.write_text(json.dumps({"lead": {"worktree": "/w/hourly"}}))
         hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
-                "tool_name": "AskUserQuestion", "tool_input": {"questions": [question]},
+                "tool_name": "AskUserQuestion", "tool_input": {"questions": [question, *extra]},
                 "hook_event_name": "PreToolUse"}
         return self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
 
@@ -302,6 +302,158 @@ class AskStateTests(unittest.TestCase):
                                       "questions": [original]}, *later])
         shown = json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"][0]
         return {key: shown[key] for key in ("question", "header", "multiSelect", "options")}
+
+    def test_backlog_confirmation_and_supplement_fit_in_the_same_question_batch(self) -> None:
+        self.backlog_confirmation()
+        row = json.loads(self.inbox.read_text())
+        row["questions"][0]["context"] += "Record 23fc04e7-408e-46c3-9a71-694299ddfaed\n"
+        row["questions"].append({**self.question, "question": f"確認 {self.ASK[:8]} の補足はありますか？",
+                                 "header": "別件の補足"})
+        self.write_lines(self.inbox, [
+            {"id": "older", "kind": "ask", "ts": "2026-11-14T08:00:00Z", "worktree": "other",
+             "questions": [self.question] * 3},
+            row,
+        ])
+
+        first = json.loads(self.run_tool("inbox_read.py", "questions").stdout)
+        second = json.loads(self.run_tool("inbox_read.py", "questions", "--after", first["next_after"]).stdout)
+        self.assertEqual([item["id"] for item in first["items"]], ["older:1", "older:2", "older:3"])
+        self.assertEqual([item["id"] for item in second["items"]], [f"{self.ASK}:1", f"{self.ASK}:2"])
+        approval = second["questions"][0]
+        from_old_cursor = self.run_tool("inbox_read.py", "questions", "--after", f"{self.ASK}:1")
+        self.assertEqual(json.loads(from_old_cursor.stdout)["items"], second["items"])
+
+        self.write_lines(self.claims, [{"id": f"{self.ASK}:2", "by": "/w/lead", "ts": self.AT}])
+        claimed = json.loads(self.run_tool("inbox_read.py", "questions", "--provider", "codex").stdout)
+        self.assertEqual([item["id"] for item in claimed["items"]], ["older:1", "older:2", "older:3"])
+        self.assertEqual([item["id"] for item in claimed["claimed"]], [f"{self.ASK}:2"])
+        self.assertEqual(claimed["claude_only_backlog_reviews"], [self.ASK])
+        self.claims.unlink()
+        first_claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
+        self.assertEqual(first_claim.returncode, 0, first_claim.stderr)
+        self.run_tool("inbox_read.py", "claim", f"{self.ASK}:2", "--by", "/w/another")
+        self.assertEqual(self.claimed(), [(self.ASK, "/w/lead")])
+        self.claims.unlink()
+
+        mixed = self.lead_asks(approval, "toolu_mixed_backlog", second["questions"][1], first["questions"][0])
+        self.assertIn("permissionDecisionReason", mixed.stdout)
+        self.assertFalse(self.claimed())
+        renamed = {**second["questions"][1], "header": "追加の指示"}
+        changed = self.lead_asks(approval, "toolu_changed_backlog", renamed)
+        self.assertIn("permissionDecisionReason", changed.stdout)
+        refused = self.lead_asks(approval, "toolu_partial_backlog")
+        self.assertIn("同じ質問画面", json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertFalse(self.claimed())
+        allowed = self.lead_asks(approval, "toolu_paired_backlog", second["questions"][1])
+        self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly"), (f"{self.ASK}:2", "/w/hourly")])
+        duplicate = self.lead_asks(approval, "toolu_other_backlog", second["questions"][1])
+        self.assertIn("重ねて伺わない", duplicate.stdout)
+        self.state.write_text(json.dumps({"version": 1, "left": {}, "handoffs": {}, "questions": {},
+                                          "lead": {"worktree": "/w/hourly"}}))
+        taken = self.run_tool("inbox_read.py", "claim", self.ASK, "--by", "/w/hourly", "--take-over")
+        self.assertEqual(taken.returncode, 0, taken.stderr)
+        recovered = self.lead_asks(approval, "toolu_recovered_backlog", second["questions"][1])
+        self.assertEqual((recovered.returncode, recovered.stdout), (0, ""), recovered.stderr)
+
+    def test_withdrawn_or_replaced_backlog_review_leaves_no_pending_question(self) -> None:
+        self.backlog_confirmation()
+        first = json.loads(self.inbox.read_text())
+        first["questions"].append({**self.question, "header": "別件の補足"})
+        first["backlog_report"]["report"] = "report-id"
+        next_id = "banswertest"
+        next_review = {**first, "id": next_id, "worktree": "replacement"}
+        for extra, wanted in (
+            ({**first, "kind": "info", "withdraws": [f"{self.ASK}:1"]}, []),
+            (next_review, [f"{next_id}:1", f"{next_id}:2"]),
+        ):
+            with self.subTest(wanted=wanted):
+                self.write_lines(self.inbox, [first, extra])
+                batch = json.loads(self.run_tool("inbox_read.py", "questions").stdout)
+                self.assertEqual([item["id"] for item in batch["items"]], wanted)
+                claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
+                self.assertEqual(claim.returncode, 1, claim.stdout)
+                self.assertIn(next_id if wanted else "受付を終了", claim.stderr)
+        continued = self.run_tool("inbox_read.py", "questions", "--after", f"{self.ASK}:2")
+        self.assertEqual([item["id"] for item in json.loads(continued.stdout)["items"]], [f"{next_id}:1", f"{next_id}:2"])
+
+    def test_synced_backlog_reviews_wait_for_the_first_receipt_and_a_fresh_draft(self) -> None:
+        self.backlog_confirmation()
+        first = json.loads(self.inbox.read_text())
+        first["questions"].append({**self.question, "header": "別件の補足"})
+        first.update(host="first-mac", repo="fixture/harness")
+        scope = {"space": "sample.backlog.com", "key": "SAMPLE-1"}
+        first["backlog_report"].update(**scope, mode="approval", report="first", snapshot={"after": 10})
+        second = {**first, "id": "second-review", "host": "second-mac", "ts": "2026-11-14T09:05:00Z",
+                  "backlog_report": {**first["backlog_report"], "report": "second"}}
+        receipt = {**first, "id": "receipt", "kind": "info", "ts": "2026-11-14T09:20:00Z",
+                   "backlog_report": {**scope, "phase": "posted", "report": "first", "ask": self.ASK, "comment_id": 11}}
+        refreshed = {**second, "id": "refreshed-review", "ts": "2026-11-14T09:25:00Z",
+                     "backlog_report": {**second["backlog_report"], "snapshot": {"after": 11}}}
+        for rows, expected in (
+            ([first, second], [f"{self.ASK}:1", f"{self.ASK}:2"]),
+            ([first, second, receipt], []),
+            ([first, second, receipt, refreshed], ["refreshed-review:1", "refreshed-review:2"]),
+        ):
+            with self.subTest(expected=expected):
+                self.write_lines(self.inbox, rows)
+                batch = json.loads(self.run_tool("inbox_read.py", "questions").stdout)
+                self.assertEqual([item["id"] for item in batch["items"]], expected)
+
+    def test_backlog_confirmation_records_hold_notes_and_rejects_partial_answers(self) -> None:
+        approval = self.backlog_confirmation()
+        row = json.loads(self.inbox.read_text())
+        row["questions"].append({**self.question, "question": f"確認 {self.ASK[:8]} の補足はありますか？",
+                                 "header": "別件の補足"})
+        row["backlog_report"]["report"] = "report-id"
+        self.write_lines(self.inbox, [row])
+        supplement = json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"][1]
+        call = "toolu_backlog_response"
+        allowed = self.lead_asks(approval, call, supplement)
+        self.assertEqual(allowed.stdout, "", allowed.stderr)
+
+        def post(answers: dict, notes: str = "", *, normalize: bool = False, reverse: bool = False) -> dict:
+            questions = ([{**approval, "question": approval["question"].replace("\n", " ")}, supplement]
+                         if normalize else [approval, supplement])
+            hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
+                    "tool_name": "AskUserQuestion", "tool_input": {"questions": questions},
+                    "hook_event_name": "PostToolUse", "tool_response": {
+                        "questions": questions[::-1] if reverse else questions, "answers": answers,
+                        "annotations": {approval["question"]: {"notes": notes}} if notes else {},
+                    }}
+            result = self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout) if result.stdout else {}
+
+        choice = "この内容で投稿を許可"
+        partial = post({approval["question"]: choice})
+        self.assertIn("確認全体を取り下げ", partial["reason"])
+        normalized = post({approval["question"].replace("\n", " "): choice}, normalize=True)
+        self.assertIn("確認全体を取り下げ", normalized["reason"])
+        self.assertFalse(self.answers.exists())
+        noted = post({approval["question"]: choice, supplement["question"]: "補足なし"}, "投稿前に確認してください。")
+        self.assertIn("メモが付いた答え", noted["reason"])
+        self.assertFalse(self.answers.exists())
+
+        replacement = {**row, "id": "new-confirmation", "worktree": "replacement"}
+        self.write_lines(self.inbox, [row, replacement])
+        complete = {approval["question"]: choice, supplement["question"]: "補足なし"}
+        self.assertIn(replacement["id"], post(complete)["reason"])
+        self.assertFalse(self.answers.exists())
+        self.write_lines(self.inbox, [row])
+
+        prior = {"id": f"{self.ASK}:1", "ts": self.AT, "how": "triage-notify --answered", "note": choice}
+        self.write_lines(self.answers, [prior])
+        self.assertIn("確認全体を取り下げ", post(complete)["reason"])
+        self.assertEqual([json.loads(line) for line in self.answers.read_text().splitlines()], [prior])
+        self.answers.unlink()
+
+        hold = approval["options"][0]["label"]
+        note = "本文の金額を修正してください。"
+        self.assertEqual(post({approval["question"]: hold, supplement["question"]: "補足なし"}, note, reverse=True), {})
+        records = [json.loads(line) for line in self.answers.read_text().splitlines()]
+        self.assertEqual([(record["id"], record["note"]) for record in records],
+                         [(f"{self.ASK}:1", f"{hold}\n{note}"), (f"{self.ASK}:2", "補足なし")])
 
     def test_a_reworded_backlog_post_confirmation_is_refused_with_the_question_to_ask_as_is(self) -> None:
         # 12/09 11:47: the hourly tab reworded backlog-post's confirmation 061b6d42, the user allowed the post,
