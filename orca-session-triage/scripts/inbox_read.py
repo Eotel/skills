@@ -620,6 +620,20 @@ def backlog_confirmation_pair(ask: dict) -> bool:
     return backlog_confirmation(ask) and len(questions_of(ask)) == 2
 
 
+def recorded_backlog_pairs(records: Iterable[dict], ask_ids: set[str]) -> set[str]:
+    calls: dict[tuple[str, str, str, str], set[str]] = {}
+    for record in records:
+        ask_id, _, part = record["id"].partition(":")
+        if ask_id not in ask_ids or part not in ("1", "2") or record.get("how") != HOURLY_ANSWER:
+            continue
+        sender = record.get("sender")
+        if isinstance(sender, dict) and sender.get("worktree") and sender.get("session") and sender.get("call") \
+                and record.get("note"):
+            receipt = (ask_id, sender["worktree"], sender["session"], sender["call"])
+            calls.setdefault(receipt, set()).add(part)
+    return {receipt[0] for receipt, parts in calls.items() if parts == {"1", "2"}}
+
+
 def claimed_backlog_review(ask: dict, later: Iterable[dict], owner: dict) -> bool:
     attempt = owner.get("attempt_id")
     scope = ask.get("backlog_report") or {}
@@ -914,7 +928,7 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
                    sender: Mapping[str, str | None] | None = None, sent_text: str | None = None,
                    answer_at: str | None = None, transcript_input: str | None = None,
                    hold_id: str | None = None, hold_due_at: str | None = None,
-                   notes: Mapping[str, str] | None = None, only_unanswered: bool = False) -> None:
+                   notes: Mapping[str, str] | None = None, require_unanswered: Iterable[str] = ()) -> None:
     """Append one line per answered id with its source worktree/session; lock concurrent writers' lines whole.
 
     Both send and `answered` use this writer, so handoff can identify this run's own delivered answers.
@@ -924,18 +938,22 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
     source = {**answer_sender(), "handle": os.environ.get("ORCA_TERMINAL_HANDLE")} if sender is None else sender
     note_by_id = dict.fromkeys(ids, note)
     note_by_id.update(notes or {})
-    lines = [json.dumps({"id": answer, "ts": stamp, "how": how, "sender": source,
+    with path.resolve().with_suffix(".append.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        required = set(require_unanswered)
+        if required:
+            closed = answered_ids(path)
+            if any(key in closed or key.partition(":")[0] in closed for key in required):
+                raise ValueError("すでに承認または補足が記録されています。--withdraws で確認全体を取り下げてから作り直してください。")
+            ids = [key for key in ids if key not in closed and key.partition(":")[0] not in closed]
+        lines = [json.dumps({"id": answer, "ts": stamp, "how": how, "sender": source,
                                **({"note": note_by_id[answer]} if note_by_id[answer] else {}),
                                **({"sent_text": sent_text} if sent_text is not None else {}),
                                **({"input": transcript_input} if transcript_input is not None else {}),
                                **({"hold_id": hold_id} if hold_id else {}),
                                **({"hold_due_at": hold_due_at} if hold_due_at else {}),
                                **({"answer_at": answer_at} if answer_at is not None else {})},
-                               ensure_ascii=False) + "\n" for answer in ids]
-    with path.resolve().with_suffix(".append.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if only_unanswered and (set(ids) | {key.partition(":")[0] for key in ids}) & answered_ids(path):
-            raise ValueError("すでに承認または補足が記録されています。--withdraws で確認全体を取り下げてから作り直してください。")
+                            ensure_ascii=False) + "\n" for answer in ids]
         with writing(path, lines=lines) as write_file:
             if write_file:
                 with path.open("a", encoding="utf-8") as stream:
@@ -1232,10 +1250,8 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
             cursor -= 1
         questions = [question for question in questions if place.get(question.id, -1) > cursor]
     batch = questions[:QUESTIONS_PER_BATCH]
-    first_backlog = next((index for index, question in enumerate(batch)
-                          if backlog_confirmation_pair(question.report)), None)
-    if first_backlog is not None:
-        batch = batch[:first_backlog] if first_backlog else batch[:2]
+    if batch and batch[-1].report["id"] in pairs and batch[-1].id.endswith(":1"):
+        batch.pop()
     left = len(questions) - len(batch)
     shown = [ask_user_question(question.question) for question in batch]
     from triage_providers import adapter
@@ -1637,7 +1653,8 @@ def main(argv: list[str] | None = None) -> int:
                 import lane_input
                 lane_input.reconcile_answers(inbox, answers_path(), orca)
             entries = inbox_entries(inbox)
-            answers = answer_records(answers_path())
+            history = list(answer_entries(answers_path())) if args.action == "answered" else []
+            answers = current_answers(history) if args.action == "answered" else answer_records(answers_path())
             withdrawn = set(withdrawal_times(entries))
             answered = frozenset(key for key, record in answers.items()
                                  if record.get("how") != "triage-notify --withdraws" and key not in withdrawn)
@@ -1679,11 +1696,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"claimed: {claimed} by {by}")
                 return 0 if claimed == len(permissions) else 2 if claimed else 1
             elif args.action == "answered":
+                already_answered = 0
                 if args.ids is not None:
                     ids = checked_answer_ids(args.ids, entries)
                     paired = {entry["id"] for entry in entries if entry.get("id") and backlog_confirmation_pair(entry)}
-                    if any(key.partition(":")[0] in paired for key in ids):
+                    requested = {key.partition(":")[0] for key in ids} & paired
+                    if recorded_backlog_pairs(history, requested) != requested:
                         raise ValueError("Backlog の承認と補足は Claude Code の専用画面で回答してください")
+                    already_answered = len(requested)
+                    ids = [key for key in ids if key.partition(":")[0] not in requested]
                     refused = []
                 else:
                     before = datetime.fromisoformat(args.before)
@@ -1711,9 +1732,9 @@ def main(argv: list[str] | None = None) -> int:
                     answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions,
                                        state_file=args.state_file, decisions_file=args.decisions_file,
                                        handed_off_file=args.handed_off_file)
-                else:
+                elif ids:
                     record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
-                print(f"answered: {len(ids)}")
+                print(f"answered: {len(ids) + already_answered}")
                 for ask in refused:
                     print(f"not marked, no answer after it names this ask or each open question: "
                           f"{summary_line(ask.report)}", file=sys.stderr)
