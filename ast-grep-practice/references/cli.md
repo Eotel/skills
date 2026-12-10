@@ -80,17 +80,7 @@ ast-grep run \
 | `--interactive` | 1 件ずつ確認 |
 | `--debug-query <ast\|cst>` | パターンの AST / CST をダンプ（kind 名調査に必須） |
 
-### kind 名の調べ方
-
-```bash
-# AST 表示（名前付きノード）
-ast-grep run --pattern 'YOUR_CODE' --lang typescript --debug-query=ast
-
-# CST 表示（全ノード、anonymous 含む）
-ast-grep run --pattern 'YOUR_CODE' --lang typescript --debug-query=cst
-```
-
-複雑なパターンを書く前に必ず実行して構造を確認。
+複雑なパターンを作成する前に、[AST と CST の表示手順](practice.md#looking-up-kind-names)で構文を確認する。
 
 ## --json の出力構造
 
