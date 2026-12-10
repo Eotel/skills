@@ -129,6 +129,10 @@ only for an answer to the question and option exactly as `inbox_read.py question
 prints them, read from the transcripts of the worktrees its `approval_worktrees`
 lists. The AskUserQuestion hook refuses a question bound to such an ask whose
 text, option labels or `multiSelect` differ, and names the question to ask.
+If the Backlog confirmation includes a separate question for additional instructions, use both
+questions from the same batch in one AskUserQuestion call and relay the two answers with their
+question numbers. A request to change the post or a condition on posting belongs in the approval
+question's hold response.
 When `send --ask` delivers an answer, it records the same answer and time in
 each hourly question whose `covers` names that ask and each known
 `answer:<lane>::<ask id>` decision key. Numbered answers settle only the

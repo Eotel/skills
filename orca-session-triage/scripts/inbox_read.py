@@ -608,6 +608,11 @@ def questions_of(item: dict) -> list:
     return questions if isinstance(questions, list) else []
 
 
+def backlog_confirmation(ask: dict) -> bool:
+    report = ask.get("backlog_report")
+    return isinstance(report, dict) and report.get("phase") == "review"
+
+
 def is_handoff(item: dict) -> bool:
     """The facts separator handoff.py adds to every handoff, even without a session signature."""
     return "—— 送る直前に道具が足した事実 ——" in str(item.get("text") or "").splitlines()
@@ -1055,6 +1060,11 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
         place = {question_id: index for index, question_id in enumerate(order)}
         questions = [question for question in questions if place.get(question.id, -1) > place[after]]
     batch = questions[:QUESTIONS_PER_BATCH]
+    if len(questions) > len(batch):
+        report = batch[-1].report
+        if (report["id"] == questions[len(batch)].report["id"]
+                and backlog_confirmation(report) and len(questions_of(report)) == 2):
+            batch.pop()
     left = len(questions) - len(batch)
     shown = [ask_user_question(question.question) for question in batch]
     from triage_providers import adapter

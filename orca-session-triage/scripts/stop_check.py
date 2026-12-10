@@ -404,12 +404,6 @@ def unbound_question_reasons(index: int, question: dict, asks: list[inbox_read.O
     return []
 
 
-def backlog_confirmation(ask: dict) -> bool:
-    """An ask backlog-post sent to confirm a post: it counts an answer only to the question as printed."""
-    report = ask.get("backlog_report")
-    return isinstance(report, dict) and report.get("phase") == "review"
-
-
 def followup_reasons(questions: list[dict], bindings: dict[int, list[str]], entries: list[dict],
                      state_dir: Path) -> list[str]:
     """Once per pair, the asks the same lane sent after a bound ask, unless the question cites them."""
@@ -431,7 +425,7 @@ def followup_reasons(questions: list[dict], bindings: dict[int, list[str]], entr
                 shown[f"{ask_id}>{item.get('id')}"] = datetime.now(timezone.utc).isoformat()
             advice = ("backlog-post の投稿の確認なので、問いに後続の ask の ID を追記しないでください。"
                       "前提が変わっていなければ同じ問いをもう一度呼ぶと通ります。変わっていれば、担当に確認を作り直させてください。"
-                      if backlog_confirmation(ask) else
+                      if inbox_read.backlog_confirmation(ask) else
                       "前提が変わっていないかを読み、後続の ask の ID を「後続 <ID>」の形で問いに引用して伺い直してください。"
                       "変わっていなければ、同じ問いをもう一度呼ぶと通ります。")
             reasons.append(f"「{question.get('header') or question.get('question')}」の ask {ask_id[:8]}"
@@ -633,7 +627,7 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
         for key in dict.fromkeys(keys):
             ask_id, _, number = key.partition(":")
             ask = asks.get(ask_id, {})
-            if not backlog_confirmation(ask):
+            if not inbox_read.backlog_confirmation(ask):
                 continue
             parts = ask.get("questions") or []
             for part in ([parts[int(number) - 1]] if number.isdigit() and 0 < int(number) <= len(parts) else parts):
@@ -642,13 +636,22 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
                 expected = inbox_read.ask_user_question(part)
                 if (question.get("question") != expected["question"]
                         or bool(question.get("multiSelect")) != expected["multiSelect"]
-                        or labels != sorted(option["label"] for option in expected["options"])):
+                        or labels != sorted(option["label"] for option in expected["options"])
+                        or len(parts) == 2 and question.get("options") != expected["options"]):
                     reasons.append(
                         f"「{question.get('header') or ask_id[:8]}」は backlog-post の投稿の確認 {ask_id[:8]} です。"
                         "backlog-post は、問いの文面と選択肢の名前が完全に一致する答えだけを投稿の許可として数えます。"
                         "この確認とは別の問いなら、その問いが扱う ask の ID を「ask <ID>」の形で引用してください。"
                         "この確認を伺うなら、言い換えや追記をせず、次の問いをそのまま伺ってください: "
                         + json.dumps(expected, ensure_ascii=False))
+    keys = {key for values in bindings.values() for key in values}
+    for ask_id in dict.fromkeys(key.partition(":")[0] for key in sorted(keys)):
+        ask = asks.get(ask_id, {})
+        parts = inbox_read.questions_of(ask)
+        if (inbox_read.backlog_confirmation(ask) and len(parts) == 2
+                and not {f"{ask_id}:1", f"{ask_id}:2"} <= keys):
+            reasons.append(f"確認 {ask_id[:8]} の承認と補足は同じ質問画面で伺ってください。"
+                           + json.dumps([inbox_read.ask_user_question(part) for part in parts], ensure_ascii=False))
     return reasons
 
 
