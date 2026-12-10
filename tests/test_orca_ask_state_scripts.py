@@ -365,6 +365,9 @@ class AskStateTests(unittest.TestCase):
                 self.assertEqual([item["id"] for item in batch["items"]], wanted)
         continued = self.run_tool("inbox_read.py", "questions", "--after", f"{self.ASK}:2")
         self.assertEqual([item["id"] for item in json.loads(continued.stdout)["items"]], [f"{next_id}:1", f"{next_id}:2"])
+        claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
+        self.assertEqual(claim.returncode, 1, claim.stdout)
+        self.assertIn(next_id, claim.stderr)
 
     def test_backlog_confirmation_records_hold_notes_and_rejects_partial_answers(self) -> None:
         approval = self.backlog_confirmation()
@@ -378,13 +381,13 @@ class AskStateTests(unittest.TestCase):
         allowed = self.lead_asks(approval, call, supplement)
         self.assertEqual(allowed.stdout, "", allowed.stderr)
 
-        def post(answers: dict, notes: str = "", *, normalize: bool = False) -> dict:
+        def post(answers: dict, notes: str = "", *, normalize: bool = False, reverse: bool = False) -> dict:
             questions = ([{**approval, "question": approval["question"].replace("\n", " ")}, supplement]
                          if normalize else [approval, supplement])
             hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
                     "tool_name": "AskUserQuestion", "tool_input": {"questions": questions},
                     "hook_event_name": "PostToolUse", "tool_response": {
-                        "questions": questions, "answers": answers,
+                        "questions": questions[::-1] if reverse else questions, "answers": answers,
                         "annotations": {approval["question"]: {"notes": notes}} if notes else {},
                     }}
             result = self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
@@ -408,9 +411,15 @@ class AskStateTests(unittest.TestCase):
         self.assertFalse(self.answers.exists())
         self.write_lines(self.inbox, [row])
 
+        prior = {"id": f"{self.ASK}:1", "ts": self.AT, "how": "triage-notify --answered", "note": choice}
+        self.write_lines(self.answers, [prior])
+        self.assertIn("確認全体を取り下げ", post(complete)["reason"])
+        self.assertEqual([json.loads(line) for line in self.answers.read_text().splitlines()], [prior])
+        self.answers.unlink()
+
         hold = approval["options"][0]["label"]
         note = "本文の金額を修正してください。"
-        self.assertEqual(post({approval["question"]: hold, supplement["question"]: "補足なし"}, note), {})
+        self.assertEqual(post({approval["question"]: hold, supplement["question"]: "補足なし"}, note, reverse=True), {})
         records = [json.loads(line) for line in self.answers.read_text().splitlines()]
         self.assertEqual([(record["id"], record["note"]) for record in records],
                          [(f"{self.ASK}:1", f"{hold}\n{note}"), (f"{self.ASK}:2", "補足なし")])

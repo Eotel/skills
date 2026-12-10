@@ -148,7 +148,8 @@ def question_decision(hook_input: dict[str, Any], orca: str, state_dir: Path,
 
 def direct_input_reasons(asks: dict[str, dict], labels: dict[str, list[str]], numbers: dict[str, set[int]],
                          unmatched: set[str], state_dir: Path, orca: str) -> list[str]:
-    prompts = lane_input.direct_prompts(asks, orca)
+    prompts = lane_input.direct_prompts({key: ask for key, ask in asks.items()
+                                         if not inbox_read.backlog_confirmation_pair(ask)}, orca)
     if not prompts:
         return []
     path = state_dir / "ask-lane-input-shown.json"
@@ -715,6 +716,21 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
     questions = response.get("questions") or (hook_input.get("tool_input") or {}).get("questions") or []
     annotations = response.get("annotations") or {}
     replies = {}
+    tagged = {key for refs in binding["parts"].values() for key in refs}
+    paired = {f"{ask['id']}:{number}": inbox_read.ask_user_question(part)
+              for ask in entries if inbox_read.backlog_confirmation_pair(ask)
+              and any(f"{ask['id']}:{number}" in tagged for number in (1, 2))
+              for number, part in enumerate(ask["questions"], start=1)}
+    if paired:
+        for key, question in paired.items():
+            whole = key.partition(":")[0]
+            if (key not in tagged or whole in withdrawn or key in withdrawn
+                    or (claim := claims.get(key)) is None or not ask_state.same_workspace(claim.by, cwd)):
+                raise ValueError(f"確認 {whole} の claim または受付状態が変わりました。新しい確認を参照してください。")
+            wording = question["question"]
+            answer = response["answers"][wording]
+            note = (annotations.get(wording) or {}).get("notes") if isinstance(annotations, dict) else None
+            replies[key] = f"{answer}\n{note}" if note else answer
     for index, question in enumerate(questions):
         wording = question.get("question")
         answer = response["answers"].get(wording)
@@ -722,14 +738,15 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
             continue
         note = (annotations.get(wording) or {}).get("notes") if isinstance(annotations, dict) else None
         text = f"{answer}\n{note}" if note else answer
-        keys = [key for key in binding["parts"].get(str(index), ()) if key not in recorded
+        keys = [key for key in binding["parts"].get(str(index), ()) if key not in paired and key not in recorded
                 and (whole := key.partition(":")[0]) not in recorded and key not in withdrawn
                 and whole not in withdrawn and (claim := claims.get(key)) is not None
                 and ask_state.same_workspace(claim.by, cwd)]
         replies.update(dict.fromkeys(keys, text))
     if replies:
         inbox_read.record_answers(log, list(replies), inbox_read.HOURLY_ANSWER, notes=replies,
-                                  sender={"worktree": cwd, "session": hook_input["session_id"]})
+                                  sender={"worktree": cwd, "session": hook_input["session_id"]},
+                                  only_unanswered=bool(paired))
 
 
 # An option that sends something out of this session: a post, merge, send, push, or production change.
@@ -752,11 +769,13 @@ def backlog_answer_problems(hook_input: dict, entries: list[dict], state_dir: Pa
     superseded = inbox_read.superseded_backlog_asks(entries)
     problems = []
     for ask in entries:
-        if ask.get("id") not in bound or not inbox_read.backlog_confirmation_pair(ask):
+        if ask.get("id") not in bound or not inbox_read.backlog_confirmation(ask):
             continue
         ask_id = ask["id"]
         if replacement := superseded.get(ask_id):
             problems.append(f"確認 {ask_id} は更新されています。新しい確認 {replacement} を参照してください。")
+            continue
+        if not inbox_read.backlog_confirmation_pair(ask):
             continue
         prompts = [inbox_read.ask_user_question(part)["question"] for part in ask["questions"]]
         if not all(prompt in received and isinstance(answer := answers.get(prompt), str) and answer.strip()
@@ -1104,7 +1123,9 @@ def main(handoffs_dir: Path | None = None) -> int:
         if decision is None and hook_input.get("tool_name") == "AskUserQuestion":
             try:
                 record_call_answers(hook_input, Path(STATE_DIR).expanduser(), entries)
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except ValueError as error:
+                decision = {"decision": "block", "reason": str(error)}
+            except (OSError, KeyError, TypeError) as error:
                 print(f"stop_check: ask の回答を記録できません: {error}", file=sys.stderr)
         if decision:
             json.dump(decision, sys.stdout, ensure_ascii=False)

@@ -818,7 +818,7 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
                    sender: Mapping[str, str | None] | None = None, sent_text: str | None = None,
                    answer_at: str | None = None, transcript_input: str | None = None,
                    hold_id: str | None = None, hold_due_at: str | None = None,
-                   notes: Mapping[str, str] | None = None) -> None:
+                   notes: Mapping[str, str] | None = None, only_unanswered: bool = False) -> None:
     """Append one line per answered id with its source worktree/session; lock concurrent writers' lines whole.
 
     Both send and `answered` use this writer, so handoff can identify this run's own delivered answers.
@@ -836,13 +836,17 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
                                **({"hold_due_at": hold_due_at} if hold_due_at else {}),
                                **({"answer_at": answer_at} if answer_at is not None else {})},
                                ensure_ascii=False) + "\n" for answer in ids]
-    with writing(path, lines=lines) as write_file:
-        if write_file:
-            with path.open("a", encoding="utf-8") as stream:
-                fcntl.flock(stream, fcntl.LOCK_EX)
-                stream.write("".join(lines))
-                stream.flush()
-                os.fsync(stream.fileno())
+    with path.resolve().with_suffix(".append.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if only_unanswered and (set(ids) | {key.partition(":")[0] for key in ids}) & answered_ids(path):
+            raise ValueError("すでに承認または補足が記録されています。--withdraws で確認全体を取り下げてから作り直してください。")
+        with writing(path, lines=lines) as write_file:
+            if write_file:
+                with path.open("a", encoding="utf-8") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                    stream.write("".join(lines))
+                    stream.flush()
+                    os.fsync(stream.fileno())
 
 
 def covering_claims(claims: dict[str, Claim], claimed: str, open_keys: frozenset[str]) -> list[Claim | None]:
@@ -887,10 +891,14 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
 
     keys = list(ids)
     reports = {report.get("id"): report for report in entries if report.get("kind") == "ask"}
+    superseded = superseded_backlog_asks(entries)
     gate = None
     permissions = {}
     for key in keys:
         ask_id = key.partition(":")[0]
+        if replacement := superseded.get(ask_id):
+            permissions[key] = ClaimPermission(False, f"新しい確認 {replacement} を参照してください")
+            continue
         report = reports.get(ask_id, {})
         sources = {str(report[field]) for field in ("handle", "worktree") if report.get(field)}
         if not sources:
