@@ -1079,7 +1079,8 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
     pending = {question.id for question in questions}
     incomplete = {ask_id for ask_id in pairs if not {f"{ask_id}:1", f"{ask_id}:2"} <= pending}
     claimed_pairs = {question_id.partition(":")[0] for question_id in taken} & pairs
-    blocked_pairs = incomplete | claimed_pairs
+    claude_only = pairs if provider == "codex" else set()
+    blocked_pairs = incomplete | claimed_pairs | claude_only
     questions = [question for question in questions
                  if question.id not in taken and question.report["id"] not in blocked_pairs]
     if after is not None:
@@ -1093,11 +1094,10 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
             cursor -= 1
         questions = [question for question in questions if place.get(question.id, -1) > cursor]
     batch = questions[:QUESTIONS_PER_BATCH]
-    if len(questions) > len(batch):
-        report = batch[-1].report
-        if (report["id"] == questions[len(batch)].report["id"]
-                and backlog_confirmation_pair(report)):
-            batch.pop()
+    first_backlog = next((index for index, question in enumerate(batch)
+                          if backlog_confirmation_pair(question.report)), None)
+    if first_backlog is not None:
+        batch = batch[:first_backlog] if first_backlog else batch[:2]
     left = len(questions) - len(batch)
     shown = [ask_user_question(question.question) for question in batch]
     from triage_providers import adapter
@@ -1110,6 +1110,7 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
                    "issue": question.question.get("issue") or ""} for question in batch],
         "remaining": left, "next_after": batch[-1].id if left else None, "claimed": claimed,
         **({"incomplete_backlog_reviews": sorted(incomplete)} if incomplete else {}),
+        **({"claude_only_backlog_reviews": sorted(claude_only)} if claude_only else {}),
     }
 
 
@@ -1510,6 +1511,9 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.by.strip():
                     raise ValueError("--by names the worktree asking")
                 ids = checked_answer_ids(args.ids, entries)
+                paired = {item["id"] for item in entries if item.get("id") and backlog_confirmation_pair(item)}
+                ids = list(dict.fromkeys(key.partition(":")[0] if key.partition(":")[0] in paired else key
+                                         for key in ids))
                 by = args.by.strip()
                 permissions = claim_permissions(ids, entries, by, args.since, now=now, claims=claims,
                                                 open_keys=open_keys, take_over=args.take_over)

@@ -304,8 +304,9 @@ class AskStateTests(unittest.TestCase):
         return {key: shown[key] for key in ("question", "header", "multiSelect", "options")}
 
     def test_backlog_confirmation_and_supplement_fit_in_the_same_question_batch(self) -> None:
-        approval = self.backlog_confirmation()
+        self.backlog_confirmation()
         row = json.loads(self.inbox.read_text())
+        row["questions"][0]["context"] += "Record 23fc04e7-408e-46c3-9a71-694299ddfaed\n"
         row["questions"].append({**self.question, "question": f"確認 {self.ASK[:8]} の補足はありますか？",
                                  "header": "別件の補足"})
         self.write_lines(self.inbox, [
@@ -318,6 +319,7 @@ class AskStateTests(unittest.TestCase):
         second = json.loads(self.run_tool("inbox_read.py", "questions", "--after", first["next_after"]).stdout)
         self.assertEqual([item["id"] for item in first["items"]], ["older:1", "older:2", "older:3"])
         self.assertEqual([item["id"] for item in second["items"]], [f"{self.ASK}:1", f"{self.ASK}:2"])
+        approval = second["questions"][0]
         from_old_cursor = self.run_tool("inbox_read.py", "questions", "--after", f"{self.ASK}:1")
         self.assertEqual(json.loads(from_old_cursor.stdout)["items"], second["items"])
 
@@ -325,8 +327,17 @@ class AskStateTests(unittest.TestCase):
         claimed = json.loads(self.run_tool("inbox_read.py", "questions", "--provider", "codex").stdout)
         self.assertEqual([item["id"] for item in claimed["items"]], ["older:1", "older:2", "older:3"])
         self.assertEqual([item["id"] for item in claimed["claimed"]], [f"{self.ASK}:2"])
+        self.assertEqual(claimed["claude_only_backlog_reviews"], [self.ASK])
+        self.claims.unlink()
+        first_claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
+        self.assertEqual(first_claim.returncode, 0, first_claim.stderr)
+        self.run_tool("inbox_read.py", "claim", f"{self.ASK}:2", "--by", "/w/another")
+        self.assertEqual(self.claimed(), [(self.ASK, "/w/lead")])
         self.claims.unlink()
 
+        mixed = self.lead_asks(approval, "toolu_mixed_backlog", second["questions"][1], first["questions"][0])
+        self.assertIn("permissionDecisionReason", mixed.stdout)
+        self.assertFalse(self.claimed())
         renamed = {**second["questions"][1], "header": "追加の指示"}
         changed = self.lead_asks(approval, "toolu_changed_backlog", renamed)
         self.assertIn("permissionDecisionReason", changed.stdout)
@@ -364,12 +375,13 @@ class AskStateTests(unittest.TestCase):
         allowed = self.lead_asks(approval, call, supplement)
         self.assertEqual(allowed.stdout, "", allowed.stderr)
 
-        def post(answers: dict, notes: str = "") -> dict:
+        def post(answers: dict, notes: str = "", *, normalize: bool = False) -> dict:
             questions = [approval, supplement]
             hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
                     "tool_name": "AskUserQuestion", "tool_input": {"questions": questions},
                     "hook_event_name": "PostToolUse", "tool_response": {
-                        "questions": questions, "answers": answers,
+                        "questions": ([{**approval, "question": approval["question"].replace("\n", " ")}, supplement]
+                                      if normalize else questions), "answers": answers,
                         "annotations": {approval["question"]: {"notes": notes}} if notes else {},
                     }}
             result = self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
@@ -379,6 +391,8 @@ class AskStateTests(unittest.TestCase):
         choice = "この内容で投稿を許可"
         partial = post({approval["question"]: choice})
         self.assertIn("確認全体を取り下げ", partial["reason"])
+        normalized = post({approval["question"].replace("\n", " "): choice}, normalize=True)
+        self.assertIn("確認全体を取り下げ", normalized["reason"])
         self.assertFalse(self.answers.exists())
         noted = post({approval["question"]: choice, supplement["question"]: "補足なし"}, "投稿前に確認してください。")
         self.assertIn("メモが付いた答え", noted["reason"])

@@ -492,8 +492,11 @@ def duplicate_question(hook_input: dict, state: dict, state_dir: Path, orca: str
             if token.lower().partition(":")[0] not in acknowledged]
         tokens = cited or [token for token in re.findall(rf"(?<![\w-]){ASK_REFERENCE}(?![\w-])", presented)
                            if token.lower().partition(":")[0] not in acknowledged]
-        named = [ref for token in tokens if (ref := ask_state.reference(token, entries))]
-        if cited and len(cited) != len(named):
+        exact = [(entry["id"], frozenset((number,))) for entry in entries if inbox_read.backlog_confirmation_pair(entry)
+                 for number, part in enumerate(entry["questions"], start=1)
+                 if text == inbox_read.ask_user_question(part)["question"]]
+        named = exact or [ref for token in tokens if (ref := ask_state.reference(token, entries))]
+        if not exact and cited and len(cited) != len(named):
             continue
         numbered = [ref for ref in named if ref[1] and (entry := next(e for e in entries if e.get("id") == ref[0]))
                     and max(ref[1]) <= len(inbox_read.questions_of(entry))]
@@ -648,7 +651,8 @@ def reworded_backlog_confirmations(questions: list[dict], bindings: dict[int, li
     for ask_id in dict.fromkeys(key.partition(":")[0] for key in sorted(keys)):
         ask = asks.get(ask_id, {})
         parts = inbox_read.questions_of(ask)
-        if inbox_read.backlog_confirmation_pair(ask) and not {f"{ask_id}:1", f"{ask_id}:2"} <= keys:
+        if inbox_read.backlog_confirmation_pair(ask) and (
+                keys != {f"{ask_id}:1", f"{ask_id}:2"} or len(questions) != len(parts)):
             reasons.append(f"確認 {ask_id[:8]} の承認と補足は同じ質問画面で伺ってください。"
                            "片方が回答済みの場合は、担当が確認全体を取り下げてから作り直してください。"
                            + json.dumps([inbox_read.ask_user_question(part) for part in parts], ensure_ascii=False))
@@ -736,13 +740,19 @@ def incomplete_backlog_answers(hook_input: dict, entries: list[dict]) -> list[st
     response = hook_input.get("tool_response")
     if not isinstance(response, dict) or not isinstance(answers := response.get("answers"), dict):
         return []
+    shown = (hook_input.get("tool_input") or {}).get("questions") or []
+    returned = response.get("questions") or shown
+    received = {question["question"]: answers.get(question["question"])
+                if question["question"] == result.get("question") else None
+                for question, result in zip(shown, returned)
+                if isinstance(question, dict) and isinstance(result, dict) and "question" in question}
     incomplete = []
     for ask in entries:
         if not inbox_read.backlog_confirmation_pair(ask):
             continue
         prompts = [inbox_read.ask_user_question(part)["question"] for part in ask["questions"]]
-        if any(prompt in answers for prompt in prompts) and not all(
-                isinstance(answers.get(prompt), str) and answers[prompt].strip() for prompt in prompts):
+        if any(prompt in received for prompt in prompts) and not all(
+                isinstance(answer := received.get(prompt), str) and answer.strip() for prompt in prompts):
             incomplete.append(ask["id"])
     return incomplete
 

@@ -332,6 +332,8 @@ def provider_answers(entries: list[dict], claims: dict[str, inbox_read.Claim],
                     ref = input_reference(question.id, question.wording, entries)
                     if ref is None or not (ask := pending.get(ref[0])) or inbox_read.is_handoff(ask.report):
                         continue
+                    if inbox_read.backlog_confirmation_pair(ask.report):
+                        continue
                     numbers = ref[1]
                     if inbox_read.questions_of(ask.report):
                         if len(numbers) != 1 or not numbers.issubset(ask.open_questions):
