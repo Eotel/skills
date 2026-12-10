@@ -195,6 +195,12 @@ it as `後続 <ID>` passes and keeps the question on the bound ask. Two IDs cite
 without `後続` leave the question unbound. `read --id` and `open-asks` print the
 same lane's later asks, dones, and infos under each ask as `後続:` lines
 (`followups` in `--json`).
+For Backlog posting confirmations, submit the approval and supplement exactly
+as printed by `inbox_read.py questions`. Both can share a Claude Code question
+screen with other asks. A replacement confirmation or withdrawal closes the
+previous confirmation. After the screen records both answers, the inbox
+closes the ask automatically. `inbox_read.py answered <ID>` also acknowledges
+the recorded pair without adding a new answer.
 For other replies, have the lane record the answer with
 `triage-notify --answered <id>[:<n>]` as the hook reason indicates.
 Its own claim and the current tab's question record permit the call. Keep the

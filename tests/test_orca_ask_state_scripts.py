@@ -335,9 +335,6 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual(self.claimed(), [(self.ASK, "/w/lead")])
         self.claims.unlink()
 
-        mixed = self.lead_asks(approval, "toolu_mixed_backlog", second["questions"][1], first["questions"][0])
-        self.assertIn("permissionDecisionReason", mixed.stdout)
-        self.assertFalse(self.claimed())
         renamed = {**second["questions"][1], "header": "追加の指示"}
         changed = self.lead_asks(approval, "toolu_changed_backlog", renamed)
         self.assertIn("permissionDecisionReason", changed.stdout)
@@ -474,20 +471,112 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
 
-    def test_a_backlog_post_confirmation_with_a_later_ask_passes_when_asked_again_unchanged(self) -> None:
-        # 12/09 11:47: told of the lane's later ask 1ca66abf, the hourly tab cited it in the confirmation as
-        # the guard asked, which made the confirmation one backlog-post could not count.
+    def test_a_backlog_post_confirmation_ignores_an_unrelated_later_ask(self) -> None:
         later = "c3d5ca83-1234-4567-8888-123456789abc"
-        exact = self.backlog_confirmation({"id": later, "ts": "2026-11-14T09:05:00Z", "kind": "ask",
-                                           "worktree": "worker", "text": "データ操作は要りません。"})
+        approval, supplement = self.backlog_pair_with_followup(later)[:2]
 
-        first = self.lead_asks(exact, "toolu_123")
-        again = self.lead_asks(exact, "toolu_124")
+        first = self.lead_asks(approval, "toolu_123", supplement)
 
-        reason = json.loads(first.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
-        self.assertIn(f"後続: {later[:8]}", reason)
-        self.assertNotIn("「後続 <ID>」の形で問いに引用", reason)
-        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+        self.assertEqual((first.returncode, first.stdout), (0, ""), first.stderr)
+        self.assertCountEqual(self.claimed(), [(f"{self.ASK}:{part}", "/w/hourly") for part in (1, 2)])
+        row, followup = map(json.loads, self.inbox.read_text().splitlines())
+        new_id = "bb3d5ca8-1234-4567-8888-123456789abc"
+        replacement = {**row, "id": new_id, "ts": followup["ts"],
+                       "questions": [{**part, "question": part["question"].replace(self.ASK[:8], new_id[:8])}
+                                     for part in row["questions"]],
+                       "backlog_report": {**row["backlog_report"], "snapshot": {"body_sha256": "revised"}}}
+        self.write_lines(self.inbox, [row, followup, replacement])
+
+        for call in ("toolu_replaced", "toolu_replaced_again"):
+            refused = self.lead_asks(approval, call, supplement)
+            reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+            self.assertIn(replacement["id"], reason)
+
+    def backlog_pair_with_followup(self, later: str | None = None) -> list[dict]:
+        self.backlog_confirmation()
+        row = json.loads(self.inbox.read_text())
+        row["backlog_report"].update(space="sample.backlog.com", report="report-id",
+                                     snapshot={"body_sha256": "original"})
+        row["questions"].append({**self.question, "question": f"確認 {self.ASK[:8]} の補足はありますか？",
+                                 "header": "別件の補足"})
+        rows = [row]
+        if later:
+            rows.append({"id": later, "ts": "2026-11-14T09:05:00Z", "kind": "ask",
+                         "worktree": "worker", "text": "別件のメール案を確認しますか？",
+                         "questions": [{**self.question, "header": "メール案",
+                                        "question": "別件のメール案を確認しますか？"}]})
+        self.write_lines(self.inbox, rows)
+        return json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"]
+
+    def answer_call(self, call: str, questions: list[dict], answers: dict[str, str],
+                    annotations: dict[str, dict[str, str]] | None = None) -> subprocess.CompletedProcess[str]:
+        hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
+                "tool_name": "AskUserQuestion", "hook_event_name": "PostToolUse",
+                "tool_input": {"questions": questions}, "tool_response": {
+                    "questions": questions, "answers": answers, "annotations": annotations or {}}}
+        return self.run_tool("stop_check.py", stdin=json.dumps(hook, ensure_ascii=False))
+
+    def test_backlog_approval_and_another_ask_can_be_answered_in_one_call(self) -> None:
+        other = "c3d5ca83-1234-4567-8888-123456789abc"
+        approval, supplement = self.backlog_pair_with_followup(other)[:2]
+        row, later = map(json.loads, self.inbox.read_text().splitlines())
+        self.write_lines(self.inbox, [{**later, "ts": "2026-11-14T08:00:00Z"}, row])
+        batch = json.loads(self.run_tool("inbox_read.py", "questions").stdout)
+        question = later["questions"][0]
+        call = "toolu_mixed_backlog"
+        answers = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし",
+                   question["question"]: "待つ"}
+
+        pre = self.lead_asks(approval, call, question, supplement)
+        self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
+        self.assertEqual([item["id"] for item in batch["items"]], [f"{other}:1", f"{self.ASK}:1", f"{self.ASK}:2"])
+        post = self.answer_call(call, [approval, question, supplement], answers)
+        self.assertEqual((post.returncode, post.stdout), (0, ""), post.stderr)
+
+        records = [json.loads(line) for line in self.answers.read_text().splitlines()]
+        self.assertCountEqual([(record["id"], record["note"], record["sender"].get("call")) for record in records],
+                              [(f"{self.ASK}:1", "この内容で投稿を許可", call),
+                               (f"{self.ASK}:2", "補足なし", call), (f"{other}:1", "待つ", call)])
+
+    def test_an_unrelated_answer_with_a_note_does_not_discard_backlog_receipts(self) -> None:
+        other = "c3d5ca83-1234-4567-8888-123456789abc"
+        approval, supplement, question = self.backlog_pair_with_followup(other)
+        row, later = map(json.loads, self.inbox.read_text().splitlines())
+        question["options"][0] = {"label": "送信する", "description": "メールを送信する"}
+        self.write_lines(self.inbox, [row, {**later, "worktree": "another-worker", "questions": [question]}])
+        call = "toolu_mixed_noted"
+        prompt = question["question"]
+        choices = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし",
+                   prompt: "送信する"}
+        pre = self.lead_asks(approval, call, supplement, question)
+        self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
+
+        post = self.answer_call(call, [approval, supplement, question], choices,
+                                {prompt: {"notes": "レビュー後に公開してください。"}})
+
+        self.assertIn("メモが付いた答え", json.loads(post.stdout)["reason"])
+        records = [json.loads(line) for line in self.answers.read_text().splitlines()]
+        self.assertCountEqual([record["id"] for record in records], [f"{self.ASK}:1", f"{self.ASK}:2"])
+
+    def test_an_answered_backlog_pair_can_be_acknowledged_without_replacing_its_receipts(self) -> None:
+        [approval, supplement] = self.backlog_pair_with_followup()
+        pending = self.run_tool("inbox_read.py", "answered", self.ASK)
+        self.assertNotEqual(pending.returncode, 0)
+        self.assertFalse(self.answers.exists())
+
+        call = "toolu_completed_backlog"
+        pre = self.lead_asks(approval, call, supplement)
+        self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
+        answers = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし"}
+        post = self.answer_call(call, [approval, supplement], answers)
+        self.assertEqual((post.returncode, post.stdout), (0, ""), post.stderr)
+        receipts = self.answers.read_bytes()
+
+        acknowledged = self.run_tool("inbox_read.py", "answered", self.ASK)
+        self.assertEqual(acknowledged.returncode, 0, acknowledged.stderr)
+        self.assertEqual(self.answers.read_bytes(), receipts)
+        pending_after = self.run_tool("inbox_read.py", "open-asks", "--json", "--orca", "false")
+        self.assertEqual(json.loads(pending_after.stdout), [])
 
     def test_a_question_bound_by_the_ask_id_alone_is_refused_while_another_tab_asks_it(self) -> None:
         self.ask()
