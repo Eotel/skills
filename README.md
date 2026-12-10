@@ -83,6 +83,9 @@ resolution on older Windows Python versions without following symlinks.
   and worktrees.
 - `orca-row-classify`: class the rows of an `orca-session-triage` review queue
   in a fresh Sonnet context (invoked by `orca-session-triage`, not directly).
+- `join-lane`: make the agent of a worktree opened in Orca (Cmd+N) the triage
+  lead's lane, from a first instruction, issue or PR URLs, a brief file, or the
+  issue Orca links to the worktree.
 - `plan-exec`: create and execute durable repo-local implementation plans.
 - `exec-plan-migration` (temporary): move a repository from the legacy
   `completed/` plan archive to forward-only plans. Requires `plan-exec` and
