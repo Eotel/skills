@@ -617,6 +617,17 @@ def backlog_confirmation_pair(ask: dict) -> bool:
     return backlog_confirmation(ask) and len(questions_of(ask)) == 2
 
 
+def claimed_backlog_review(ask: dict, later: Iterable[dict], owner: dict) -> bool:
+    attempt = owner.get("attempt_id")
+    scope = ask.get("backlog_report") or {}
+    fields = ("space", "key", "report")
+    return bool(attempt and scope.get("report") and ask.get("host") == owner.get("host") and any(
+        row.get("attempt_id") == attempt
+        and all(row.get(key) == owner.get(key) for key in ("host", "repo", "worktree"))
+        and (item := row.get("backlog_report") or {}).get("phase") == "claimed"
+        and all(item.get(key) == scope.get(key) for key in fields) for row in later))
+
+
 def is_handoff(item: dict) -> bool:
     """The facts separator handoff.py adds to every handoff, even without a session signature."""
     return "—— 送る直前に道具が足した事実 ——" in str(item.get("text") or "").splitlines()
@@ -659,7 +670,16 @@ def open_asks(entries: list[dict], answered: frozenset[str], *, include_supersed
 def withdrawal_times(entries: list[dict]) -> dict[str, datetime]:
     asks = {item["id"]: item for item in entries if item.get("kind") == "ask" and item.get("id")}
     withdrawn: dict[str, datetime] = {}
-    for report in entries:
+    for index, report in enumerate(entries):
+        item = report.get("backlog_report")
+        if isinstance(item, dict) and item.get("phase") == "withdrawn" and (ask := asks.get(item.get("ask"))):
+            scope = ask.get("backlog_report") or {}
+            if ((at := asked_at(report)) and (opened := asked_at(ask)) and opened <= at
+                    and scope.get("mode") == "approval"
+                    and all(scope.get(key) == item.get(key) for key in ("space", "key", "report"))
+                    and (all(ask.get(key) == report.get(key) for key in ("host", "repo", "worktree"))
+                         or claimed_backlog_review(ask, entries[entries.index(ask) + 1:index], report))):
+                withdrawn[ask["id"]] = min(at, withdrawn.get(ask["id"], at))
         if not report.get("withdraws") or not (at := asked_at(report)):
             continue
         for ref in report["withdraws"]:
@@ -900,6 +920,9 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
             permissions[key] = ClaimPermission(False, f"新しい確認 {replacement} を参照してください")
             continue
         report = reports.get(ask_id, {})
+        if backlog_confirmation(report) and key not in open_keys:
+            permissions[key] = ClaimPermission(False, "この確認は受付を終了しています")
+            continue
         sources = {str(report[field]) for field in ("handle", "worktree") if report.get(field)}
         if not sources:
             permissions[key] = ClaimPermission(True, "送り元の作業場・端末の記録なし")

@@ -363,11 +363,11 @@ class AskStateTests(unittest.TestCase):
                 self.write_lines(self.inbox, [first, extra])
                 batch = json.loads(self.run_tool("inbox_read.py", "questions").stdout)
                 self.assertEqual([item["id"] for item in batch["items"]], wanted)
+                claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
+                self.assertEqual(claim.returncode, 1, claim.stdout)
+                self.assertIn(next_id if wanted else "受付を終了", claim.stderr)
         continued = self.run_tool("inbox_read.py", "questions", "--after", f"{self.ASK}:2")
         self.assertEqual([item["id"] for item in json.loads(continued.stdout)["items"]], [f"{next_id}:1", f"{next_id}:2"])
-        claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
-        self.assertEqual(claim.returncode, 1, claim.stdout)
-        self.assertIn(next_id, claim.stderr)
 
     def test_backlog_confirmation_records_hold_notes_and_rejects_partial_answers(self) -> None:
         approval = self.backlog_confirmation()

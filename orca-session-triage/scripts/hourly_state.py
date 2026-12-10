@@ -973,7 +973,7 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
     answered_ids = [answer.ask_id for answer in answers if answer.source in inbox_read.SUBSTANTIVE_ANSWERS
                     and answer.ask_id and (ask := ask_entries.get(answer.ask_id.partition(":")[0]))
                     and (asked_at := inbox_read.asked_at(ask)) and answer.at >= asked_at]
-    closed_ids = [*answered_ids, *withdrawn]
+    closed_ids = [*answered_ids, *withdrawn, *closed_backlog]
     direct: dict[str, list[tuple[tuple[str, frozenset[int]], lead_decisions.Decision]]] = {}
     for key, decision in latest_decisions.items():
         if ((ref := lead_decisions.answer_key_ref(key, ask_entries))
@@ -1628,6 +1628,11 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
     if key not in data["questions"]:
         raise ValueError(f"unknown question id: {key}")
     question = data["questions"][key]
+    if question.get("ask_id") or str(question.get("decision") or "").startswith("ask:"):
+        entries = inbox_entries()
+        ref = question_ask(question, entries)
+        if ref and (replacement := inbox_read.superseded_backlog_asks(entries).get(ref[0])):
+            raise ValueError(f"確認 {ref[0]} は更新されています。新しい確認 {replacement} を参照してください。")
     if question.get("withdrawn_at"):
         return {"id": key, **question, "state": "withdrawn", "recorded": False}
     if skip_recorded and question["answer"] is not None and not answering.replace_reason:
@@ -2746,6 +2751,11 @@ def main(argv: list[str] | None = None) -> int:
             if sync_answers:
                 import answer_sync
                 planned_answers = answer_sync.hourly_answers(list(zip(answer_positions, items, strict=True)))
+                entries = inbox_entries()
+                claude_only = inbox_read.superseded_backlog_asks(entries).keys() | {
+                    row["id"] for row in entries if inbox_read.backlog_confirmation_pair(row)}
+                planned_answers = [answer for answer in planned_answers
+                                   if not any(ref.partition(":")[0] in claude_only for ref in answer.ids)]
             if writes:
                 save(path, data)
             for answer in planned_answers:

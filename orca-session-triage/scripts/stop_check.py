@@ -29,6 +29,7 @@ from __future__ import annotations
 from contextlib import suppress
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+import fcntl
 from functools import cache
 import hashlib
 import json
@@ -712,7 +713,8 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
     log = inbox_read.answers_path()
     recorded = inbox_read.answered_ids(log)
     withdrawn = inbox_read.withdrawal_times(entries)
-    claims = inbox_read.read_claims(inbox_read.claims_path())
+    claim_path = inbox_read.claims_path()
+    claims = inbox_read.read_claims(claim_path)
     questions = response.get("questions") or (hook_input.get("tool_input") or {}).get("questions") or []
     annotations = response.get("annotations") or {}
     replies = {}
@@ -731,6 +733,23 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
             answer = response["answers"][wording]
             note = (annotations.get(wording) or {}).get("notes") if isinstance(annotations, dict) else None
             replies[key] = f"{answer}\n{note}" if note else answer
+        with inbox_read.paths()[0].open("rb") as inbox:
+            fcntl.flock(inbox, fcntl.LOCK_SH)
+            with retro.locked(claim_path.with_name(claim_path.name + ".lock")):
+                current = hourly_state.inbox_entries()
+                if problems := backlog_answer_problems(hook_input, current, state_dir):
+                    raise ValueError(" ".join(problems))
+                cancelled = inbox_read.withdrawal_times(current)
+                claims = inbox_read.read_claims(claim_path)
+                for key in paired:
+                    whole = key.partition(":")[0]
+                    if (whole in cancelled or key in cancelled or (claim := claims.get(key)) is None
+                            or not ask_state.same_workspace(claim.by, cwd)):
+                        raise ValueError(f"確認 {whole} の claim または受付状態が変わりました。新しい確認を参照してください。")
+                inbox_read.record_answers(log, list(replies), inbox_read.HOURLY_ANSWER, notes=replies,
+                                          sender={"worktree": cwd, "session": hook_input["session_id"]},
+                                          only_unanswered=True)
+        return
     for index, question in enumerate(questions):
         wording = question.get("question")
         answer = response["answers"].get(wording)
@@ -738,15 +757,14 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
             continue
         note = (annotations.get(wording) or {}).get("notes") if isinstance(annotations, dict) else None
         text = f"{answer}\n{note}" if note else answer
-        keys = [key for key in binding["parts"].get(str(index), ()) if key not in paired and key not in recorded
+        keys = [key for key in binding["parts"].get(str(index), ()) if key not in recorded
                 and (whole := key.partition(":")[0]) not in recorded and key not in withdrawn
                 and whole not in withdrawn and (claim := claims.get(key)) is not None
                 and ask_state.same_workspace(claim.by, cwd)]
         replies.update(dict.fromkeys(keys, text))
     if replies:
         inbox_read.record_answers(log, list(replies), inbox_read.HOURLY_ANSWER, notes=replies,
-                                  sender={"worktree": cwd, "session": hook_input["session_id"]},
-                                  only_unanswered=bool(paired))
+                                  sender={"worktree": cwd, "session": hook_input["session_id"]})
 
 
 # An option that sends something out of this session: a post, merge, send, push, or production change.
