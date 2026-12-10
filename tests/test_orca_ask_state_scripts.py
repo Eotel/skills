@@ -369,6 +369,29 @@ class AskStateTests(unittest.TestCase):
         continued = self.run_tool("inbox_read.py", "questions", "--after", f"{self.ASK}:2")
         self.assertEqual([item["id"] for item in json.loads(continued.stdout)["items"]], [f"{next_id}:1", f"{next_id}:2"])
 
+    def test_synced_backlog_reviews_wait_for_the_first_receipt_and_a_fresh_draft(self) -> None:
+        self.backlog_confirmation()
+        first = json.loads(self.inbox.read_text())
+        first["questions"].append({**self.question, "header": "別件の補足"})
+        first.update(host="first-mac", repo="fixture/harness")
+        scope = {"space": "sample.backlog.com", "key": "SAMPLE-1"}
+        first["backlog_report"].update(**scope, mode="approval", report="first", snapshot={"after": 10})
+        second = {**first, "id": "second-review", "host": "second-mac", "ts": "2026-11-14T09:05:00Z",
+                  "backlog_report": {**first["backlog_report"], "report": "second"}}
+        receipt = {**first, "id": "receipt", "kind": "info", "ts": "2026-11-14T09:20:00Z",
+                   "backlog_report": {**scope, "phase": "posted", "report": "first", "ask": self.ASK, "comment_id": 11}}
+        refreshed = {**second, "id": "refreshed-review", "ts": "2026-11-14T09:25:00Z",
+                     "backlog_report": {**second["backlog_report"], "snapshot": {"after": 11}}}
+        for rows, expected in (
+            ([first, second], [f"{self.ASK}:1", f"{self.ASK}:2"]),
+            ([first, second, receipt], []),
+            ([first, second, receipt, refreshed], ["refreshed-review:1", "refreshed-review:2"]),
+        ):
+            with self.subTest(expected=expected):
+                self.write_lines(self.inbox, rows)
+                batch = json.loads(self.run_tool("inbox_read.py", "questions").stdout)
+                self.assertEqual([item["id"] for item in batch["items"]], expected)
+
     def test_backlog_confirmation_records_hold_notes_and_rejects_partial_answers(self) -> None:
         approval = self.backlog_confirmation()
         row = json.loads(self.inbox.read_text())

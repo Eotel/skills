@@ -697,8 +697,11 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
         return deny(list(dict.fromkeys(changes)))
     live_inbox = inbox_read.paths()[0] if any(inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))
                                              for key in wanted) else None
+    paired = any(inbox_read.backlog_confirmation_pair(originals.get(key.partition(":")[0], {})) for key in wanted)
     try:
-        taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox)
+        taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,
+                                         session=hook_input["session_id"] if paired else None,
+                                         call=hook_input["tool_use_id"] if paired else None)
     except ValueError as error:
         return deny([str(error)])
     if taken:
@@ -750,7 +753,8 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict]) 
                 for key in paired:
                     whole = key.partition(":")[0]
                     if (whole in cancelled or key in cancelled or (claim := claims.get(key)) is None
-                            or not ask_state.same_workspace(claim.by, cwd)):
+                            or not ask_state.same_workspace(claim.by, cwd)
+                            or (claim.session, claim.call) != (hook_input["session_id"], hook_input["tool_use_id"])):
                         raise ValueError(f"確認 {whole} の claim または受付状態が変わりました。新しい確認を参照してください。")
                 inbox_read.record_answers(log, list(replies), inbox_read.HOURLY_ANSWER, notes=replies,
                                           sender={"worktree": cwd, "session": hook_input["session_id"],

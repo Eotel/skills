@@ -121,6 +121,8 @@ class Claim:
     at: str
     inactive_minutes: int | None = None
     lead_takeover: str | None = None
+    session: str | None = None
+    call: str | None = None
 
     def view(self) -> dict:
         return {"by": self.by, "at": self.at,
@@ -250,7 +252,8 @@ def parsed_claims(text: str) -> dict[str, Claim]:
         if isinstance(record, dict) and all(isinstance(record.get(key), str) for key in ("id", "by", "ts")):
             lead = record.get("lead_takeover")
             found[record["id"]] = Claim(record["id"], record["by"], record["ts"],
-                                        lead_takeover=lead if isinstance(lead, str) else None)
+                                        lead_takeover=lead if isinstance(lead, str) else None,
+                                        session=record.get("session"), call=record.get("call"))
     return found
 
 
@@ -654,7 +657,7 @@ def open_asks(entries: list[dict], answered: frozenset[str], *, include_supersed
     """Asks with an id that no answer covers, oldest first, leaving handoffs to lead_decisions.
     An answer to `<id>` covers the ask; answers
     to every `<id>:<n>` cover an ask with structured questions."""
-    closed = answered if include_superseded else answered | superseded_backlog_asks(entries).keys()
+    closed = answered if include_superseded else answered | superseded_backlog_asks(entries).keys() | queued_backlog_reviews(entries)
     found = []
     for item in entries:
         if item.get("kind") != "ask" or not item.get("id") or item["id"] in closed or is_handoff(item):
@@ -692,6 +695,39 @@ def withdrawal_times(entries: list[dict]) -> dict[str, datetime]:
             identifier = ask["id"] if backlog_confirmation_pair(ask) else ref
             withdrawn[identifier] = min(at, withdrawn.get(identifier, at))
     return withdrawn
+
+
+def queued_backlog_reviews(entries: list[dict]) -> set[str]:
+    retired = withdrawal_times(entries)
+    active: dict[tuple[str, str], dict[str, dict]] = {}
+    receipts: dict[tuple[str, str], int] = {}
+    for row in entries:
+        item = row.get("backlog_report") or {}
+        space, key, report = (item.get(field) for field in ("space", "key", "report"))
+        if (item.get("mode") == "approval" and backlog_confirmation(row)
+                and isinstance(space, str) and isinstance(key, str) and isinstance(report, str)):
+            active.setdefault((space, key), {})[report] = row
+    for item in backlog_post_receipts(entries, retired).values():
+        scope = item["space"], item["key"]
+        receipts[scope] = max(receipts.get(scope, 0), item["comment_id"])
+    queued = set()
+    for scope, reports in active.items():
+        available = [row for row in reports.values() if row["id"] not in retired]
+        queued.update(row["id"] for row in available[1:])
+        if available:
+            first = available[0]
+            after = (first["backlog_report"].get("snapshot") or {}).get("after", 0)
+            if receipts.get(scope, 0) > after:
+                queued.add(first["id"])
+    return queued
+
+
+def backlog_post_receipts(entries: list[dict], retired: Mapping[str, datetime]) -> dict[str, dict]:
+    reviews = {row["id"]: row["backlog_report"] for row in entries if row.get("id") and backlog_confirmation(row)}
+    return {ask: item for row in entries if (item := row.get("backlog_report") or {}).get("phase") == "posted"
+            and isinstance(ask := item.get("ask"), str) and ask in retired and ask in reviews
+            and type(comment := item.get("comment_id")) is int and comment > 0
+            and all(item.get(field) == reviews[ask].get(field) for field in ("space", "key", "report"))}
 
 
 def ledger_owners(proposal_ids: list[str]) -> dict[str, str]:
@@ -975,7 +1011,7 @@ def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: st
 
 def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str],
                   take_over: bool = False, *, expected: tuple[Claim, ...] | None = None,
-                  live_inbox: Path | None = None) -> list[Claim]:
+                  live_inbox: Path | None = None, session: str | None = None, call: str | None = None) -> list[Claim]:
     """Append one claim line per id under a lock, unless another worktree already claims an open ask or
     question they cover: then return those claims and write nothing, so two tabs never both go on to ask."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1003,6 +1039,9 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
             fcntl.flock(stream, fcntl.LOCK_EX)
         held = read_claims(path)
         taken = claim_conflicts(held, ids, by, open_keys)
+        if session is not None:
+            taken = list(dict.fromkeys([*taken, *(claim for ident in ids for claim in overlapping_claims(held, ident, open_keys)
+                                                   if claim.session is not None and claim.session != session)]))
         if expected is not None and set(taken) != set(expected):
             raise ValueError(f"{', '.join(ids)}: claim が更新されています。再確認してください")
         if taken and not take_over:
@@ -1014,9 +1053,13 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
         for claimed in written:
             previous = held.get(claimed) or held.get(claimed.partition(":")[0])
             lead = expected[0].by if expected else previous.lead_takeover if previous and previous.by == by else None
-            record = {"id": claimed, "by": by, "ts": stamp}
+            record: dict[str, str | None] = {"id": claimed, "by": by, "ts": stamp}
             if lead:
                 record["lead_takeover"] = lead
+            if session is not None:
+                record.update(session=session, call=call)
+            elif previous and previous.by == by and previous.session is not None:
+                record.update(session=previous.session, call=previous.call)
             lines.append(json.dumps(record, ensure_ascii=False) + "\n")
         with writing(path, lines=lines) as write_file:
             if write_file:

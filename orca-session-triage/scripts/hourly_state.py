@@ -1655,7 +1655,8 @@ def stamped_answer(answer: str, answered_at: str) -> str:
     return answer
 
 
-def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = False, prechecked: bool = False) -> dict:
+def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = False, prechecked: bool = False,
+                  delivered_after_post: frozenset[str] = frozenset()) -> dict:
     key = answering.id if answering.id is not None else asked_under(data, str(answering.decision))
     if key not in data["questions"]:
         raise ValueError(f"unknown question id: {key}")
@@ -1668,7 +1669,7 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
         for ident, _ in ask_state.references(question, entries, bindings=bindings):
             if replacement := closed.get(ident):
                 raise ValueError(f"確認 {ident} は更新されています。新しい確認 {replacement} を参照してください。")
-            if ident in closed:
+            if ident in closed and ident not in delivered_after_post:
                 raise ValueError(f"確認 {ident} は受付を終了しています。")
     if question.get("withdrawn_at"):
         return {"id": key, **question, "state": "withdrawn", "recorded": False}

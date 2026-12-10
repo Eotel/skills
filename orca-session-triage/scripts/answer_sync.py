@@ -207,6 +207,8 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             sender = inbox_read.answer_sender()
             touched = [ref for value in ids if (ref := ask_state.reference(value, entries))]
             is_delivery = how in inbox_read.DELIVERY_ANSWERS
+            manual_records = [key for key, value in records.items() if value.get("how") in inbox_read.HOURLY_ANSWERS]
+            posted = inbox_read.backlog_post_receipts(entries, inbox_read.withdrawal_times(entries)) if is_delivery else {}
             relevant = any(ask_state.overlaps(ref, given) for item in questions
                            if not item.get("withdrawn_at") for ref in ask_state.references(item, entries, bindings=bound)
                            for given in touched)
@@ -324,8 +326,11 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 else:
                     continue
                 text = "\n".join(parts) or answer
+                after_post = frozenset(ref[0] for ref in refs if ref[0] in posted
+                                       and ask_state.covered(ref, manual_records, entries))
                 changed.append(hourly_state.record_answer(data, hourly_state.Answering(id=key, answer=text, answered_at=when),
-                                                          prechecked=bool(refs) and (is_delivery or bool(bindings))))
+                                                          prechecked=bool(refs) and (is_delivery or bool(bindings)),
+                                                          delivered_after_post=after_post))
             recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
             new = [lead_decisions.Decision(id=uuid.uuid4().hex, decision=key, answer=text, decided_at=when,
                                            from_ask=key not in explicit, sender=recorded_sender)
