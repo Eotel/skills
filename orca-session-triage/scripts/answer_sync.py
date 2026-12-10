@@ -208,7 +208,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             touched = [ref for value in ids if (ref := ask_state.reference(value, entries))]
             is_delivery = how in inbox_read.DELIVERY_ANSWERS
             manual_records = [key for key, value in records.items() if value.get("how") in inbox_read.HOURLY_ANSWERS]
-            posted = inbox_read.backlog_post_receipts(entries, inbox_read.withdrawal_times(entries)) if is_delivery else {}
+            posted = inbox_read.posted_backlog_approvals(entries, inbox_read.withdrawal_times(entries)) if is_delivery else set()
             relevant = any(ask_state.overlaps(ref, given) for item in questions
                            if not item.get("withdrawn_at") for ref in ask_state.references(item, entries, bindings=bound)
                            for given in touched)

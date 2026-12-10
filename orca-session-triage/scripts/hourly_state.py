@@ -1661,20 +1661,22 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
     if key not in data["questions"]:
         raise ValueError(f"unknown question id: {key}")
     question = data["questions"][key]
+    if question.get("withdrawn_at"):
+        return {"id": key, **question, "state": "withdrawn", "recorded": False}
+    if skip_recorded and question["answer"] is not None and not answering.replace_reason:
+        return {"id": key, **question, "state": "already_recorded", "recorded": False}
     if not answering.replace_reason and not (skip_recorded and question.get("replaced")):
         entries = inbox_entries() if entries is None else entries
         closed = backlog_closures(entries)
         bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
                                               lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
         for ident, _ in ask_state.references(question, entries, bindings=bindings):
+            if ident in delivered_after_post:
+                continue
             if replacement := closed.get(ident):
                 raise ValueError(f"確認 {ident} は更新されています。新しい確認 {replacement} を参照してください。")
-            if ident in closed and ident not in delivered_after_post:
+            if ident in closed:
                 raise ValueError(f"確認 {ident} は受付を終了しています。")
-    if question.get("withdrawn_at"):
-        return {"id": key, **question, "state": "withdrawn", "recorded": False}
-    if skip_recorded and question["answer"] is not None and not answering.replace_reason:
-        return {"id": key, **question, "state": "already_recorded", "recorded": False}
     # A recorded answer keeps its time, so recording the same text again changes nothing.
     when = (question["answered_at"] if question["answer"] is not None and not answering.replace_reason
             else recorded_at(answering.answered_at))
