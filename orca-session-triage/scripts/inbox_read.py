@@ -621,7 +621,7 @@ def claimed_backlog_review(ask: dict, later: Iterable[dict], owner: dict) -> boo
     attempt = owner.get("attempt_id")
     scope = ask.get("backlog_report") or {}
     fields = ("space", "key", "report")
-    return bool(attempt and scope.get("report") and ask.get("host") == owner.get("host") and any(
+    return bool(attempt and scope.get("report") and any(
         row.get("attempt_id") == attempt
         and all(row.get(key) == owner.get(key) for key in ("host", "repo", "worktree"))
         and (item := row.get("backlog_report") or {}).get("phase") == "claimed"

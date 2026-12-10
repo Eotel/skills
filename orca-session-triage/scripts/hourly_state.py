@@ -694,6 +694,14 @@ def question_ask(item: dict, entries: list[dict]) -> tuple[str, frozenset[int]] 
     return ids[0], frozenset(int(number) for number in found[2].split("+")) if found and found[2] else frozenset()
 
 
+def active_question_records(questions: dict, entries: list[dict]) -> dict:
+    withdrawn = inbox_read.withdrawal_times(entries)
+    closed = inbox_read.superseded_backlog_asks(entries).keys() | {
+        item["id"] for item in entries if item.get("id") in withdrawn and inbox_read.backlog_confirmation(item)}
+    return {key: question for key, question in questions.items()
+            if not (ref := question_ask(question, entries)) or ref[0] not in closed}
+
+
 def withdrawn_by(ask: tuple[str, frozenset[int]] | None, entries: list[dict]) -> list[dict]:
     """The later asks of the lane that withdrew the ask, or one of its questions the record puts (any of them when it
     names none), with `triage-notify --withdraws`: the lane asked again, and the question shown may be the old one."""
@@ -1939,11 +1947,12 @@ def pending(data: dict, decisions: dict[str, lead_decisions.Decision],
     asked questions never recorded (`unrecorded`, from unrecorded_questions). An unanswered question carries
     `reissued` (withdrawn_by) from the inbox `entries`."""
     questions, settled = [], []
+    active = active_question_records(data["questions"], entries or [])
     open_keys = inbox_read.open_claim_keys(inbox_read.open_asks(
         entries or [], inbox_read.answered_ids(inbox_read.answers_path()) | set(inbox_read.withdrawal_times(entries or []))))
-    references = question_references({key: item for key, item in data["questions"].items()
+    references = question_references({key: item for key, item in active.items()
                                       if item["answer"] is None and not item.get("withdrawn_at")})
-    for key, item in data["questions"].items():
+    for key, item in active.items():
         if item["answer"] is not None:
             continue
         view = {"id": key, **item}
@@ -2661,7 +2670,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = {"left": left_matches}
             elif args.action == "asking":
                 decided, bindings, resolved = current_decisions(data, args.decisions_file, args.handed_off_file)
-                result = [item for item in ask_state.asking(data, None, bindings) if item["id"] not in resolved]
+                active = {**data, "questions": active_question_records(data["questions"], inbox_entries())}
+                result = [item for item in ask_state.asking(active, None, bindings) if item["id"] not in resolved]
             elif args.action == "requests-needing-owner":
                 result = owner_report(data, live, intake)
             elif args.action == "pending":
