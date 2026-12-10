@@ -58,45 +58,6 @@ composition in the query/service module.
 Follow the nearest existing project pattern first. When the project has no
 pattern, use a custom `QuerySet` exposed through `as_manager()`.
 
-```python
-from __future__ import annotations
-
-from django.db import models
-
-
-class ProjectQuerySet(models.QuerySet["Project"]):
-    def active(self) -> "ProjectQuerySet":
-        return self.filter(is_active=True)
-
-    def for_tenant_slug(self, slug: str) -> "ProjectQuerySet":
-        return self.filter(tenant__slug=slug)
-
-    def with_tenant(self) -> "ProjectQuerySet":
-        return self.select_related("tenant")
-
-    def ordered_recent(self) -> "ProjectQuerySet":
-        return self.order_by("-created_at", "id")
-
-
-class Project(models.Model):
-    tenant = models.ForeignKey("Tenant", on_delete=models.CASCADE)
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    objects = ProjectQuerySet.as_manager()
-```
-
-Callers should read in domain terms:
-
-```python
-projects = (
-    Project.objects.active()
-    .for_tenant_slug(slug)
-    .with_tenant()
-    .ordered_recent()
-)
-```
-
 Naming guidance:
 
 - Prefer model/domain vocabulary: `for_project`, `for_user`, `submitted`,

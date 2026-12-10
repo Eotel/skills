@@ -1,6 +1,6 @@
 # 言語別 kind カタログ
 
-ast-grep の `kind` フィールドで指定する AST ノード名を言語別に列挙。Tree-sitter grammar に依存するため、不明なものは `ast-grep run --pattern '...' --lang <LANG> --debug-query=ast` で確認する。
+`kind` に指定する AST ノード名は Tree-sitter の文法で決まる。対象コードの構文は [AST と CST の表示手順](practice.md#looking-up-kind-names)で確認する。
 
 ## TypeScript / JavaScript
 
@@ -96,18 +96,6 @@ ast-grep の `kind` フィールドで指定する AST ノード名を言語別�
 | `comparison_operator` | `a < b` |
 | `await` | `await x` |
 | `list_comprehension` | `[x for x in xs]` |
-
-## kind 名の調べ方
-
-不明なものは debug-query で確認:
-
-```bash
-# AST 表示（名前付きノードのみ、ルール記述に使うのはこちら）
-ast-grep run --pattern 'YOUR_CODE' --lang typescript --debug-query=ast
-
-# CST 表示（全ノード、anonymous トークン含む）
-ast-grep run --pattern 'YOUR_CODE' --lang typescript --debug-query=cst
-```
 
 ## 言語別の注意点
 

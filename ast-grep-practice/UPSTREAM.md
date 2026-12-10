@@ -8,4 +8,6 @@ The entrypoint routes to the imported workflow under references. Eotel additions
 
 Eotel corrected CLI output and severity options, CI snapshot guidance, and the Go and lodash examples against the installed ast-grep CLI. These corrections are maintained in this copy.
 
+The AST and CST inspection commands are documented in [the practice workflow](references/practice.md#looking-up-kind-names). The test reference focuses on fixtures and snapshots and omits the upstream test-result legend.
+
 Tool provisioning is performed outside unfamiliar repositories so repo-controlled registry configuration cannot select the tool binary.
