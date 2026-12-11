@@ -22,6 +22,13 @@ those, and every agent on the three Macs shares GitHub's 5,000 requests an hour.
 4. Re-read every review and comment feed, unresolved threads, and CI. Resolve
    newly arrived findings, then repeat the completion check.
 
+5. If the PR requires an independent review, run
+   `review-pr <owner/repo> <N> --kind cloud --if-needed` just before merge.
+   Use `--kind colleague` for a teammate's PR. After addressing findings and
+   pushing, use the same command to review the changes since the previous head.
+   Confirm 「merge 可」 for the current head with `review-pr <owner/repo> <N> --status`.
+   Pass the reviewed SHA to `merge-pr` with `--reviewed`.
+
 The PR is ready to merge when required CI is green, configured automated
 reviews have finished on the current head, and no required feedback remains
 unresolved. Merge only with explicit authorization, through

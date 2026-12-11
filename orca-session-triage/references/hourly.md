@@ -313,9 +313,8 @@ a later hourly run; leave the workspace open.
 In every hourly run, run the Asana 99 sweep as `asana-pr-review` describes and
 read its `asana99_status.py` 「次の一手」,
 including when `--judged` hides unchanged differences. A 「レビューの番」 row
-contains the exact `review-pr` command with `--kind` and `--if-needed` when
-the PR's source is known. If the row has no command, confirm who created the
-PR before choosing `cloud` or `colleague`. A 「指摘対応担当」 row is an Open PR
+identifies a PR waiting for Miura's review. Run independent review at merge time
+under the shipping workflow. A 「指摘対応担当」 row is an Open PR
 of ours with requested changes not yet addressed and no live agent in a
 workspace linked to it: it needs a lane, started with
 `spawn-lane --topic <PR URL>` so later sweeps see the lane as 「指摘対応確認」.
@@ -574,14 +573,9 @@ until the lead observes that its recorded symptom is gone. Then:
   another lead is appointed, put the rows in the handoff instead.
 - Every run, process the "次の一手" rows in asana99_status.py output with the
   asana-pr-review skill, even when its value differences were already judged.
-  For 「レビューの番」, run the row's `review-pr ... --if-needed` command in this
-  run. It skips a completed review of the same head and kind or an active
-  review started with this option. To wait for an active review, run
-  `review-pr <repo> <N> --wait`, which prints the result's path; the `.lock`
-  file stays after the review ends, so never wait for it to disappear. If the
-  row has no command, confirm the PR's source before starting. The independent
-  review is a draft; do not submit a GitHub review from this step. When
-  relaying findings, include the review status from the Asana sync. Keep
+  List 「レビューの番」 rows as PRs waiting for Miura. The shipping workflow
+  owns the independent review before merge. When relaying findings, include
+  the review status from the Asana sync. Keep
   「レビュー待ち」 until a person other than the PR author submits a review or posts
   a comment in the PR conversation or diff. The author's replies, independent
   or bot findings, and unsubmitted reviews leave that state in place. When the author has

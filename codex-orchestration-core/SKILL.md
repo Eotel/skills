@@ -30,6 +30,8 @@ the shared safety and acceptance behavior.
 4. **PASS gate.** Integrate a unit only after its required checks pass and the
    critic has no blocking finding. CI or other remote gates remain additional
    requirements when the workflow includes them.
+   For a PR that requires Harness independent review (`review-pr`), use
+   the `ship` skill's review completion procedure at merge time.
 
 5. **Durable objective.** Long-running orchestration needs a verifiable end-state
    and a progress record that survives context loss. Use the harness's durable

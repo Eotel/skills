@@ -36,6 +36,8 @@ description: Handle code reviews that came back on many PRs at once (items retur
   `codex-tdd-orchestration` when parallel workers are wanted.
 - The team's tracker conventions (task naming, reviewer mapping, when a review
   task is complete) stay in the team's own review skill.
+- Schedule Harness independent review (`review-pr`) at merge time.
+  Follow the `ship` skill's review completion procedure when a PR is ready.
 
 ## Boundary
 
