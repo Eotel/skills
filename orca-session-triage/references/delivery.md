@@ -8,6 +8,15 @@ the user's instructions and, for a follow-up, the lane's latest output. The
 brief must identify the target, expected result, scope, and evidence of
 completion. A clear request can go straight to the ordinary brief.
 
+Before launching a Codex lane, apply the task scope and usage defaults in
+`codex-prompting/references/prompt-design.md`: separate independent tasks,
+retain the verified owner for follow-ups, batch related small fixes, and name
+known target files and check commands. Choose supported low effort for small
+edits and high for hard debugging in the actual launch settings, preserving
+explicit settings and required review profiles. Do not put launch decisions
+only in the brief delivered to an already-started worker. When paths or checks
+are unknown, identify a bounded discovery starting point.
+
 If plausible interpretations differ on the target, result, or completion
 and would change the work, the lead must apply one of these skills before
 sending anything:

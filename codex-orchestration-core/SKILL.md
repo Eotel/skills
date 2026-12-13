@@ -94,9 +94,9 @@ give each worker:
 Use a fresh thread for each independent task and continue its follow-up fixes in
 that task's thread. Batch small fixes with the same outcome, ownership, and checks
 before dispatch. Choose supported low effort for small, well-specified edits in
-the launcher; reserve high for difficult debugging, while
-honoring explicit user settings and required review profiles. If target files
-are unknown, scope a discovery task first and expand only from its evidence.
+the launcher; reserve high for difficult debugging, while honoring explicit
+user settings and required review profiles. If target files are unknown, start
+with bounded discovery and expand only from its evidence.
 
 Add domain-specific prohibitions only when the current task or repository makes
 them relevant. Do not paste a catalog of every failure seen in unrelated work.
