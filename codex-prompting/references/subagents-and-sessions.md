@@ -38,8 +38,14 @@ writing a file.
 
 ## Sessions
 
-Resume or fork an existing session when continuity matters more than a blank
-context. Confirm current commands with `codex --help` before embedding them in an
+Start an independent task in a fresh session. Resume the same session for
+follow-up fixes to its task; fork only when inherited context is useful for a
+related branch of work. Batch related small fixes with the same outcome and
+verification scope before launching. If a fresh context is needed mid-task,
+carry a compact handoff of relevant files, decisions, remaining work, and exact
+verification commands/results.
+
+Confirm current commands with `codex --help` before embedding them in an
 instruction. Do not ask an agent to rediscover or shell into prior sessions when
 the launcher can select the session directly.
 

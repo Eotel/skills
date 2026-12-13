@@ -25,7 +25,8 @@ sections instead of filling them with boilerplate.
 ## Write the instruction
 
 Read [references/prompt-design.md](references/prompt-design.md) when revising
-prompt behavior or migrating older instructions. Read
+prompt behavior, scoping a task to avoid wasted usage, or migrating older
+instructions. Read
 [references/codex-harness.md](references/codex-harness.md) for durable Codex and
 `AGENTS.md` mechanics. Read
 [references/subagents-and-sessions.md](references/subagents-and-sessions.md) only
@@ -36,7 +37,8 @@ State:
 1. the outcome;
 2. observable completion evidence;
 3. hard boundaries and authorization limits;
-4. repository or domain context the model cannot cheaply discover;
+4. known target files, check commands, and non-obvious repository or domain
+   context;
 5. output requirements only when the default is unsuitable.
 
 Prefer decision rules to fixed procedures. Keep absolute language for safety,
