@@ -10,14 +10,14 @@ holding WORD. Every read marks an ask, or one of its questions, the answer recor
 scheduled run of the workspace due after this one that began, or that the precheck skipped because this run
 was still working: the later run owns the cursor and the handoff. `initialize` starts a new cursor at the
 current end only after the lead has handled all existing inbox entries.
-`watch` is the lead's watch: it prints every new ask and done, and each info the lead's tab
+`watch` is the lead's watch: it prints every new ask, board answer and done, and each info the lead's tab
 ($ORCA_TERMINAL_HANDLE) waits on: from a lane on hold until its release signal (send's hold
 records), or a lane's first report since the tab sent to it (send's records in orca-board's
 event log). It names each ask left unanswered for 15 minutes, once, gathers the lines of 30
 seconds into one line, and advances its own cursor once that line is out. `--exit-on-event`
 ends it there, for a background command started again each time it ends. `--hold-seconds`
-keeps the lines other than a new ask (done, a waited info, reminders, 伺い中) up to that long
-before the line goes out; a new ask sends them along at once. It is 600 with `--exit-on-event`,
+keeps the lines other than a new ask or board answer (done, a waited info, reminders, 伺い中) up to that long
+before the line goes out; a new ask or board answer uses the short interval. It is 600 with `--exit-on-event`,
 whose line wakes the tab, and 0 otherwise. One watch reads a cursor at a time.
 
 Being read and being answered differ. `answered` records an ask (or one of its
@@ -67,6 +67,7 @@ from typing import Literal, NamedTuple, cast
 import answer_evidence
 from commitment_store import CommitmentWriteError, hold_rows, read_lines, writing
 import hourly_runtime
+import triage_roles
 import json_output
 
 
@@ -1007,6 +1008,8 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
     reports = {report.get("id"): report for report in entries if report.get("kind") == "ask"}
     superseded = superseded_backlog_asks(entries)
     gate = None
+    hourly = triage_roles.load_roles().get("hourly")
+    hourly_workspace = hourly.workspace if hourly else Path.home() / "orca/workspaces/orca/triage-hourly"
     permissions = {}
     for key in keys:
         ask_id = key.partition(":")[0]
@@ -1028,6 +1031,8 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
             gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca)
         if reason := gate.recent_send(sources):
             permissions[key] = ClaimPermission(False, reason)
+        elif backlog_confirmation(report) and ask_state.same_workspace(by, str(hourly_workspace)):
+            permissions[key] = ClaimPermission(True, "Backlog の投稿承認は定時タブで確認")
         elif gate.stopped_watch and ask_id in gate.unseen:
             permissions[key] = ClaimPermission(True, gate.stopped_watch)
         elif not gate.refusal:
@@ -1067,11 +1072,12 @@ def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: st
 
 def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str],
                   take_over: bool = False, *, expected: tuple[Claim, ...] | None = None,
-                  live_inbox: Path | None = None, session: str | None = None, call: str | None = None) -> list[Claim]:
+                  live_inbox: Path | None = None, session: str | None = None, call: str | None = None,
+                  checked_at: datetime | None = None) -> list[Claim]:
     """Append one claim line per id under a lock, unless another worktree already claims an open ask or
     question they cover: then return those claims and write nothing, so two tabs never both go on to ask."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    stamp = (checked_at or datetime.now().astimezone()).isoformat(timespec="seconds")
     with ExitStack() as locks:
         if live_inbox is not None:
             inbox = locks.enter_context(live_inbox.open("rb"))
@@ -1369,13 +1375,18 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
 
 
 def new_lines(inbox: Path, start: int, data: bytes, me: str | None) -> list[tuple[str, bool]]:
-    """A summary line per new ask and done, and per info this tab waits on (`waited_reasons`) with its reason,
-    each with whether it is an ask."""
+    """A summary line per new ask, board answer and done, and per info this tab waits on (`waited_reasons`) with its reason,
+    each with whether it needs the short batching interval."""
     items = [item for item in map(entry, data.splitlines()) if item]
     waits_on = me and any(item.get("kind") == "info" for item in items)
     reasons = waited_reasons(items, last_reports(inbox, start), me) if waits_on else [None] * len(items)
-    return [(summary_line(item) + (f"  [{reason}]" if reason else ""), item.get("kind") == "ask")
-            for item, reason in zip(items, reasons) if item.get("kind") in WATCHED_KINDS or reason]
+    lines = []
+    for item, reason in zip(items, reasons):
+        answer = item.get("kind") == "info" and item.get("step") == "board-answer"
+        if item.get("kind") in WATCHED_KINDS or reason or answer:
+            line = summary_line(item) + (f"  [{reason}]" if reason else "")
+            lines.append((line, item.get("kind") == "ask" or answer))
+    return lines
 
 
 def batch_line(lines: list[str]) -> str:
@@ -1422,9 +1433,9 @@ def save_watch_state(cursor: Path, reminded: set[str], announced: set[tuple[str,
 
 
 def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> None:
-    """Print each new ask and done, and each info this tab waits on, whatever its source, then each ask unanswered
+    """Print each new ask, board answer and done, and each info this tab waits on, whatever its source, then each ask unanswered
     `remind_after` minutes, once per ask; the lines that come within `batch_seconds` go out as one line, or within
-    `hold_seconds` while none of them is a new ask.
+    `hold_seconds` while none of them is a new ask or board answer.
     The cursor and the reminded asks are saved only once that line is out, so a watch stopped earlier misses
     nothing; with `exit_on_event` the watch then ends."""
     if not cursor.exists():
@@ -1438,7 +1449,7 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> No
             raise ValueError(f"another watch reads {cursor}: stop it before starting this one") from None
         me = os.environ.get("ORCA_TERMINAL_HANDLE")
         if not me:
-            print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・done だけを出す）",
+            print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
                   file=sys.stderr)
         reminded, announced, last_exit = load_watch_state(cursor)
         position = saved = int(cursor.read_text().strip())
@@ -1450,7 +1461,7 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> No
             complete = complete_end(data)
             tagged = new_lines(inbox, position, data[:complete], me) if complete else []
             lines = [line for line, _ in tagged]
-            urgent = urgent or any(ask for _, ask in tagged)
+            urgent = urgent or any(immediate for _, immediate in tagged)
             position += complete
             now = datetime.now().astimezone()
             claims = read_claims(claims_path())
@@ -1530,7 +1541,7 @@ def main(argv: list[str] | None = None) -> int:
                              "the cursor stands: print each match's header (id, time, source; acknowledged ones "
                              "marked 既読) and the lines holding WORD")
     watch_command = actions.add_parser(
-        "watch", help="the lead's watch: print a summary line per new ask and done, and per info this tab "
+        "watch", help="the lead's watch: print a summary line per new ask, board answer and done, and per info this tab "
                       "($ORCA_TERMINAL_HANDLE) waits on: from a lane on hold until its release signal "
                       "(send --hold-until signal:<this tab>), or a lane's first report since this tab sent to it; "
                       "print `unanswered <n> min: <line>` once per ask left unanswered --remind-after minutes; "
@@ -1539,8 +1550,8 @@ def main(argv: list[str] | None = None) -> int:
     watch_command.add_argument("--batch-seconds", type=float, default=30,
                                help="seconds to gather lines into one line (default: %(default)s)")
     watch_command.add_argument("--hold-seconds", type=float,
-                               help="seconds to keep lines other than a new ask before they go out; a new ask "
-                                    f"sends them at once (default: {WAKING_HOLD_SECONDS} with --exit-on-event, "
+                               help="seconds to keep lines other than a new ask or board answer; either "
+                                    f"uses --batch-seconds (default hold: {WAKING_HOLD_SECONDS} with --exit-on-event, "
                                     "whose line wakes the tab; otherwise 0, the --batch-seconds behavior)")
     watch_command.add_argument("--remind-after", type=int, default=REMIND_AFTER_MINUTES,
                                help="minutes before an unanswered ask is named (default: %(default)s)")
@@ -1680,7 +1691,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     try:
                         taken = record_claims(claims_path(), [ident], by, open_keys, args.take_over,
-                                              expected=permission.previous, live_inbox=inbox if any(
+                                              checked_at=now, expected=permission.previous, live_inbox=inbox if any(
                                                   entry.get("id") == ident.partition(":")[0]
                                                   and backlog_confirmation(entry) for entry in entries) else None)
                     except ValueError as error:

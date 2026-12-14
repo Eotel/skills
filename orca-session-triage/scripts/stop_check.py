@@ -100,9 +100,16 @@ def question_decision(hook_input: dict[str, Any], orca: str, state_dir: Path,
     if hook_input.get("tool_name") != "AskUserQuestion" or not hook_input.get("cwd"):
         return None
     workspace = hook_input["cwd"]
-    document = read_json(state_dir / "hourly-state.json")
+    document = read_json(Path(os.environ.get("TRIAGE_HOURLY_STATE") or HOURLY_STATE).expanduser())
     state = document if isinstance(document, dict) else {}
     lead = hourly_state.appointed_lead(state)
+    root = (os.environ.get("ORCA_WORKTREE_ID", "").partition("::")[2]
+            or os.environ.get("ORCA_WORKTREE_PATH") or workspace)
+    target = (lead or Path.home() / "orca/workspaces/orca/triage-lead").resolve()
+    if Path(root).resolve().is_relative_to(target):
+        return deny(["指揮の質問はボードで受け付けます。担当の通常の ask はそのまま回答を待ちます。複数選択は単一選択の質問に分けてください。Backlog の正式な投稿承認は定時タブで承認と補足を同時に確認してください。"
+                     "新しい質問は例の内容を差し替え、推奨案を先頭にして登録してください。\n"
+                     """triage-notify --kind ask --waits-on 三浦さん --questions '[{"context":"機能と影響を説明します。","header":"確認","question":"どちらにしますか？","options":[{"label":"案A","description":"案Aの効果"},{"label":"案B","description":"案Bの効果"}],"recommended":"案A","multiSelect":false}]'"""])
     bindings: dict[int, list[str]] = {}
     if lead and ask_state.same_workspace(str(lead), workspace):
         entries = hourly_state.inbox_entries()
@@ -707,10 +714,20 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
             changes.append(f"ask {', '.join(wanted)}。{hourly_runtime.later_run_note(run)}")
     if changes:
         return deny(list(dict.fromkeys(changes)))
-    live_inbox = inbox_read.paths()[0] if any(inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))
-                                             for key in wanted) else None
+    reviews = [key for key in wanted if inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))]
+    live_inbox = inbox_read.paths()[0] if reviews else None
     paired = any(inbox_read.backlog_confirmation_pair(originals.get(key.partition(":")[0], {})) for key in wanted)
     try:
+        if reviews:
+            claims = inbox_read.read_claims(inbox_read.claims_path())
+            for ask_id in dict.fromkeys(key.partition(":")[0] for key in reviews):
+                parts = [key for key in reviews if key.partition(":")[0] == ask_id]
+                starts = [at for key in parts for claim in inbox_read.overlapping_claims(claims, key, open_keys)
+                          if (at := scan_sessions.parse_time(claim.at)) is not None]
+                since = min(starts).isoformat() if starts else None
+                permissions = inbox_read.claim_permissions(parts, entries, cwd, since, orca=orca, open_keys=open_keys)
+                if blocked := list(dict.fromkeys(item.reason for item in permissions.values() if not item.allowed)):
+                    return deny(blocked)
         taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,
                                          session=hook_input["session_id"] if paired else None,
                                          call=hook_input["tool_use_id"] if paired else None)
