@@ -728,7 +728,7 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
                           if (at := scan_sessions.parse_time(claim.at)) is not None]
                 since = min(starts).isoformat() if starts else None
                 permissions = inbox_read.claim_permissions(parts, entries, cwd, since, orca=orca, open_keys=open_keys,
-                                                            reviews_only_call=reviews_only)
+                                                            mixed_call=not reviews_only)
                 if blocked := list(dict.fromkeys(item.reason for item in permissions.values() if not item.allowed)):
                     return deny(blocked)
         taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,

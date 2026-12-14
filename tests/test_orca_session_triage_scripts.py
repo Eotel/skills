@@ -13077,6 +13077,12 @@ class InboxReadTests(unittest.TestCase):
                                               [*reviews, other], "orca")
                 self.assertIsNotNone(denied)
                 self.assertFalse(inbox_read.read_claims(root / "claims"))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(["claim", "review01,review02", "--by", by]), 0)
+                planned = [hourly_state.Asking("", "", "", q["question"], "", ask=key)
+                           for q, key in zip(questions, keys)]
+                with patch.dict(os.environ, {"ORCA_WORKTREE_ID": by}):
+                    self.assertTrue(set(keys) <= hourly_state.Inbox(None).check_claims(planned, state, "orca"))
                 bindings = {n: [key] for n, key in enumerate(keys)}
                 self.assertIsNone(stopcheck.claim_call(hook, root, bindings, reviews, "orca"))
                 stopcheck.record_call_answers(hook, root, reviews, set(), set())
