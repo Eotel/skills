@@ -290,7 +290,7 @@ class LeadGate:
 
 def lead_gate(since: str | None = None, *, allow_lead: str | None = None,
               state_file: Path | None = None, projects: Path | None = None,
-              orca: str | None = None) -> LeadGate:
+              orca: str | None = None, sends_only: bool = False) -> LeadGate:
     state = hourly_state.read(state_file or Path(os.environ.get("TRIAGE_HOURLY_STATE") or hourly_state.DEFAULT_STATE).expanduser())
     lead = hourly_state.appointed_lead(state)
     if lead is None:
@@ -302,7 +302,7 @@ def lead_gate(since: str | None = None, *, allow_lead: str | None = None,
     try:
         cutoff = inbox_read.since_time(since) if since else last_sent_at(HANDOFFS.expanduser())
         details = lead_details(projects or folder, str(lead), orca or os.environ.get("ORCA_CLI_COMMAND", "orca"),
-                               HANDOFFS.expanduser(), state=state)
+                               HANDOFFS.expanduser(), state=state, terminals_only=sends_only)
     except (argparse.ArgumentTypeError, LookupError, subprocess.SubprocessError) as error:
         raise ValueError(str(error)) from error
     unread = frozenset(str(item["id"]) for item in cast(list[dict], details.get("unseen_asks", [])))
@@ -324,6 +324,8 @@ def lead_gate(since: str | None = None, *, allow_lead: str | None = None,
                  and (to := event.get("to"))
                  and (at := scan_sessions.parse_time(event.get("ts"))) is not None and at >= cutoff]
         sends.sort(key=lambda item: item[0], reverse=True)
+    if sends_only:
+        return LeadGate(lead, sends=tuple(sends))
     if (details.get("api_error")
             or any(not question.get("answered_elsewhere") for call in cast(list[dict], details["pending_questions"])
                    for question in call.get("questions") or [])
@@ -684,7 +686,8 @@ def input_lead(provider: triage_providers.Provider, row: dict, worktree: str,
 
 
 def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
-                 state: dict | None = None, grep: str | None = None, since: datetime | None = None) -> dict[str, object]:
+                 state: dict | None = None, grep: str | None = None, since: datetime | None = None,
+                 terminals_only: bool = False) -> dict[str, object]:
     """The lead's Orca state, newest transcript, unanswered questions, questions closed unanswered since the
     newest handoff kept in `handoffs`, and rendered tab tails."""
     role = triage_roles.role_for("lead", worktree)
@@ -695,10 +698,15 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
     for term in terminals:
         if term.get("worktreeId") != row["worktreeId"] or not term.get("handle"):
             continue
+        if terminals_only:
+            tabs.append({"handle": term["handle"]})
+            continue
         result = scan_sessions.orca_payload(orca, ["terminal", "read", "--terminal", term["handle"], "--screen"])
         screen = result.get("terminal") or result
         screens[(None, term["handle"])] = screen
         tabs.append({"handle": term["handle"], "screen_tail": scan_sessions.screen_tail(screen)})
+    if terminals_only:
+        return {"terminals": tabs}
     handoff_since = last_sent_at(handoffs)
     agents = [{"type": agent.get("agentType"), "state": agent.get("state"),
                "state_started_at": scan_sessions.iso_time(agent.get("stateStartedAt")),

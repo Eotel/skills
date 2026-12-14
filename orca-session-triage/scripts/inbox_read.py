@@ -1010,6 +1010,8 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
     gate = None
     hourly = triage_roles.load_roles().get("hourly")
     hourly_workspace = hourly.workspace if hourly else Path.home() / "orca/workspaces/orca/triage-hourly"
+    hourly_reviews = ask_state.same_workspace(by, str(hourly_workspace)) and all(
+        backlog_confirmation(reports.get(key.partition(":")[0], {})) for key in keys)
     permissions = {}
     for key in keys:
         ask_id = key.partition(":")[0]
@@ -1028,7 +1030,7 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
             permissions[key] = ClaimPermission(True, "送り元の作業場・端末の記録なし")
             continue
         if gate is None:
-            gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca)
+            gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca, sends_only=hourly_reviews)
         if reason := gate.recent_send(sources):
             permissions[key] = ClaimPermission(False, reason)
         elif backlog_confirmation(report) and ask_state.same_workspace(by, str(hourly_workspace)):
