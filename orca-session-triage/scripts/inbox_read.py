@@ -1024,7 +1024,7 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
         if backlog_confirmation(report):
             hourly = triage_roles.load_roles().get("hourly")
             target = hourly.workspace if hourly else Path.home() / "orca/workspaces/orca/triage-hourly"
-            if Path(by).resolve() == target.resolve():
+            if ask_state.same_workspace(by, str(target)):
                 permissions[key] = ClaimPermission(True, "Backlog の投稿承認は定時タブで確認")
                 continue
         sources = {str(report[field]) for field in ("handle", "worktree") if report.get(field)}

@@ -13046,8 +13046,14 @@ class InboxReadTests(unittest.TestCase):
                   "backlog_report": {"phase": "review"}}
         by = str(Path.home() / "orca/workspaces/orca/triage-hourly")
         ids = ["review01:1", "review01:2"]
-        complete = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids))
-        self.assertTrue(all(item.allowed for item in complete.values()))
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "hourly-state.json"
+            state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
+                                         "lead": {"worktree": "/w/lead"}}))
+            for claimant in (by, Path(by).name):
+                complete = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids),
+                                                       state_file=state, orca="unused-orca")
+                self.assertTrue(all(item.allowed for item in complete.values()))
         partial = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids[:1]))
         self.assertFalse(any(item.allowed for item in partial.values()))
 
