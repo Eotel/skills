@@ -13104,6 +13104,24 @@ class InboxReadTests(unittest.TestCase):
                 write_jsonl(events, [earlier])
                 self.assertIsNone(stopcheck.claim_call(hook, Path(tmp), bindings, [review, second], "orca"))
                 self.assertEqual(set(inbox_read.read_claims(claims)), {"review01", "review02", *ids, "review02:1", "review02:2"})
+                batch = Path(tmp) / "batch.jsonl"
+                os.environ["TRIAGE_ASK_CLAIMS"] = str(batch)
+
+                def clock() -> datetime:
+                    if batch.exists() and batch.read_bytes():
+                        return datetime.fromisoformat("2026-11-20T10:07:02+09:00")
+                    return datetime.fromisoformat("2026-11-20T10:07:00+09:00")
+
+                with patch.object(inbox_read, "datetime", wraps=datetime) as mocked, redirect_stdout(io.StringIO()):
+                    mocked.now.side_effect = clock
+                    self.assertEqual(inbox_read.main(["claim", "review01,review02", "--by", by]), 0)
+                write_jsonl(events, [dict(earlier, ts="2026-11-20T10:07:01+09:00", text="投稿を保留してください")])
+                before = batch.read_bytes()
+                sent = "2026-11-20T10:08:00+09:00"
+                handoff.SavedHandoff("引き継ぎ", "ask", [], sent, 0).save(handoff.HANDOFFS, datetime.fromisoformat(sent))
+                result = stopcheck.claim_call(hook, Path(tmp), bindings, [review, second], "orca")
+                self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertEqual(batch.read_bytes(), before)
         partial = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids[:1]))
         self.assertFalse(any(item.allowed for item in partial.values()))
 

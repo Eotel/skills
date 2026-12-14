@@ -1072,11 +1072,12 @@ def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: st
 
 def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str],
                   take_over: bool = False, *, expected: tuple[Claim, ...] | None = None,
-                  live_inbox: Path | None = None, session: str | None = None, call: str | None = None) -> list[Claim]:
+                  live_inbox: Path | None = None, session: str | None = None, call: str | None = None,
+                  checked_at: datetime | None = None) -> list[Claim]:
     """Append one claim line per id under a lock, unless another worktree already claims an open ask or
     question they cover: then return those claims and write nothing, so two tabs never both go on to ask."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    stamp = (checked_at or datetime.now().astimezone()).isoformat(timespec="seconds")
     with ExitStack() as locks:
         if live_inbox is not None:
             inbox = locks.enter_context(live_inbox.open("rb"))
@@ -1690,7 +1691,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     try:
                         taken = record_claims(claims_path(), [ident], by, open_keys, args.take_over,
-                                              expected=permission.previous, live_inbox=inbox if any(
+                                              checked_at=now, expected=permission.previous, live_inbox=inbox if any(
                                                   entry.get("id") == ident.partition(":")[0]
                                                   and backlog_confirmation(entry) for entry in entries) else None)
                     except ValueError as error:
