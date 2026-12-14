@@ -10,14 +10,14 @@ holding WORD. Every read marks an ask, or one of its questions, the answer recor
 scheduled run of the workspace due after this one that began, or that the precheck skipped because this run
 was still working: the later run owns the cursor and the handoff. `initialize` starts a new cursor at the
 current end only after the lead has handled all existing inbox entries.
-`watch` is the lead's watch: it prints every new ask and done, and each info the lead's tab
+`watch` is the lead's watch: it prints every new ask, board answer and done, and each info the lead's tab
 ($ORCA_TERMINAL_HANDLE) waits on: from a lane on hold until its release signal (send's hold
 records), or a lane's first report since the tab sent to it (send's records in orca-board's
 event log). It names each ask left unanswered for 15 minutes, once, gathers the lines of 30
 seconds into one line, and advances its own cursor once that line is out. `--exit-on-event`
 ends it there, for a background command started again each time it ends. `--hold-seconds`
-keeps the lines other than a new ask (done, a waited info, reminders, 伺い中) up to that long
-before the line goes out; a new ask sends them along at once. It is 600 with `--exit-on-event`,
+keeps the lines other than a new ask or board answer (done, a waited info, reminders, 伺い中) up to that long
+before the line goes out; a new ask or board answer uses the short interval. It is 600 with `--exit-on-event`,
 whose line wakes the tab, and 0 otherwise. One watch reads a cursor at a time.
 
 Being read and being answered differ. `answered` records an ask (or one of its
@@ -67,6 +67,7 @@ from typing import Literal, NamedTuple, cast
 import answer_evidence
 from commitment_store import CommitmentWriteError, hold_rows, read_lines, writing
 import hourly_runtime
+import triage_roles
 import json_output
 
 
@@ -1020,6 +1021,12 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
         if backlog_confirmation(report) and key not in open_keys:
             permissions[key] = ClaimPermission(False, "この確認は受付を終了しています")
             continue
+        if backlog_confirmation(report):
+            hourly = triage_roles.load_roles().get("hourly")
+            target = hourly.workspace if hourly else Path.home() / "orca/workspaces/orca/triage-hourly"
+            if Path(by).resolve() == target.resolve():
+                permissions[key] = ClaimPermission(True, "Backlog の投稿承認は定時タブで確認")
+                continue
         sources = {str(report[field]) for field in ("handle", "worktree") if report.get(field)}
         if not sources:
             permissions[key] = ClaimPermission(True, "送り元の作業場・端末の記録なし")
@@ -1369,7 +1376,7 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
 
 
 def new_lines(inbox: Path, start: int, data: bytes, me: str | None) -> list[tuple[str, bool]]:
-    """A summary line per new ask and done, and per info this tab waits on (`waited_reasons`) with its reason,
+    """A summary line per new ask, board answer and done, and per info this tab waits on (`waited_reasons`) with its reason,
     each with whether it needs the short batching interval."""
     items = [item for item in map(entry, data.splitlines()) if item]
     waits_on = me and any(item.get("kind") == "info" for item in items)
@@ -1427,9 +1434,9 @@ def save_watch_state(cursor: Path, reminded: set[str], announced: set[tuple[str,
 
 
 def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> None:
-    """Print each new ask and done, and each info this tab waits on, whatever its source, then each ask unanswered
+    """Print each new ask, board answer and done, and each info this tab waits on, whatever its source, then each ask unanswered
     `remind_after` minutes, once per ask; the lines that come within `batch_seconds` go out as one line, or within
-    `hold_seconds` while none of them is a new ask.
+    `hold_seconds` while none of them is a new ask or board answer.
     The cursor and the reminded asks are saved only once that line is out, so a watch stopped earlier misses
     nothing; with `exit_on_event` the watch then ends."""
     if not cursor.exists():
@@ -1443,7 +1450,7 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> No
             raise ValueError(f"another watch reads {cursor}: stop it before starting this one") from None
         me = os.environ.get("ORCA_TERMINAL_HANDLE")
         if not me:
-            print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・done だけを出す）",
+            print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
                   file=sys.stderr)
         reminded, announced, last_exit = load_watch_state(cursor)
         position = saved = int(cursor.read_text().strip())
@@ -1535,7 +1542,7 @@ def main(argv: list[str] | None = None) -> int:
                              "the cursor stands: print each match's header (id, time, source; acknowledged ones "
                              "marked 既読) and the lines holding WORD")
     watch_command = actions.add_parser(
-        "watch", help="the lead's watch: print a summary line per new ask and done, and per info this tab "
+        "watch", help="the lead's watch: print a summary line per new ask, board answer and done, and per info this tab "
                       "($ORCA_TERMINAL_HANDLE) waits on: from a lane on hold until its release signal "
                       "(send --hold-until signal:<this tab>), or a lane's first report since this tab sent to it; "
                       "print `unanswered <n> min: <line>` once per ask left unanswered --remind-after minutes; "
@@ -1544,8 +1551,8 @@ def main(argv: list[str] | None = None) -> int:
     watch_command.add_argument("--batch-seconds", type=float, default=30,
                                help="seconds to gather lines into one line (default: %(default)s)")
     watch_command.add_argument("--hold-seconds", type=float,
-                               help="seconds to keep lines other than a new ask before they go out; a new ask "
-                                    f"sends them at once (default: {WAKING_HOLD_SECONDS} with --exit-on-event, "
+                               help="seconds to keep lines other than a new ask or board answer; either "
+                                    f"uses --batch-seconds (default hold: {WAKING_HOLD_SECONDS} with --exit-on-event, "
                                     "whose line wakes the tab; otherwise 0, the --batch-seconds behavior)")
     watch_command.add_argument("--remind-after", type=int, default=REMIND_AFTER_MINUTES,
                                help="minutes before an unanswered ask is named (default: %(default)s)")

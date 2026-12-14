@@ -13041,6 +13041,16 @@ class InboxReadTests(unittest.TestCase):
         external.start()
         self.addCleanup(external.stop)
 
+    def test_hourly_claims_only_complete_backlog_reviews_while_lead_is_active(self) -> None:
+        review = {"kind": "ask", "id": "review01", "worktree": "worker", "questions": [{}, {}],
+                  "backlog_report": {"phase": "review"}}
+        by = str(Path.home() / "orca/workspaces/orca/triage-hourly")
+        ids = ["review01:1", "review01:2"]
+        complete = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids))
+        self.assertTrue(all(item.allowed for item in complete.values()))
+        partial = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids[:1]))
+        self.assertFalse(any(item.allowed for item in partial.values()))
+
     def test_claim_refuses_when_the_lead_already_sent_to_the_worker(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
@@ -14519,7 +14529,7 @@ class StopCheckTests(unittest.TestCase):
     def test_lead_board_only_blocks_questions_in_the_lead_workspace(self) -> None:
         lead = Path.home() / "orca/workspaces/orca/triage-lead"
         hook = {"tool_name": "AskUserQuestion", "cwd": str(lead / "src")}
-        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": ""}):
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "", "ORCA_WORKTREE_PATH": ""}):
             result = stopcheck.question_decision(hook, "unused", self.root)["hookSpecificOutput"]
             self.assertEqual(result["permissionDecision"], "deny")
             self.assertIn("triage-notify --kind ask --waits-on 三浦さん --questions", result["permissionDecisionReason"])
@@ -14527,6 +14537,16 @@ class StopCheckTests(unittest.TestCase):
             self.assertIsNone(stopcheck.question_decision(dict(hook, cwd="/w/triage-lead"), "unused", self.root))
         with patch.dict(os.environ, {"ORCA_WORKTREE_ID": f"repo::{lead}"}):
             self.assertIsNotNone(stopcheck.question_decision(dict(hook, cwd="/tmp"), "unused", self.root))
+
+    def test_lead_board_follows_reassignment_and_worktree_path(self) -> None:
+        root = Path.home() / "orca/workspaces/orca"
+        appointed = root / "new-lead"
+        (self.root / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": str(appointed)}}))
+        hook = {"tool_name": "AskUserQuestion", "cwd": "/tmp"}
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "", "ORCA_WORKTREE_PATH": str(appointed)}):
+            self.assertIsNotNone(stopcheck.question_decision(hook, "unused", self.root))
+            os.environ["ORCA_WORKTREE_PATH"] = str(root / "triage-lead")
+            self.assertIsNone(stopcheck.question_decision(hook, "unused", self.root))
 
     def test_hourly_question_hook_requires_a_handoff_from_this_run(self) -> None:
         orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [

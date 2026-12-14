@@ -100,14 +100,17 @@ def question_decision(hook_input: dict[str, Any], orca: str, state_dir: Path,
     if hook_input.get("tool_name") != "AskUserQuestion" or not hook_input.get("cwd"):
         return None
     workspace = hook_input["cwd"]
-    root = os.environ.get("ORCA_WORKTREE_ID", "").partition("::")[2] or workspace
-    if Path(root).resolve().is_relative_to((Path.home() / "orca/workspaces/orca/triage-lead").resolve()):
-        return deny(["指揮の質問はボードで受け付けます。担当の ask はそのまま回答を待ちます。"
-                     "新しい質問は例の内容を差し替え、推奨案を先頭にして登録してください。\n"
-                     """triage-notify --kind ask --waits-on 三浦さん --questions '[{"context":"機能と影響を説明します。","header":"確認","question":"どちらにしますか？","options":[{"label":"案A","description":"案Aの効果"},{"label":"案B","description":"案Bの効果"}],"recommended":"案A","multiSelect":false}]'"""])
     document = read_json(state_dir / "hourly-state.json")
     state = document if isinstance(document, dict) else {}
     lead = hourly_state.appointed_lead(state)
+    root = (os.environ.get("ORCA_WORKTREE_ID", "").partition("::")[2]
+            or os.environ.get("ORCA_WORKTREE_PATH") or workspace)
+    workspaces = (Path.home() / "orca/workspaces").resolve()
+    target = (lead or workspaces / "orca/triage-lead").resolve()
+    if (target.is_relative_to(workspaces) or os.environ.get("ORCA_TRIAGE_ROLES")) and Path(root).resolve().is_relative_to(target):
+        return deny(["指揮の質問はボードで受け付けます。担当の通常の ask はそのまま回答を待ちます。複数選択は単一選択の質問に分けてください。Backlog の正式な投稿承認は定時タブで承認と補足を同時に確認してください。"
+                     "新しい質問は例の内容を差し替え、推奨案を先頭にして登録してください。\n"
+                     """triage-notify --kind ask --waits-on 三浦さん --questions '[{"context":"機能と影響を説明します。","header":"確認","question":"どちらにしますか？","options":[{"label":"案A","description":"案Aの効果"},{"label":"案B","description":"案Bの効果"}],"recommended":"案A","multiSelect":false}]'"""])
     bindings: dict[int, list[str]] = {}
     if lead and ask_state.same_workspace(str(lead), workspace):
         entries = hourly_state.inbox_entries()

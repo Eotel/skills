@@ -69,7 +69,7 @@ completion notice names (the notice carries no output). A Monitor stops after
 30 minutes at most, `persistent` included; in a local session a background
 command has no deadline and wakes the tab when it exits. With `--exit-on-event`
 the watch lets a done, a waited info, a reminder or 伺い中 wait up to 10 minutes for the
-next notice, so one wake covers several; a new ask ends the wait at once. One watch reads the
+next notice, so one wake covers several; a new ask or board answer switches to the short batch interval. One watch reads the
 cursor at a time: a second one is refused while the first runs. The cursor is
 the lead's own, which `initialize` starts once (watch
 refuses a missing one, and refuses to run without `TRIAGE_READ_OFFSET`, so it
@@ -79,7 +79,7 @@ When the lead's watch stops with unread asks, the hourly run may claim them.
 least 15 minutes. Recent lead sends to an ask's source still block its claim.
 Confirm each recorded ID in the output before presenting a batch. Exit 2
 indicates a partial batch and exit 1 indicates that every claim was refused.
-It prints every new `ask` and `done`, whatever its source, as a summary line;
+It prints every new `ask`, board answer (`info` with `step=board-answer`) and `done`, whatever its source, as a summary line;
 each `info` the lead waits on, with why: from a lane held until the lead's release
 signal (`send --hold-until signal:<the lead's handle>`), or a lane's first report
 since the lead sent to it; and `unanswered <n> min: <line>` once per ask left
@@ -123,6 +123,11 @@ open question, or a delivered answer. It names the rest with the answers that
 mention only the lane or its PR numbers: confirm each one, then mark it by id.
 When rephrasing a lane's question for AskUserQuestion, include its ask ID in the
 question. Use `<ask id>:<number>` for a specific question in a multi-question ask.
+The lead asks on Orca Board with `triage-notify --kind ask --waits-on 三浦さん --questions`.
+Split multiple selections into single-choice questions. Leave a lane’s answerable ask on the board.
+The hourly Claude tab handles formal Backlog reviews even while the lead watch runs.
+Claim the original questions, send the scheduled handoff, and confirm both together in an
+authorized approval workspace. A board reply cannot authorize a post.
 Never rephrase a backlog-post confirmation (an ask whose `backlog_report` phase is
 `review`), and do not add a `後続` citation to it: backlog-post permits the post
 only for an answer to the question and option exactly as `inbox_read.py questions`
@@ -778,5 +783,5 @@ Run `inbox_read.py open-asks` after input. It reconciles formal Codex input
 for questions claimed by the configured workspace. It records each confirmed
 answer under the original ask ID and number. A missing, skipped or unreceived
 answer keeps its question open. Relay confirmed answers through the existing
-`send --ask <id>:<n>` path. With Claude, use the existing AskUserQuestion
-and hook workflow.
+`send --ask <id>:<n>` path. In the hourly Claude tab, use the existing AskUserQuestion
+and hook workflow. The lead uses Orca Board.
