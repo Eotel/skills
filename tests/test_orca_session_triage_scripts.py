@@ -13043,7 +13043,7 @@ class InboxReadTests(unittest.TestCase):
 
     def test_hourly_records_two_reviews_when_lead_screen_times_out(self) -> None:
         by = str(Path.home() / "orca/workspaces/orca/triage-hourly")
-        reviews = [{"kind": "ask", "id": name, "worktree": name, "backlog_report": {"phase": "review"},
+        reviews = [{"kind": "ask", "id": name, "worktree": name, "text": "確認", "backlog_report": {"phase": "review"},
                     "questions": [{"question": f"{name} {title}", "header": title, "options": []}
                                   for title in ("承認", "補足")]} for name in ("review01", "review02")]
         questions = [inbox_read.ask_user_question(q) for review in reviews for q in review["questions"]]
@@ -13083,6 +13083,18 @@ class InboxReadTests(unittest.TestCase):
                            for q, key in zip(questions, keys)]
                 with patch.dict(os.environ, {"ORCA_WORKTREE_ID": by}):
                     self.assertTrue(set(keys) <= hourly_state.Inbox(None).check_claims(planned, state, "orca"))
+                    scan, batch = root / "scan", root / "batch"
+                    scan.write_text(json.dumps([{"path": f"/w/{name}", "repo": "app", "class": "waiting"}
+                                                for name in ("review01", "worker")]))
+                    write_jsonl(batch, [{"ask": keys[0], "decision": "approve", "question": "承認"},
+                                        {"ask": keys[1], "decision": "note", "question": "補足"},
+                                        {"row": "/w/worker", "decision": "other", "question": "選択", "final_message": "選択"}])
+                    with redirect_stderr(io.StringIO()) as error, redirect_stdout(io.StringIO()):
+                        code = hourly_state.main(["--state-file", str(state), "asked-many", "--file", str(batch),
+                                                  "--from", str(scan), "--no-comment"])
+                    self.assertEqual(code, 1)
+                    self.assertIn("timed out", error.getvalue())
+                    self.assertFalse(hourly_state.read(state)["questions"])
                 bindings = {n: [key] for n, key in enumerate(keys)}
                 self.assertIsNone(stopcheck.claim_call(hook, root, bindings, reviews, "orca"))
                 stopcheck.record_call_answers(hook, root, reviews, set(), set())

@@ -1063,10 +1063,11 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
 
 def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: str | None = None, *,
                     state_file: Path | None = None, orca: str | None = None,
-                    claims: dict[str, Claim] | None = None, open_keys: frozenset[str] = frozenset()) -> None:
+                    claims: dict[str, Claim] | None = None, open_keys: frozenset[str] = frozenset(),
+                    mixed_call: bool = False) -> None:
     refused = [f"{key}: {item.reason}" for key, item in claim_permissions(
         sorted(ids), entries, by, since, state_file=state_file, orca=orca,
-        claims=claims, open_keys=open_keys).items() if not item.allowed]
+        claims=claims, open_keys=open_keys, mixed_call=mixed_call).items() if not item.allowed]
     if refused:
         raise ValueError("\n".join([*refused, "指揮が伺うため、この回では重ねて伺わないでください"]))
 
