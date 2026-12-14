@@ -13085,9 +13085,25 @@ class InboxReadTests(unittest.TestCase):
                     result = stopcheck.claim_call(hook, Path(tmp), {0: ids[:1], 1: ids[1:]}, [review], "orca")
                     self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
                     self.assertEqual(claims.read_bytes(), before)
-                write_jsonl(events, [])
-                self.assertIsNone(stopcheck.claim_call(hook, Path(tmp), {0: ids[:1], 1: ids[1:]}, [review], "orca"))
-                self.assertEqual(set(inbox_read.read_claims(claims)), {"review01", *ids})
+                second = dict(review, id="review02", worktree="worker2", ts="2026-11-20T10:04:00+09:00",
+                              questions=[dict(q, question=f"別の{q['question']}") for q in review["questions"]])
+                write_jsonl(inbox, [review, second])
+                write_jsonl(claims, [{"id": "review01", "by": by, "ts": since},
+                                     {"id": "review02", "by": by, "ts": "2026-11-20T10:05:00+09:00"}])
+                before = claims.read_bytes()
+                sent = "2026-11-20T10:06:00+09:00"
+                handoff.SavedHandoff("引き継ぎ", "ask", [], sent, 0).save(handoff.HANDOFFS, datetime.fromisoformat(sent))
+                hook["tool_input"]["questions"].extend(inbox_read.ask_user_question(q) for q in second["questions"])
+                bindings = {i: [key] for i, key in enumerate([*ids, "review02:1", "review02:2"])}
+                earlier = {"type": "send", "source": "send", "worktree": "lead", "to": "worker2",
+                           "ts": "2026-11-20T10:02:00+09:00", "text": "進捗を報告してください"}
+                write_jsonl(events, [earlier, dict(earlier, to="worker", text="投稿を保留してください")])
+                result = stopcheck.claim_call(hook, Path(tmp), bindings, [review, second], "orca")
+                self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertEqual(claims.read_bytes(), before)
+                write_jsonl(events, [earlier])
+                self.assertIsNone(stopcheck.claim_call(hook, Path(tmp), bindings, [review, second], "orca"))
+                self.assertEqual(set(inbox_read.read_claims(claims)), {"review01", "review02", *ids, "review02:1", "review02:2"})
         partial = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids[:1]))
         self.assertFalse(any(item.allowed for item in partial.values()))
 
