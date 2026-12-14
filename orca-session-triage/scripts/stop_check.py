@@ -719,7 +719,13 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
     paired = any(inbox_read.backlog_confirmation_pair(originals.get(key.partition(":")[0], {})) for key in wanted)
     try:
         if reviews:
-            permissions = inbox_read.claim_permissions(reviews, entries, cwd, orca=orca, open_keys=open_keys)
+            claims = inbox_read.read_claims(inbox_read.claims_path())
+            starts = [at for key in reviews for claim in inbox_read.overlapping_claims(claims, key, open_keys)
+                      if (at := scan_sessions.parse_time(claim.at)) is not None]
+            if starts and (sent := handoff.last_sent_at(handoff.HANDOFFS.expanduser())):
+                starts.append(sent)
+            since = min(starts).isoformat() if starts else None
+            permissions = inbox_read.claim_permissions(reviews, entries, cwd, since, orca=orca, open_keys=open_keys)
             if blocked := list(dict.fromkeys(item.reason for item in permissions.values() if not item.allowed)):
                 return deny(blocked)
         taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,

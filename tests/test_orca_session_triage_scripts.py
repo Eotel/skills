@@ -13062,27 +13062,32 @@ class InboxReadTests(unittest.TestCase):
             since = "2026-11-20T10:01:00+09:00"
             hook = {"session_id": "session", "tool_use_id": "call", "cwd": by,
                     "tool_input": {"questions": [inbox_read.ask_user_question(q) for q in review["questions"]]}}
-            with (patch("subprocess.run", side_effect=orca), patch.object(inbox_read, "LEAD_WATCH_CURSOR", cursor),
+            with (patch("subprocess.run", side_effect=orca), patch.object(handoff.inbox_read, "LEAD_WATCH_CURSOR", cursor),
                   patch.object(handoff, "HANDOFFS", Path(tmp) / "handoffs"), cursor.with_suffix(".lock").open("a") as lock,
                   patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp, "TRIAGE_HOURLY_STATE": str(state),
                                          "TRIAGE_ASK_CLAIMS": str(claims), "ORCA_BOARD_EVENTS": str(events),
                                          "TRIAGE_INBOX": str(inbox)})):
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                self.assertTrue(inbox_read.watch_status(cursor)["active"])
+                self.assertTrue(handoff.inbox_read.watch_status(handoff.inbox_read.LEAD_WATCH_CURSOR)["active"])
                 handoff.SavedHandoff("引き継ぎ", "ask", [], since, 0).save(handoff.HANDOFFS, datetime.fromisoformat(since))
                 for claimant in (by, Path(by).name, "/w/other"):
                     complete = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids))
                     self.assertEqual(all(item.allowed for item in complete.values()), claimant != "/w/other")
-                inbox_read.record_claims(claims, ids, by, frozenset(ids))
+                write_jsonl(claims, [{"id": "review01", "by": by, "ts": since}])
                 before = claims.read_bytes()
                 write_jsonl(events, [{"type": "send", "source": "send", "worktree": "lead", "to": "worker",
                                       "ts": "2026-11-20T10:02:00+09:00", "text": "投稿を保留してください"}])
                 for claimant in (by, Path(by).name):
                     refused = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids))
                     self.assertFalse(any(item.allowed for item in refused.values()))
-                result = stopcheck.claim_call(hook, Path(tmp), {0: ids[:1], 1: ids[1:]}, [review], "orca")
-                self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
-                self.assertEqual(claims.read_bytes(), before)
+                for stamp in (since, "2026-11-20T10:03:00+09:00"):
+                    handoff.SavedHandoff("引き継ぎ", "ask", [], stamp, 0).save(handoff.HANDOFFS, datetime.fromisoformat(stamp))
+                    result = stopcheck.claim_call(hook, Path(tmp), {0: ids[:1], 1: ids[1:]}, [review], "orca")
+                    self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
+                    self.assertEqual(claims.read_bytes(), before)
+                write_jsonl(events, [])
+                self.assertIsNone(stopcheck.claim_call(hook, Path(tmp), {0: ids[:1], 1: ids[1:]}, [review], "orca"))
+                self.assertEqual(set(inbox_read.read_claims(claims)), {"review01", *ids})
         partial = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids[:1]))
         self.assertFalse(any(item.allowed for item in partial.values()))
 
