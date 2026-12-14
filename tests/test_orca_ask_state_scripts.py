@@ -110,7 +110,7 @@ class AskStateTests(unittest.TestCase):
         second = {**self.question, "header": "日付", "question": "日付を変更しますか？"}
         self.write_lines(self.inbox, [{"id": self.ASK, "ts": self.AT, "kind": "ask",
                                       "worktree": "worker", "questions": [self.question, second]}])
-        self.state.write_text(json.dumps({"lead": {"worktree": "/w/hourly"}}))
+        self.hourly_automation()
         displayed = {**self.question, "question": f"ask {self.ASK}:1 公開しますか？"}
         hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": "toolu_010",
                 "tool_name": "AskUserQuestion", "tool_input": {"questions": [displayed]}}
@@ -127,8 +127,19 @@ class AskStateTests(unittest.TestCase):
         [answer] = [json.loads(line) for line in self.answers.read_text().splitlines()]
         self.assertEqual((answer["id"], answer["note"]), (f"{self.ASK}:1", "待つ"))
 
-    def lead_asks(self, question: dict, call: str, *extra: dict) -> subprocess.CompletedProcess[str]:
-        self.state.write_text(json.dumps({"lead": {"worktree": "/w/hourly"}}))
+    def hourly_automation(self) -> None:
+        state = json.loads(self.state.read_text()) if self.state.exists() else {}
+        state.pop("lead", None)
+        self.state.write_text(json.dumps(state))
+        cli = self.root / "orca"
+        cli.write_text("""#!/bin/sh
+echo '{"automations":[{"workspaceId":"repo::/w/hourly","id":"a1","prompt":"/orca-session-triage hourly"}],"runs":[]}'
+""")
+        cli.chmod(0o755)
+        self.env["ORCA_CLI_COMMAND"] = str(cli)
+
+    def hourly_asks(self, question: dict, call: str, *extra: dict) -> subprocess.CompletedProcess[str]:
+        self.hourly_automation()
         hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
                 "tool_name": "AskUserQuestion", "tool_input": {"questions": [question, *extra]},
                 "hook_event_name": "PreToolUse"}
@@ -146,7 +157,7 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
                                                       {"label": "そのまま投稿する", "description": "投稿する"}]}
 
-        result = self.lead_asks(reworded, "toolu_101")
+        result = self.hourly_asks(reworded, "toolu_101")
 
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
@@ -160,7 +171,7 @@ class AskStateTests(unittest.TestCase):
                  "text": "TOUGOU_KAIKEI-1096 の期限を先方に連絡してよいですか"}
         self.write_lines(self.inbox, [first])
 
-        bound = self.lead_asks(keyed, "toolu_102")
+        bound = self.hourly_asks(keyed, "toolu_102")
 
         self.assertEqual((bound.returncode, bound.stdout), (0, ""), bound.stderr)
         self.assertEqual(self.claimed(), [(self.ASK, "/w/hourly")])
@@ -168,7 +179,7 @@ class AskStateTests(unittest.TestCase):
         self.claims.unlink()
         self.write_lines(self.inbox, [first, {**first, "id": other, "worktree": "tk-1096-kouban",
                                               "text": "TOUGOU_KAIKEI-1096 の工番を削除してよいですか"}])
-        refused = self.lead_asks(keyed, "toolu_103")
+        refused = self.hourly_asks(keyed, "toolu_103")
 
         reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn(self.ASK[:8], reason)
@@ -189,8 +200,8 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "待つ", "description": "待つ"},
                                                       {"label": "催促する", "description": "催促する"}]}
 
-        refused = self.lead_asks(question, "toolu_104")
-        cited = self.lead_asks({**question, "question": question["question"] + f"（後続 {later[:8]} を確認済み）"},
+        refused = self.hourly_asks(question, "toolu_104")
+        cited = self.hourly_asks({**question, "question": question["question"] + f"（後続 {later[:8]} を確認済み）"},
                                "toolu_105")
 
         reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
@@ -198,7 +209,7 @@ class AskStateTests(unittest.TestCase):
         self.assertIn("APPROVED になりました", reason)
         self.assertEqual((cited.returncode, cited.stdout), (0, ""), cited.stderr)
         self.claims.unlink()
-        self.assertEqual(self.lead_asks(question, "toolu_106").stdout, "")
+        self.assertEqual(self.hourly_asks(question, "toolu_106").stdout, "")
 
     def test_citing_a_later_ask_to_acknowledge_it_still_claims_the_reworded_original(self) -> None:
         later = "c3d5ca83-1234-4567-8888-123456789abc"
@@ -211,8 +222,8 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
                                                       {"label": "そのまま投稿する", "description": "投稿する"}]}
 
-        refused = self.lead_asks(reworded, "toolu_107")
-        acknowledged = self.lead_asks({**reworded, "question": reworded["question"] + f"（後続 {later[:8]} を確認済み）"},
+        refused = self.hourly_asks(reworded, "toolu_107")
+        acknowledged = self.hourly_asks({**reworded, "question": reworded["question"] + f"（後続 {later[:8]} を確認済み）"},
                                       "toolu_108")
 
         self.assertIn(f"後続: {later[:8]}", json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
@@ -231,7 +242,7 @@ class AskStateTests(unittest.TestCase):
                     "options": [{"label": "変更する", "description": "変更する"},
                                 {"label": "そのままにする", "description": "変更しない"}]}
 
-        result = self.lead_asks(question, "toolu_109")
+        result = self.hourly_asks(question, "toolu_109")
 
         self.assertIn("どの ask の問いか決まりません",
                       json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
@@ -249,7 +260,7 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
                                                       {"label": "そのまま投稿する", "description": "投稿する"}]}
 
-        result = self.lead_asks(question, "toolu_110")
+        result = self.hourly_asks(question, "toolu_110")
 
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
@@ -267,7 +278,7 @@ class AskStateTests(unittest.TestCase):
         question = {"question": f"ask {self.ASK[:8]} の公開を進めますか？（後続 {later} を確認済み）", "header": "公開",
                     "multiSelect": False, "options": options}
 
-        result = self.lead_asks(question, "toolu_111")
+        result = self.hourly_asks(question, "toolu_111")
 
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
@@ -285,7 +296,7 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
                                                       {"label": "そのまま投稿する", "description": "投稿する"}]}
 
-        self.lead_asks(question, "toolu_112")
+        self.hourly_asks(question, "toolu_112")
 
         self.assertEqual(self.claimed(), [])
 
@@ -336,21 +347,21 @@ class AskStateTests(unittest.TestCase):
         self.claims.unlink()
 
         renamed = {**second["questions"][1], "header": "追加の指示"}
-        changed = self.lead_asks(approval, "toolu_changed_backlog", renamed)
+        changed = self.hourly_asks(approval, "toolu_changed_backlog", renamed)
         self.assertIn("permissionDecisionReason", changed.stdout)
-        refused = self.lead_asks(approval, "toolu_partial_backlog")
+        refused = self.hourly_asks(approval, "toolu_partial_backlog")
         self.assertIn("同じ質問画面", json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertFalse(self.claimed())
-        allowed = self.lead_asks(approval, "toolu_paired_backlog", second["questions"][1])
+        allowed = self.hourly_asks(approval, "toolu_paired_backlog", second["questions"][1])
         self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly"), (f"{self.ASK}:2", "/w/hourly")])
-        duplicate = self.lead_asks(approval, "toolu_other_backlog", second["questions"][1])
+        duplicate = self.hourly_asks(approval, "toolu_other_backlog", second["questions"][1])
         self.assertIn("重ねて伺わない", duplicate.stdout)
         self.state.write_text(json.dumps({"version": 1, "left": {}, "handoffs": {}, "questions": {},
                                           "lead": {"worktree": "/w/hourly"}}))
         taken = self.run_tool("inbox_read.py", "claim", self.ASK, "--by", "/w/hourly", "--take-over")
         self.assertEqual(taken.returncode, 0, taken.stderr)
-        recovered = self.lead_asks(approval, "toolu_recovered_backlog", second["questions"][1])
+        recovered = self.hourly_asks(approval, "toolu_recovered_backlog", second["questions"][1])
         self.assertEqual((recovered.returncode, recovered.stdout), (0, ""), recovered.stderr)
 
     def test_withdrawn_or_replaced_backlog_review_leaves_no_pending_question(self) -> None:
@@ -406,7 +417,7 @@ class AskStateTests(unittest.TestCase):
         self.write_lines(self.inbox, [row])
         supplement = json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"][1]
         call = "toolu_backlog_response"
-        allowed = self.lead_asks(approval, call, supplement)
+        allowed = self.hourly_asks(approval, call, supplement)
         self.assertEqual(allowed.stdout, "", allowed.stderr)
 
         def post(answers: dict, notes: str = "", *, normalize: bool = False, reverse: bool = False) -> dict:
@@ -461,9 +472,9 @@ class AskStateTests(unittest.TestCase):
                     "options": [{"label": "この内容で投稿を許可（推奨）", "description": "投稿します。"},
                                 {"label": "投稿を保留", "description": "投稿しません。"}]}
 
-        refused = self.lead_asks(reworded, "toolu_120")
-        several = self.lead_asks({**exact, "multiSelect": True}, "toolu_121")
-        allowed = self.lead_asks(exact, "toolu_122")
+        refused = self.hourly_asks(reworded, "toolu_120")
+        several = self.hourly_asks({**exact, "multiSelect": True}, "toolu_121")
+        allowed = self.hourly_asks(exact, "toolu_122")
 
         reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn(json.dumps(exact["question"], ensure_ascii=False), reason)
@@ -475,7 +486,7 @@ class AskStateTests(unittest.TestCase):
         later = "c3d5ca83-1234-4567-8888-123456789abc"
         approval, supplement = self.backlog_pair_with_followup(later)[:2]
 
-        first = self.lead_asks(approval, "toolu_123", supplement)
+        first = self.hourly_asks(approval, "toolu_123", supplement)
 
         self.assertEqual((first.returncode, first.stdout), (0, ""), first.stderr)
         self.assertCountEqual(self.claimed(), [(f"{self.ASK}:{part}", "/w/hourly") for part in (1, 2)])
@@ -488,7 +499,7 @@ class AskStateTests(unittest.TestCase):
         self.write_lines(self.inbox, [row, followup, replacement])
 
         for call in ("toolu_replaced", "toolu_replaced_again"):
-            refused = self.lead_asks(approval, call, supplement)
+            refused = self.hourly_asks(approval, call, supplement)
             reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
             self.assertIn(replacement["id"], reason)
 
@@ -527,7 +538,7 @@ class AskStateTests(unittest.TestCase):
         answers = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし",
                    question["question"]: "待つ"}
 
-        pre = self.lead_asks(approval, call, question, supplement)
+        pre = self.hourly_asks(approval, call, question, supplement)
         self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
         self.assertEqual([item["id"] for item in batch["items"]], [f"{other}:1", f"{self.ASK}:1", f"{self.ASK}:2"])
         post = self.answer_call(call, [approval, question, supplement], answers)
@@ -548,7 +559,7 @@ class AskStateTests(unittest.TestCase):
         prompt = question["question"]
         choices = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし",
                    prompt: "送信する"}
-        pre = self.lead_asks(approval, call, supplement, question)
+        pre = self.hourly_asks(approval, call, supplement, question)
         self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
 
         post = self.answer_call(call, [approval, supplement, question], choices,
@@ -565,7 +576,7 @@ class AskStateTests(unittest.TestCase):
         self.assertFalse(self.answers.exists())
 
         call = "toolu_completed_backlog"
-        pre = self.lead_asks(approval, call, supplement)
+        pre = self.hourly_asks(approval, call, supplement)
         self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
         answers = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし"}
         post = self.answer_call(call, [approval, supplement], answers)
@@ -1427,8 +1438,6 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(self.hook().stdout, "")
 
     def test_guard_allows_another_pr_with_the_same_registered_question_header(self) -> None:
-        self.env.update(CLAUDE_CODE_SESSION_ID="lead-session", ORCA_WORKTREE_ID="repo::/w/lead",
-                        ORCA_WORKTREE_PATH="/w/lead")
         original = {**self.question, "question": "公開しますか？ https://github.com/Eotel/skills/pull/237",
                     "context": "関連課題 https://github.com/Eotel/skills/issues/238 手順 https://sites.google.com/view/release"}
         self.write_lines(self.inbox, [
@@ -1448,11 +1457,11 @@ assert writer is not None and writer.wait(timeout=10) == 0
                                                            "question": original["question"], "asked_at": self.AT}))
                 self.assertEqual(register.returncode, 0, register.stderr)
                 self.question = {**original, "question": "公開しますか？ https://github.com/Eotel/skills/pull/241"}
-                self.assertEqual(self.hook().stdout, "")
+                self.assertEqual(self.hourly_asks(self.question, "toolu_pr").stdout, "")
         self.question = {**original,
                          "question": f"ask {self.ASK}:1 公開しますか？ https://github.com/Eotel/skills/pull/237/files",
                          "context": "比較表 https://sites.google.com/view/project-reference"}
-        reason = json.loads(self.hook().stdout)["hookSpecificOutput"]
+        reason = json.loads(self.hourly_asks(self.question, "toolu_pr").stdout)["hookSpecificOutput"]
         self.assertEqual(reason["permissionDecision"], "deny")
         self.assertIn("worker の回答「公開する」", reason["permissionDecisionReason"])
 

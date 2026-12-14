@@ -1008,6 +1008,8 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
     reports = {report.get("id"): report for report in entries if report.get("kind") == "ask"}
     superseded = superseded_backlog_asks(entries)
     gate = None
+    hourly = triage_roles.load_roles().get("hourly")
+    hourly_workspace = hourly.workspace if hourly else Path.home() / "orca/workspaces/orca/triage-hourly"
     permissions = {}
     for key in keys:
         ask_id = key.partition(":")[0]
@@ -1021,12 +1023,6 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
         if backlog_confirmation(report) and key not in open_keys:
             permissions[key] = ClaimPermission(False, "この確認は受付を終了しています")
             continue
-        if backlog_confirmation(report):
-            hourly = triage_roles.load_roles().get("hourly")
-            target = hourly.workspace if hourly else Path.home() / "orca/workspaces/orca/triage-hourly"
-            if ask_state.same_workspace(by, str(target)):
-                permissions[key] = ClaimPermission(True, "Backlog の投稿承認は定時タブで確認")
-                continue
         sources = {str(report[field]) for field in ("handle", "worktree") if report.get(field)}
         if not sources:
             permissions[key] = ClaimPermission(True, "送り元の作業場・端末の記録なし")
@@ -1035,6 +1031,8 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
             gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca)
         if reason := gate.recent_send(sources):
             permissions[key] = ClaimPermission(False, reason)
+        elif backlog_confirmation(report) and ask_state.same_workspace(by, str(hourly_workspace)):
+            permissions[key] = ClaimPermission(True, "Backlog の投稿承認は定時タブで確認")
         elif gate.stopped_watch and ask_id in gate.unseen:
             permissions[key] = ClaimPermission(True, gate.stopped_watch)
         elif not gate.refusal:

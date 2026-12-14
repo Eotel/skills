@@ -13050,10 +13050,17 @@ class InboxReadTests(unittest.TestCase):
             state = Path(tmp) / "hourly-state.json"
             state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
                                          "lead": {"worktree": "/w/lead"}}))
-            for claimant in (by, Path(by).name):
-                complete = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids),
-                                                       state_file=state, orca="unused-orca")
-                self.assertTrue(all(item.allowed for item in complete.values()))
+            def orca(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                data = ({"worktrees": [{"path": "/w/lead", "worktreeId": "repo::/w/lead"}]}
+                        if command[1:3] == ["worktree", "ps"] else {"terminals": []})
+                return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": data}), "")
+
+            with patch("subprocess.run", side_effect=orca), patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp,
+                      "ORCA_BOARD_EVENTS": str(Path(tmp) / "events"), "TRIAGE_INBOX": str(Path(tmp) / "inbox")}):
+                for claimant in (by, Path(by).name, "/w/other"):
+                    complete = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids),
+                                                           state_file=state, since="2026-11-20T10:01:00+09:00")
+                    self.assertEqual(all(item.allowed for item in complete.values()), claimant != "/w/other")
         partial = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids[:1]))
         self.assertFalse(any(item.allowed for item in partial.values()))
 
@@ -13062,7 +13069,9 @@ class InboxReadTests(unittest.TestCase):
             base = Path(root)
             inbox, state, events, claims = (base / name for name in ("inbox", "state.json", "events", "claims"))
             at = "2026-11-20T10:07:00+09:00"
-            write_jsonl(inbox, [{"id": "aaaabbbb", "kind": "ask", "worktree": "lane", "handle": "term_lane"}])
+            write_jsonl(inbox, [{"id": "aaaabbbb", "kind": "ask", "worktree": "lane", "handle": "term_lane"},
+                               {"id": "bbbbcccc", "kind": "ask", "worktree": "lane", "handle": "term_lane",
+                                "backlog_report": {"phase": "review"}}])
             state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
                                          "lead": {"worktree": "/w/lead", "appointed_at": at}}))
             write_jsonl(events, [{"type": "send", "source": "send", "worktree": "lead", "from": "term_lead",
@@ -13078,7 +13087,7 @@ class InboxReadTests(unittest.TestCase):
                                          "CLAUDE_CONFIG_DIR": str(base)}), \
                     patch.object(hourly_state, "DEFAULT_STATE", str(state)), patch("subprocess.run", side_effect=orca), \
                     redirect_stderr(io.StringIO()) as err:
-                code = inbox_read.main(["claim", "aaaabbbb", "--by", "/w/hourly",
+                code = inbox_read.main(["claim", "aaaabbbb,bbbbcccc", "--by", "triage-hourly",
                                         "--since", "2026-11-20T10:01:00+09:00"])
             self.assertEqual(code, 1, err.getvalue())
             self.assertIn(at, err.getvalue())
@@ -14546,10 +14555,12 @@ class StopCheckTests(unittest.TestCase):
 
     def test_lead_board_follows_reassignment_and_worktree_path(self) -> None:
         root = Path.home() / "orca/workspaces/orca"
-        appointed = root / "new-lead"
-        (self.root / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": str(appointed)}}))
+        appointed = self.root / "new-lead"
+        alternate = self.root / "other.json"
+        alternate.write_text(json.dumps({"lead": {"worktree": str(appointed)}}))
         hook = {"tool_name": "AskUserQuestion", "cwd": "/tmp"}
-        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "", "ORCA_WORKTREE_PATH": str(appointed)}):
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "", "ORCA_WORKTREE_PATH": str(appointed),
+                                    "TRIAGE_HOURLY_STATE": str(alternate)}):
             self.assertIsNotNone(stopcheck.question_decision(hook, "unused", self.root))
             os.environ["ORCA_WORKTREE_PATH"] = str(root / "triage-lead")
             self.assertIsNone(stopcheck.question_decision(hook, "unused", self.root))
@@ -14675,7 +14686,7 @@ class StopCheckTests(unittest.TestCase):
         ask = {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane",
                "ts": "2026-11-25T03:00:00+00:00", "questions": [question]}
         replacement = {**ask, "id": new_id, "ts": "2026-11-25T03:01:00+00:00", "withdraws": [ask_id]}
-        (self.root / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/triage"}}))
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {})
         hook = {"tool_name": "AskUserQuestion", "cwd": "/w/triage", "session_id": "test",
                 "tool_use_id": "toolu_1", "tool_input": {"questions": [{
                     **question, "question": f"ask {ask_id}:1 配備しますか？"}]}}
@@ -14685,7 +14696,7 @@ class StopCheckTests(unittest.TestCase):
               patch.object(stopcheck.lane_input, "inferred_answers", return_value={}),
               patch.object(stopcheck.lane_input, "direct_prompts", return_value={}),
               patch.object(stopcheck.inbox_read, "later_runs", return_value=[])):
-            result = stopcheck.question_decision(hook, "unused-orca", self.root)
+            result = stopcheck.question_decision(hook, orca, self.root)
         assert result is not None
         reason = result["hookSpecificOutput"]["permissionDecisionReason"]
         for fragment in (ask_id + ":1", "app/lane", "取り下げ", "新しい ask", new_id):
@@ -14697,7 +14708,7 @@ class StopCheckTests(unittest.TestCase):
             {"label": "配備", "description": "配備する"}, {"label": "保留", "description": "保留する"}]}
         ask = {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane",
                "ts": "2026-11-25T03:00:00+00:00", "questions": [question]}
-        (self.root / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/triage"}}))
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {})
         hook = {"tool_name": "AskUserQuestion", "cwd": "/w/triage", "session_id": "test", "tool_use_id": "toolu_2",
                 "tool_input": {"questions": [{"header": "返信", "question": f"ask {ask_id[:8]} はどう返しますか？",
                                               "options": [{"label": "今すぐ", "description": "すぐ出す"},
@@ -14710,7 +14721,7 @@ class StopCheckTests(unittest.TestCase):
               patch.object(stopcheck.lane_input, "direct_prompts",
                            side_effect=lambda asks, orca: {key: typed[key] for key in asks if key in typed}),
               patch.object(stopcheck.inbox_read, "later_runs", return_value=[])):
-            result = stopcheck.question_decision(hook, "unused-orca", self.root)
+            result = stopcheck.question_decision(hook, orca, self.root)
         assert result is not None
         reason = result["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("来週にしてください", reason)
