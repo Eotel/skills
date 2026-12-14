@@ -13042,7 +13042,8 @@ class InboxReadTests(unittest.TestCase):
         self.addCleanup(external.stop)
 
     def test_hourly_claims_only_complete_backlog_reviews_while_lead_is_active(self) -> None:
-        review = {"kind": "ask", "id": "review01", "worktree": "worker", "questions": [{}, {}],
+        review = {"kind": "ask", "id": "review01", "worktree": "worker",
+                  "questions": [{"question": title, "header": title, "options": []} for title in ("承認", "補足")],
                   "backlog_report": {"phase": "review"}}
         by = str(Path.home() / "orca/workspaces/orca/triage-hourly")
         ids = ["review01:1", "review01:2"]
@@ -13055,12 +13056,33 @@ class InboxReadTests(unittest.TestCase):
                         if command[1:3] == ["worktree", "ps"] else {"terminals": []})
                 return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": data}), "")
 
-            with patch("subprocess.run", side_effect=orca), patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp,
-                      "ORCA_BOARD_EVENTS": str(Path(tmp) / "events"), "TRIAGE_INBOX": str(Path(tmp) / "inbox")}):
+            cursor, inbox, events, claims = (Path(tmp) / name for name in ("cursor", "inbox", "events", "claims"))
+            cursor.write_text("0")
+            write_jsonl(inbox, [review])
+            since = "2026-11-20T10:01:00+09:00"
+            hook = {"session_id": "session", "tool_use_id": "call", "cwd": by,
+                    "tool_input": {"questions": [inbox_read.ask_user_question(q) for q in review["questions"]]}}
+            with (patch("subprocess.run", side_effect=orca), patch.object(inbox_read, "LEAD_WATCH_CURSOR", cursor),
+                  patch.object(handoff, "HANDOFFS", Path(tmp) / "handoffs"), cursor.with_suffix(".lock").open("a") as lock,
+                  patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp, "TRIAGE_HOURLY_STATE": str(state),
+                                         "TRIAGE_ASK_CLAIMS": str(claims), "ORCA_BOARD_EVENTS": str(events),
+                                         "TRIAGE_INBOX": str(inbox)})):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertTrue(inbox_read.watch_status(cursor)["active"])
+                handoff.SavedHandoff("引き継ぎ", "ask", [], since, 0).save(handoff.HANDOFFS, datetime.fromisoformat(since))
                 for claimant in (by, Path(by).name, "/w/other"):
-                    complete = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids),
-                                                           state_file=state, since="2026-11-20T10:01:00+09:00")
+                    complete = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids))
                     self.assertEqual(all(item.allowed for item in complete.values()), claimant != "/w/other")
+                inbox_read.record_claims(claims, ids, by, frozenset(ids))
+                before = claims.read_bytes()
+                write_jsonl(events, [{"type": "send", "source": "send", "worktree": "lead", "to": "worker",
+                                      "ts": "2026-11-20T10:02:00+09:00", "text": "投稿を保留してください"}])
+                for claimant in (by, Path(by).name):
+                    refused = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids))
+                    self.assertFalse(any(item.allowed for item in refused.values()))
+                result = stopcheck.claim_call(hook, Path(tmp), {0: ids[:1], 1: ids[1:]}, [review], "orca")
+                self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertEqual(claims.read_bytes(), before)
         partial = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids[:1]))
         self.assertFalse(any(item.allowed for item in partial.values()))
 
@@ -14565,6 +14587,13 @@ class StopCheckTests(unittest.TestCase):
             os.environ["ORCA_WORKTREE_PATH"] = str(root / "triage-lead")
             self.assertIsNone(stopcheck.question_decision(hook, "unused", self.root))
 
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "", "ORCA_WORKTREE_PATH": str(appointed),
+                                    "TRIAGE_STATE_DIR": str(self.dir), "TRIAGE_HOURLY_STATE": ""}):
+            Path(stopcheck.HOURLY_STATE).write_text(alternate.read_text())
+            self.assertIsNotNone(stopcheck.question_decision(hook, "unused", self.dir))
+            os.environ["ORCA_WORKTREE_PATH"] = str(root / "triage-lead")
+            self.assertIsNone(stopcheck.question_decision(hook, "unused", self.dir))
+
     def test_hourly_question_hook_requires_a_handoff_from_this_run(self) -> None:
         orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
             {"status": "completed", "trigger": "scheduled", "terminalPaneKey": "older",
@@ -14576,7 +14605,7 @@ class StopCheckTests(unittest.TestCase):
                     "options": [{"label": "残す", "description": "今のままにします"}]}]}}
         state = self.root / "state"
         state.mkdir()
-        with patch.dict(os.environ, {"ORCA_PANE_KEY": "current"}):
+        with patch.dict(os.environ, {"ORCA_PANE_KEY": "current", "TRIAGE_HOURLY_STATE": str(state / "hourly-state.json")}):
             # With no lead appointed, the run asks the user itself.
             self.assertIsNone(stopcheck.question_decision(hook, orca, state, self.root))
             (state / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/lead"}}))
@@ -14604,7 +14633,7 @@ class StopCheckTests(unittest.TestCase):
                     "options": [{"label": "保存", "description": "ファイルを保存します"}]}]}}
         (config / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/lead"}}))
         with patch.dict(os.environ, {"ORCA_PANE_KEY": "current", "CLAUDE_CONFIG_DIR": str(config),
-                                     "CLAUDE_PID": "123"}):
+                                     "CLAUDE_PID": "123", "TRIAGE_HOURLY_STATE": str(config / "hourly-state.json")}):
             for stamp in ("2026-10-26T08:59:59+00:00", "2026-10-26T09:00:00+00:00"):
                 with self.subTest(stamp=stamp):
                     sent = datetime.fromisoformat(stamp)

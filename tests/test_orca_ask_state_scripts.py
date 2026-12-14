@@ -128,7 +128,8 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual((answer["id"], answer["note"]), (f"{self.ASK}:1", "待つ"))
 
     def hourly_automation(self) -> None:
-        state = json.loads(self.state.read_text()) if self.state.exists() else {}
+        state = json.loads(self.state.read_text()) if self.state.exists() else {
+            "version": 1, "left": {}, "questions": {}, "handoffs": {}}
         state.pop("lead", None)
         self.state.write_text(json.dumps(state))
         cli = self.root / "orca"

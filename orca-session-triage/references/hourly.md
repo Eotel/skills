@@ -125,6 +125,13 @@ When rephrasing a lane's question for AskUserQuestion, include its ask ID in the
 question. Use `<ask id>:<number>` for a specific question in a multi-question ask.
 The lead asks on Orca Board with `triage-notify --kind ask --waits-on 三浦さん --questions`.
 Split multiple selections into single-choice questions. Leave a lane’s answerable ask on the board.
+For an ordinary ask that requires the user's decision (for example a production write),
+a missing `waits_on` labels it as waiting on the lead even when the board can accept an answer.
+Use `"$ORCA_BRIEFS_BIN/send" "$handle" --file "$request"` without `--ask` to request
+re-registration from its author. State that this grants no approval. The author checks that
+the ask is still open and runs `"$ORCA_BRIEFS_BIN/triage-notify" --kind ask --waits-on 三浦さん --withdraws "$id" --questions "$questions" --file "$body"`
+with the original text and choices. For partially answered asks, replace only the remaining parts by ID.
+To add advice to the current ask, run `python3 ~/ghq/github.com/Eotel/orca-board/orca_board/commitments.py annotate "$id" "$note"`.
 The hourly Claude tab handles formal Backlog reviews even while the lead watch runs.
 Claim the original questions, send the scheduled handoff, and confirm both together in an
 authorized approval workspace. A board reply cannot authorize a post.

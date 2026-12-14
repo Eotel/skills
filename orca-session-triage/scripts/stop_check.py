@@ -100,7 +100,7 @@ def question_decision(hook_input: dict[str, Any], orca: str, state_dir: Path,
     if hook_input.get("tool_name") != "AskUserQuestion" or not hook_input.get("cwd"):
         return None
     workspace = hook_input["cwd"]
-    document = read_json(Path(os.environ.get("TRIAGE_HOURLY_STATE") or state_dir / "hourly-state.json").expanduser())
+    document = read_json(Path(os.environ.get("TRIAGE_HOURLY_STATE") or HOURLY_STATE).expanduser())
     state = document if isinstance(document, dict) else {}
     lead = hourly_state.appointed_lead(state)
     root = (os.environ.get("ORCA_WORKTREE_ID", "").partition("::")[2]
@@ -714,10 +714,14 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
             changes.append(f"ask {', '.join(wanted)}。{hourly_runtime.later_run_note(run)}")
     if changes:
         return deny(list(dict.fromkeys(changes)))
-    live_inbox = inbox_read.paths()[0] if any(inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))
-                                             for key in wanted) else None
+    reviews = [key for key in wanted if inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))]
+    live_inbox = inbox_read.paths()[0] if reviews else None
     paired = any(inbox_read.backlog_confirmation_pair(originals.get(key.partition(":")[0], {})) for key in wanted)
     try:
+        if reviews:
+            permissions = inbox_read.claim_permissions(reviews, entries, cwd, orca=orca, open_keys=open_keys)
+            if blocked := list(dict.fromkeys(item.reason for item in permissions.values() if not item.allowed)):
+                return deny(blocked)
         taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,
                                          session=hook_input["session_id"] if paired else None,
                                          call=hook_input["tool_use_id"] if paired else None)
