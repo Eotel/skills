@@ -715,6 +715,8 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
     if changes:
         return deny(list(dict.fromkeys(changes)))
     reviews = [key for key in wanted if inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))]
+    questions = (hook_input.get("tool_input") or {}).get("questions") or []
+    reviews_only = reviews == wanted and all(bindings.get(index) for index in range(len(questions)))
     live_inbox = inbox_read.paths()[0] if reviews else None
     paired = any(inbox_read.backlog_confirmation_pair(originals.get(key.partition(":")[0], {})) for key in wanted)
     try:
@@ -725,7 +727,8 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
                 starts = [at for key in parts for claim in inbox_read.overlapping_claims(claims, key, open_keys)
                           if (at := scan_sessions.parse_time(claim.at)) is not None]
                 since = min(starts).isoformat() if starts else None
-                permissions = inbox_read.claim_permissions(parts, entries, cwd, since, orca=orca, open_keys=open_keys)
+                permissions = inbox_read.claim_permissions(parts, entries, cwd, since, orca=orca, open_keys=open_keys,
+                                                            mixed_call=not reviews_only)
                 if blocked := list(dict.fromkeys(item.reason for item in permissions.values() if not item.allowed)):
                     return deny(blocked)
         taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,

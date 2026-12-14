@@ -13041,6 +13041,66 @@ class InboxReadTests(unittest.TestCase):
         external.start()
         self.addCleanup(external.stop)
 
+    def test_hourly_records_two_reviews_when_lead_screen_times_out(self) -> None:
+        by = str(Path.home() / "orca/workspaces/orca/triage-hourly")
+        reviews = [{"kind": "ask", "id": name, "worktree": name, "text": "確認", "backlog_report": {"phase": "review"},
+                    "questions": [{"question": f"{name} {title}", "header": title, "options": []}
+                                  for title in ("承認", "補足")]} for name in ("review01", "review02")]
+        questions = [inbox_read.ask_user_question(q) for review in reviews for q in review["questions"]]
+        hook = {"session_id": "session", "tool_use_id": "call", "cwd": by, "tool_name": "AskUserQuestion",
+                "tool_input": {"questions": questions},
+                "tool_response": {"answers": {q["question"]: "許可" if n % 2 == 0 else "なし"
+                                              for n, q in enumerate(questions)}}}
+        keys = [f"{review['id']}:{n}" for review in reviews for n in (1, 2)]
+
+        def orca(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["terminal", "read"]:
+                raise subprocess.TimeoutExpired(command, 10)
+            data = {"worktrees": [{"path": "/w/lead", "worktreeId": "lead"}],
+                    "terminals": [{"worktreeId": "lead", "handle": "lead-tab"}]}
+            return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": data}), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, inbox = root / "state", root / "inbox"
+            state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
+                                         "lead": {"worktree": "/w/lead"}}))
+            write_jsonl(inbox, reviews)
+            with (patch("subprocess.run", side_effect=orca), patch.object(handoff, "HANDOFFS", root / "handoffs"),
+                  patch.dict(os.environ, {"TRIAGE_HOURLY_STATE": str(state), "TRIAGE_INBOX": str(inbox),
+                                          "TRIAGE_ASK_CLAIMS": str(root / "claims"), "CLAUDE_CONFIG_DIR": tmp})):
+                other = {"kind": "ask", "id": "ordinary", "worktree": "worker",
+                         "questions": [{"question": "通常の質問", "header": "選択", "options": []}]}
+                mixed = {**hook, "tool_input": {"questions": [*questions[:2], inbox_read.ask_user_question(other["questions"][0])]}}
+                write_jsonl(inbox, [*reviews, other])
+                denied = stopcheck.claim_call(mixed, root, {0: keys[:1], 1: keys[1:2], 2: ["ordinary:1"]},
+                                              [*reviews, other], "orca")
+                self.assertIsNotNone(denied)
+                self.assertFalse(inbox_read.read_claims(root / "claims"))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(["claim", "review01,review02", "--by", by]), 0)
+                planned = [hourly_state.Asking("", "", "", q["question"], "", ask=key)
+                           for q, key in zip(questions, keys)]
+                with patch.dict(os.environ, {"ORCA_WORKTREE_ID": by}):
+                    self.assertTrue(set(keys) <= hourly_state.Inbox(None).check_claims(planned, state, "orca"))
+                    scan, batch = root / "scan", root / "batch"
+                    scan.write_text(json.dumps([{"path": f"/w/{name}", "repo": "app", "class": "waiting"}
+                                                for name in ("review01", "worker")]))
+                    write_jsonl(batch, [{"ask": keys[0], "decision": "approve", "question": "承認"},
+                                        {"ask": keys[1], "decision": "note", "question": "補足"},
+                                        {"row": "/w/worker", "decision": "other", "question": "選択", "final_message": "選択"}])
+                    with redirect_stderr(io.StringIO()) as error, redirect_stdout(io.StringIO()):
+                        code = hourly_state.main(["--state-file", str(state), "asked-many", "--file", str(batch),
+                                                  "--from", str(scan), "--no-comment"])
+                    self.assertEqual(code, 1)
+                    self.assertIn("timed out", error.getvalue())
+                    self.assertFalse(hourly_state.read(state)["questions"])
+                bindings = {n: [key] for n, key in enumerate(keys)}
+                self.assertIsNone(stopcheck.claim_call(hook, root, bindings, reviews, "orca"))
+                stopcheck.record_call_answers(hook, root, reviews, set(), set())
+                answers = inbox_read.answer_records(inbox_read.answers_path())
+                self.assertEqual([answers[key]["note"] for key in keys], ["許可", "なし", "許可", "なし"])
+
     def test_hourly_claims_only_complete_backlog_reviews_while_lead_is_active(self) -> None:
         review = {"kind": "ask", "id": "review01", "worktree": "worker",
                   "questions": [{"question": title, "header": title, "options": []} for title in ("承認", "補足")],

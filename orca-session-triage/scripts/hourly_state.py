@@ -1739,8 +1739,10 @@ class Inbox:
         if not questions:
             return frozenset()
         entries = inbox_entries()
-        refs = [ref for question in questions for ref in ask_state.references(
-            {"decision": question.decision, "ask_id": question.ask, "covers": question.covers}, entries)]
+        groups = [ask_state.references(
+            {"decision": question.decision, "ask_id": question.ask, "covers": question.covers}, entries)
+            for question in questions]
+        refs = [ref for group in groups for ref in group]
         if not refs:
             return frozenset()
         open_keys = inbox_read.open_claim_keys(inbox_read.open_asks(
@@ -1751,7 +1753,7 @@ class Inbox:
             by = str(worktree())
             claims = inbox_read.read_claims(inbox_read.claims_path())
             inbox_read.check_claim_lead(ids, entries, by, state_file=state_file, orca=orca,
-                                        claims=claims, open_keys=open_keys)
+                                        claims=claims, open_keys=open_keys, mixed_call=not all(groups) or ids != wanted)
             taken = inbox_read.claim_conflicts(claims, ids, by, open_keys)
             if taken:
                 raise ValueError("。".join(f"ask {claim.id} は {inbox_read.claim_label(claim)}" for claim in taken)
