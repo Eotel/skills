@@ -13704,6 +13704,13 @@ class InboxReadTests(unittest.TestCase):
             f"unanswered 30 min: {old} ask h epm/x id=a1"])
         self.assertEqual([line.split("  ")[0] for line in second], [f"{now} done h z id=d2"])
 
+    def test_board_answer_wakes_watch_without_a_hold(self) -> None:
+        data = b'{"kind":"info","text":"progress"}\n{"kind":"info","step":"board-answer","text":"reply"}\n'
+        lines = inbox_read.new_lines(Path("unused"), 0, data, None)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("reply", lines[0][0])
+        self.assertTrue(lines[0][1])
+
     def test_watch_shows_the_info_the_lead_waits_on(self) -> None:
         # 11/15 15:52–16:49: the C3・P4 facts the lead waited on came as info, and its watch showed only ask and done.
         with tempfile.TemporaryDirectory() as root:
@@ -14508,6 +14515,18 @@ class StopCheckTests(unittest.TestCase):
         self.assertIn(f"ask {old[:8]}（infra-aws#526 を merge しますか？）→ ask {new[:8]}", decision["reason"])
         # The record went with the earlier call: an answer to another question in the same session names nothing.
         self.assertIsNone(decided(later, "toolu_b"))
+
+    def test_lead_board_only_blocks_questions_in_the_lead_workspace(self) -> None:
+        lead = Path.home() / "orca/workspaces/orca/triage-lead"
+        hook = {"tool_name": "AskUserQuestion", "cwd": str(lead / "src")}
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": ""}):
+            result = stopcheck.question_decision(hook, "unused", self.root)["hookSpecificOutput"]
+            self.assertEqual(result["permissionDecision"], "deny")
+            self.assertIn("triage-notify --kind ask --waits-on 三浦さん --questions", result["permissionDecisionReason"])
+            self.assertIsNone(stopcheck.question_decision(dict(hook, tool_name="Bash"), "unused", self.root))
+            self.assertIsNone(stopcheck.question_decision(dict(hook, cwd="/w/triage-lead"), "unused", self.root))
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": f"repo::{lead}"}):
+            self.assertIsNotNone(stopcheck.question_decision(dict(hook, cwd="/tmp"), "unused", self.root))
 
     def test_hourly_question_hook_requires_a_handoff_from_this_run(self) -> None:
         orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [

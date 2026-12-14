@@ -1370,12 +1370,17 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
 
 def new_lines(inbox: Path, start: int, data: bytes, me: str | None) -> list[tuple[str, bool]]:
     """A summary line per new ask and done, and per info this tab waits on (`waited_reasons`) with its reason,
-    each with whether it is an ask."""
+    each with whether it needs the short batching interval."""
     items = [item for item in map(entry, data.splitlines()) if item]
     waits_on = me and any(item.get("kind") == "info" for item in items)
     reasons = waited_reasons(items, last_reports(inbox, start), me) if waits_on else [None] * len(items)
-    return [(summary_line(item) + (f"  [{reason}]" if reason else ""), item.get("kind") == "ask")
-            for item, reason in zip(items, reasons) if item.get("kind") in WATCHED_KINDS or reason]
+    lines = []
+    for item, reason in zip(items, reasons):
+        answer = item.get("kind") == "info" and item.get("step") == "board-answer"
+        if item.get("kind") in WATCHED_KINDS or reason or answer:
+            line = summary_line(item) + (f"  [{reason}]" if reason else "")
+            lines.append((line, item.get("kind") == "ask" or answer))
+    return lines
 
 
 def batch_line(lines: list[str]) -> str:
@@ -1450,7 +1455,7 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> No
             complete = complete_end(data)
             tagged = new_lines(inbox, position, data[:complete], me) if complete else []
             lines = [line for line, _ in tagged]
-            urgent = urgent or any(ask for _, ask in tagged)
+            urgent = urgent or any(immediate for _, immediate in tagged)
             position += complete
             now = datetime.now().astimezone()
             claims = read_claims(claims_path())
