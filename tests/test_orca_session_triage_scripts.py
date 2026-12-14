@@ -13069,6 +13069,14 @@ class InboxReadTests(unittest.TestCase):
             with (patch("subprocess.run", side_effect=orca), patch.object(handoff, "HANDOFFS", root / "handoffs"),
                   patch.dict(os.environ, {"TRIAGE_HOURLY_STATE": str(state), "TRIAGE_INBOX": str(inbox),
                                           "TRIAGE_ASK_CLAIMS": str(root / "claims"), "CLAUDE_CONFIG_DIR": tmp})):
+                other = {"kind": "ask", "id": "ordinary", "worktree": "worker",
+                         "questions": [{"question": "通常の質問", "header": "選択", "options": []}]}
+                mixed = {**hook, "tool_input": {"questions": [*questions[:2], inbox_read.ask_user_question(other["questions"][0])]}}
+                write_jsonl(inbox, [*reviews, other])
+                denied = stopcheck.claim_call(mixed, root, {0: keys[:1], 1: keys[1:2], 2: ["ordinary:1"]},
+                                              [*reviews, other], "orca")
+                self.assertIsNotNone(denied)
+                self.assertFalse(inbox_read.read_claims(root / "claims"))
                 bindings = {n: [key] for n, key in enumerate(keys)}
                 self.assertIsNone(stopcheck.claim_call(hook, root, bindings, reviews, "orca"))
                 stopcheck.record_call_answers(hook, root, reviews, set(), set())

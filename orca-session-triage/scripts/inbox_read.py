@@ -998,7 +998,7 @@ class ClaimPermission:
 def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: str | None = None, *,
                       state_file: Path | None = None, orca: str | None = None,
                       claims: dict[str, Claim] | None = None, open_keys: frozenset[str] = frozenset(),
-                      take_over: bool = False,
+                      take_over: bool = False, reviews_only_call: bool = False,
                       now: datetime | None = None) -> dict[str, ClaimPermission]:
     import ask_state
     import handoff
@@ -1010,7 +1010,7 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
     gate = None
     hourly = triage_roles.load_roles().get("hourly")
     hourly_workspace = hourly.workspace if hourly else Path.home() / "orca/workspaces/orca/triage-hourly"
-    hourly_reviews = ask_state.same_workspace(by, str(hourly_workspace)) and all(
+    hourly_reviews = reviews_only_call and ask_state.same_workspace(by, str(hourly_workspace)) and all(
         backlog_confirmation(reports.get(key.partition(":")[0], {})) for key in keys)
     permissions = {}
     for key in keys:
