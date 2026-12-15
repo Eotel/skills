@@ -8,6 +8,25 @@ the user's instructions and, for a follow-up, the lane's latest output. The
 brief must identify the target, expected result, scope, and evidence of
 completion. A clear request can go straight to the ordinary brief.
 
+For a behavior change, specify the operation, expected result, environment,
+real or mock integration and required evidence before dispatch. In
+`spawn-lane --contract`, list the expected results in `acceptance_criteria`
+and the steps and artifacts in `required_evidence` (both arrays of strings).
+Include the same details in follow-ups via `send`. For the pilot, include the
+project verifier's plan from the release bound to the run.
+
+For a fix, require reproduction before edits and the same operation afterward.
+Even with one worker, the lead independently repeats the operation, compares
+the observed result with the expected one and checks the commit, contract
+revision, environment and artifact hashes. If replay is unavailable, record
+the reason as unverified. Keep these results separate from merge approval.
+
+Have the worker resolve reversible choices from issue decisions, ADRs, repository
+rules or prior answers and report the choice with its source. Ask when these
+leave a decision open or conflict. Keep required approvals for irreversible
+actions, external posts (each separately), policy, costs and permissions.
+Silence is not approval.
+
 If plausible interpretations differ on the target, result, or completion
 and would change the work, the lead must apply one of these skills before
 sending anything:
