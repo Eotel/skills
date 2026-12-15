@@ -77,7 +77,8 @@ def read_json(path: Path) -> object:
 
 VERDICT_CLASSES = ("waiting", "blocked", "in_progress", "done_unmerged", "finished")
 KEY_SUFFIX = re.compile(
-    r"([・、〜~])([0-9]{1,10})(?=[ \t　]*(?:$|[\r\n・、〜~。！？）】」)]|[をはがとのにもでへ]|[:：/／.,](?![0-9])))")
+    r"([・、〜~])([0-9]{1,10})(?:[〜~]([0-9]{1,10}))?"
+    r"(?=[ \t　]*(?:$|[\r\nをはがとのにもでへ_]|(?![〜~]|[:：/／.,][0-9])[^\w\s]))")
 BACKLOG_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-\d+(?![\w-])", re.ASCII)
 
 
@@ -1003,12 +1004,14 @@ def reported_keys(report: str, expected: list[str]) -> set[str]:
         offset = match.end()
         while part := KEY_SUFFIX.match(report, offset):
             offset = part.end()
-            if part[1] in "〜~":
+            if part[1] not in "〜~":
+                number = part[2]
+                found.add(f"{prefix}-{number}")
+            if part[1] in "〜~" or part[3]:
+                end = part[3] or part[2]
                 found.update(key for key in expected if key.startswith(prefix + "-")
-                             and int(number) <= int(key.split("-")[-1]) <= int(part[2]))
-            else:
-                found.add(f"{prefix}-{part[2]}")
-            number = part[2]
+                             and int(number) <= int(key.split("-")[-1]) <= int(end))
+                number = end
     return found
 
 

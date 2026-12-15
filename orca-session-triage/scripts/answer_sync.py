@@ -193,6 +193,39 @@ class MissingHandoffAnswers(ValueError):
         super().__init__("未回答のキー: " + ", ".join(self.keys))
 
 
+def explicit_decisions(given: Mapping[str, str | lead_decisions.Decision], required: Mapping[str, datetime | None],
+                       latest: Mapping[str, lead_decisions.Decision], auto_keys: set[str], reasked: set[str],
+                       when: str, sender: dict[str, str | None], is_delivery: bool) -> dict[str, lead_decisions.Decision]:
+    reusable = {key: latest[key] for key, since in required.items()
+                if since and key in latest and key not in auto_keys and datetime.fromisoformat(latest[key].decided_at) > since}
+    selected = {}
+    for key, value in given.items():
+        previous = latest.get(key)
+        if isinstance(value, lead_decisions.Decision):
+            if previous:
+                at, prior = datetime.fromisoformat(value.decided_at), datetime.fromisoformat(previous.decided_at)
+                if at < prior:
+                    raise ValueError(f"{key} has a newer lead decision")
+                if (at == prior and key not in auto_keys and value.answer == previous.answer
+                        and value.removal == previous.removal and value.value == previous.value):
+                    value = previous
+            selected[key] = value
+            continue
+        if (previous and key not in auto_keys and key not in reasked and previous.answer == value
+                and (key not in required or key in reusable)):
+            selected[key] = previous
+            continue
+        text = hourly_state.stamped_answer(value, when) if not is_delivery or hourly_state.ANSWERED_AT in value else value
+        selected[key] = lead_decisions.Decision(uuid.uuid4().hex, key, text, when, sender=sender)
+    for key in sorted(reusable.keys() - selected.keys()):
+        selected[key] = reusable[key]
+        at_jst = datetime.fromisoformat(reusable[key].decided_at).astimezone(hourly_state.JST)
+        print(f"記録済み: {key}（{at_jst:%H:%M}）", file=sys.stderr)
+    if missing := required.keys() - selected.keys():
+        raise MissingHandoffAnswers(missing)
+    return selected
+
+
 def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
            decisions: Mapping[str, str | lead_decisions.Decision] | None = None, state_file: Path | None = None,
            decisions_file: Path | None = None, handed_off_file: Path | None = None,
@@ -279,28 +312,6 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                     return {"questions": [], "decisions": [], "at": when}
             latest = lead_decisions.latest(lead_decisions.records(decisions_file))
             required = handoff.since if handoff else {}
-            expired = {key for key, since in required.items() if since and key in latest
-                       and datetime.fromisoformat(latest[key].decided_at) <= since}
-            if required:
-                expired.update(key for question in ask_state.active(data)
-                               for key in ask_state.active_keys(question, bound)
-                               if key in required and key in latest and not ask_state.answer_follows_question(
-                                   latest[key], question["at"]))
-            explicit = {}
-            supplied = {}
-            for key, value in (decisions or {}).items():
-                previous = latest.get(key)
-                if isinstance(value, lead_decisions.Decision):
-                    if previous and datetime.fromisoformat(value.decided_at) < datetime.fromisoformat(previous.decided_at):
-                        raise ValueError(f"{key} has a newer lead decision")
-                    supplied[key] = value
-                    explicit[key] = value.answer
-                    continue
-                text = value
-                checked_at = previous.decided_at if previous and previous.answer == text and key not in expired else when
-                explicit[key] = (hourly_state.stamped_answer(text, checked_at)
-                                 if not is_delivery or hourly_state.ANSWERED_AT in text else text)
-            keys = dict(explicit)
             handed_keys = {item.decision for item in handoffs}
             known = set(handed_keys)
             known.update(latest)
@@ -308,40 +319,31 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                          for key in [item.get("decision") or "", *(item.get("covers") or [])])
             refs_by_key = {key: (ask_state.handoff_target(key, bound[key].ask_id if key in bound else None, entries, questions)
                                  if key in handed_keys else ask_state.reference(key, entries)) for key in known}
-            answers_by_key = {key: answer_text(answer_parts(ref, records, entries)) for key, ref in refs_by_key.items()
-                              if ref and ask_state.covered(ref, list(records), entries)}
-            for key, text in answers_by_key.items():
-                if (ref := refs_by_key[key]) and any(ask_state.overlaps(ref, given) for given in touched):
-                    keys.setdefault(key, text)
             deliveries = [entry for history in histories.values() for entry in history]
-            auto_keys = {key for key in keys.keys() | required.keys() if key in latest
-                         and automatic(latest[key], refs_by_key.get(key), deliveries)}
-            missing = required.keys() - explicit.keys()
-            for key in sorted(missing):
-                if not required[key] or key not in latest or key in expired or key in auto_keys:
+            auto_keys = {key for key in known if key in latest and automatic(latest[key], refs_by_key.get(key), deliveries)}
+            reasked = {key for question in ask_state.active(data) for key in ask_state.active_keys(question, bound)
+                       if key in required and key in latest
+                       and not ask_state.answer_follows_question(latest[key], question["at"])} if required else set()
+            recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
+            selected = explicit_decisions(decisions or {}, required, latest, auto_keys, reasked, when, recorded_sender, is_delivery)
+            answers_by_key = {}
+            for key, ref in refs_by_key.items():
+                if not ref or not ask_state.covered(ref, list(records), entries):
                     continue
-                supplied[key] = latest[key]
-                keys[key] = latest[key].answer
-                at_jst = datetime.fromisoformat(latest[key].decided_at).astimezone(hourly_state.JST)
-                print(f"記録済み: {key}（{at_jst:%H:%M}）", file=sys.stderr)
-                missing.remove(key)
-            if missing:
-                raise MissingHandoffAnswers(missing)
-            for key in required.keys() & explicit.keys():
+                parts = answer_parts(ref, records, entries)
+                recorded_at = when if is_delivery else max((part["ts"] for part in parts if part.get("ts")),
+                                                            key=datetime.fromisoformat, default=when)
+                answers_by_key[key] = lead_decisions.Decision(uuid.uuid4().hex, key, answer_text(parts), recorded_at,
+                                                             from_ask=True, sender=recorded_sender)
+                if any(ask_state.overlaps(ref, given) for given in touched):
+                    selected.setdefault(key, answers_by_key[key])
+            for key, decision in selected.items():
                 previous = latest.get(key)
-                if (previous and key not in expired and key not in auto_keys and previous.answer == explicit[key]
-                        and (key not in supplied or (previous.removal == supplied[key].removal
-                                                    and previous.value == supplied[key].value))):
-                    supplied[key] = previous
-            decision_times = {key: value.decided_at for key, value in supplied.items()}
-            decision_times.update({key: when for key in explicit.keys() - supplied.keys()})
-            for key, text in keys.items():
-                if key not in latest:
-                    continue
-                if latest[key].answer != text and datetime.fromisoformat(latest[key].decided_at) > datetime.fromisoformat(when):
+                if (previous and previous.answer != decision.answer
+                        and datetime.fromisoformat(previous.decided_at) > datetime.fromisoformat(decision.decided_at)):
                     raise ValueError(f"{key} has a newer lead decision; the delivered answer was not replayed over it")
-                if key not in explicit and key not in auto_keys:
-                    keys[key] = latest[key].answer
+                if previous and decision.from_ask and (key not in auto_keys or previous.answer == decision.answer):
+                    selected[key] = previous
             changed = []
             for key, item in data["questions"].items():
                 if item.get("withdrawn_at"):
@@ -349,7 +351,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 refs = ask_state.references(item, entries, bindings=bound)
                 matched = any(ask_state.overlaps(ref, given) for ref in refs for given in touched)
                 covered = matched and all(ask_state.covered(ref, list(records), entries) for ref in refs)
-                bindings = item.get("covers") or ([item["decision"]] if item.get("decision") in keys else [])
+                bindings = item.get("covers") or ([item["decision"]] if item.get("decision") in selected else [])
                 if any(not ask_state.same_bound_ask(item, bound.get(value), value)
                        or (target := refs_by_key.get(value)) and not any(ask_state.overlaps(target, ref) for ref in refs)
                        for value in bindings):
@@ -365,27 +367,26 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 answered_at = when
                 prechecked = bool(refs) and (is_delivery or bool(bindings))
                 if bindings:
-                    if any(value in supplied and not ask_state.answer_follows_question(supplied[value], item["asked_at"])
-                           for value in bindings):
-                        continue
-                    if required and all(value in decision_times for value in bindings):
-                        answered_at = max((decision_times[value] for value in bindings), key=datetime.fromisoformat)
-                        prechecked = True
                     extra_refs = [ref for ref in refs if not any(ask_state.includes(target, ref) for value in bindings
                                                                  if (target := refs_by_key.get(value)))]
                     if not all(ask_state.covered(ref, list(records), entries) for ref in extra_refs):
                         continue
-                    available = {value: latest[value].answer for value in bindings if value in latest
-                                 and not (value in handed_keys and latest[value].from_ask)
-                                 and (datetime.fromisoformat(latest[value].decided_at)
-                                      >= datetime.fromisoformat(item["asked_at"]))}
+                    available = {value: latest[value] for value in bindings if value in latest
+                                 and not (value in handed_keys and value in auto_keys)
+                                 and datetime.fromisoformat(latest[value].decided_at) >= datetime.fromisoformat(item["asked_at"])}
                     available.update({value: answers_by_key[value] for value in bindings if value in answers_by_key
                                       and value not in available and value in handed_keys})
-                    available.update(keys)
+                    available.update(selected)
                     if not all(value in available for value in bindings) or not (
-                            matched or any(value in keys for value in bindings)):
+                            matched or any(value in selected for value in bindings)):
                         continue
-                    parts = list(dict.fromkeys([*(available[value] for value in bindings),
+                    chosen = [available[value] for value in bindings]
+                    if required:
+                        if not all(ask_state.answer_follows_question(decision, item["asked_at"]) for decision in chosen):
+                            continue
+                        answered_at = max((decision.decided_at for decision in chosen), key=datetime.fromisoformat)
+                        prechecked = True
+                    parts = list(dict.fromkeys([*(decision.answer for decision in chosen),
                                                *(answer_text(answer_parts(ref, records, entries)) for ref in extra_refs)]))
                 elif covered:
                     parts = list(dict.fromkeys(answer_text(answer_parts(ref, records, entries)) for ref in refs))
@@ -398,30 +399,18 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 changed.append(hourly_state.record_answer(data, hourly_state.Answering(id=key, answer=text, answered_at=answered_at),
                                                           prechecked=prechecked,
                                                           delivered_after_post=after_post, entries=entries if is_delivery else None))
-            recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
-            new = []
-            for key, text in keys.items():
-                previous = latest.get(key)
-                if entry := supplied.get(key):
-                    if (not previous or key in auto_keys or key in expired and previous.decided_at != entry.decided_at
-                            or previous.answer != text
-                            or previous.removal != entry.removal or previous.value != entry.value):
-                        new.append(entry)
-                elif (not previous or (key in explicit and (previous.answer != text or key in auto_keys or key in expired))
-                      or (key in auto_keys and previous.answer != text)):
-                    new.append(lead_decisions.Decision(id=uuid.uuid4().hex, decision=key, answer=text, decided_at=when,
-                                                       from_ask=key not in explicit, sender=recorded_sender))
+            new = [decision for key, decision in selected.items() if decision != latest.get(key)]
             if new:
                 append_decisions(*new)
             if changed:
                 hourly_state.save(state_file, data)
             for key, (text, source_at) in new_delivery.items():
                 related = handoff.by_ask.get(key.partition(":")[0], []) if handoff else []
-                marked_at = max((decision_times[value] for value in related), key=datetime.fromisoformat, default=when)
+                marked_at = max((selected[value].decided_at for value in related), key=datetime.fromisoformat, default=when)
                 existing = last_mark.get(key)
                 if existing and existing.get("note", "") == text and (not related or existing.get("ts") == marked_at):
                     continue
                 inbox_read.record_answers(log, [key], how, text, at=marked_at, sender=recorded_sender, answer_at=source_at,
                                           sent_text=answer if answer != text else None,
                                           hold_id=hold_id, hold_due_at=hold_due_at)
-    return {"questions": [item["id"] for item in changed], "decisions": list(keys), "at": when}
+    return {"questions": [item["id"] for item in changed], "decisions": list(selected), "at": when}
