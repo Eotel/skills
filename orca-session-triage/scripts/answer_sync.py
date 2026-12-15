@@ -205,7 +205,7 @@ def replayed_file_keys(handoff: HandoffKeys, ids: list[str], given: Mapping[str,
         if not matches:
             continue
         since = handoff.since[key]
-        if since and matches[-1] == history[key][-1] and datetime.fromisoformat(matches[-1].decided_at) > since:
+        if not marks and since and matches[-1] == history[key][-1] and datetime.fromisoformat(matches[-1].decided_at) > since:
             replayed.add(key)
             continue
         matched_ids = {item.id for item in matches}
@@ -356,6 +356,9 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             replayed = replayed_file_keys(handoff, ids, decisions or {}, decision_history, marks) if handoff else set()
             selected = explicit_decisions(decisions or {}, required, latest, auto_keys, reasked, replayed,
                                           when, recorded_sender, is_delivery)
+            if (decisions and decisions.keys() <= replayed and all(
+                    key in marks and marks[key][-1].get("note", "") == answer for key in ids)):
+                return {"questions": [], "decisions": [], "at": when}
             answers_by_key = {}
             for key, ref in refs_by_key.items():
                 if not ref or not ask_state.covered(ref, list(records), entries):

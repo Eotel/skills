@@ -1437,6 +1437,13 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(json.loads(self.log.read_text())["answer"], "18:03 残す")
         self.assertEqual(json.loads(self.answers.read_text())["id"], self.ASK)
 
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:], "--decision", f"{key}=保留")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.log.read_bytes(), self.answers.read_bytes()
+        replay = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
+
     def test_an_untimed_replay_keeps_a_correction_even_when_another_key_determines_the_mark_time(self) -> None:
         key, second = "keep:/w/a", "keep:/w/b"
         args = self.handoff_args(key, second)

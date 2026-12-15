@@ -165,7 +165,9 @@ explicit decisions recorded after the handoff. Supply the remaining keys with
 `scripts/lead_decisions.py record-many`. If any are missing, the command prints
 a template path and retry commands without recording answers.
 Replaying a file without timestamps for the same handoff preserves later corrections.
-To change an answer, use `--decision KEY=ANSWER` or provide a new `decided_at` in the file.
+If a related hourly question already has an answer, correct it first with
+`scripts/hourly_state.py answered` and `--replace-reason-file`. Then update the handoff
+with `scripts/inbox_read.py answered` using `--decision KEY=ANSWER` or a new `decided_at` in the file.
 
 For a decision from before delivery provenance was recorded, a matching `send --ask` entry
 with the same answer and timestamp identifies an automatic decision. If the logs do not establish
