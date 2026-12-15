@@ -14629,7 +14629,8 @@ class StopCheckTests(unittest.TestCase):
               patch.object(stopcheck.lead_decisions, "DEFAULT_LOG", log)):
             for report in ("DEMO-1・2", "DEMO-1〜3", "DEMO-1、2を確認しました。", "DEMO-1、2 は返信済みです。",
                            "**DEMO-1・2** は返信済み", "`DEMO-1〜3` は返信済み", "DEMO-1、2（返信待ち）",
-                           "| DEMO-1・2 | 対応中 |", "DEMO-1、2〜3"):
+                           "| DEMO-1・2 | 対応中 |", "DEMO-1、2〜3", "DEMO-1・2 → 返信待ち",
+                           "DEMO-1・2 ※確認待ち"):
                 with self.subTest(report=report):
                     self.assertIsNone(stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca))
             for report in ("DEMO-1・20", "DEMO-1、2件の取込を確認中", "DEMO-1、2 件を確認中", "DEMO-1、2月末",
