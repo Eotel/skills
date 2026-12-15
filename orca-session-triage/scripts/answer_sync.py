@@ -193,28 +193,47 @@ class MissingHandoffAnswers(ValueError):
         super().__init__("未回答のキー: " + ", ".join(self.keys))
 
 
-def replayed_file_keys(handoff: HandoffKeys, ids: list[str], given: Mapping[str, str | lead_decisions.Decision],
-                       history: dict[str, list[lead_decisions.Decision]], marks: dict[str, list[dict]]) -> set[str]:
+def matches_input(item: lead_decisions.Decision, value: str | lead_decisions.Decision) -> bool:
+    if item.from_ask:
+        return False
+    if isinstance(value, str):
+        return item.answer == lead_decisions.stamped(value, item.decided_at)
+    if item.removal != value.removal or item.value != value.value:
+        return False
+    if value.untimed_answer is None:
+        return item.decided_at == value.decided_at and item.answer == value.answer
+    return item.answer == lead_decisions.stamped(value.untimed_answer, item.decided_at)
+
+
+def file_replay(handoff: HandoffKeys, ids: list[str], given: Mapping[str, str | lead_decisions.Decision],
+                history: dict[str, list[lead_decisions.Decision]], marks: dict[str, list[dict]],
+                note: str) -> tuple[set[str], bool]:
+    untimed = {key for key, value in given.items() if isinstance(value, lead_decisions.Decision)
+               and value.untimed_answer is not None}
+    if not untimed:
+        return set(), False
+    matches = {key: [item for item in history.get(key, []) if matches_input(item, value)]
+               for key, value in given.items()}
+
+    def recorded(mark: dict, key: str) -> bool:
+        if "decision_ids" in mark:
+            return any(item.id == mark["decision_ids"].get(key) for item in matches[key])
+        return any(item.decided_at == mark.get("ts") for item in matches[key])
+
+    keys = {ident: set(handoff.by_ask.get(ident.partition(":")[0], [])) & given.keys() for ident in ids}
     replayed = set()
-    for key, value in given.items():
-        if not isinstance(value, lead_decisions.Decision) or value.untimed_answer is None:
-            continue
-        matches = [item for item in history.get(key, []) if not item.from_ask
-                   and item.removal == value.removal and item.value == value.value
-                   and item.answer == lead_decisions.stamped(value.untimed_answer, item.decided_at)]
-        if not matches:
-            continue
+    for key in untimed:
+        targets = [ident for ident in ids if key in keys[ident]]
         since = handoff.since[key]
-        if not marks and since and matches[-1] == history[key][-1] and datetime.fromisoformat(matches[-1].decided_at) > since:
+        if (not marks and since and matches[key] and matches[key][-1] == history[key][-1]
+                and datetime.fromisoformat(matches[key][-1].decided_at) > since):
             replayed.add(key)
-            continue
-        matched_ids = {item.id for item in matches}
-        matched_times = {item.decided_at for item in matches}
-        targets = [ident for ident in ids if key in handoff.by_ask.get(ident.partition(":")[0], [])]
-        if targets and all(any(mark["decision_ids"].get(key) in matched_ids if "decision_ids" in mark
-                               else mark.get("ts") in matched_times for mark in marks.get(ident, [])) for ident in targets):
+        elif targets and all(any(recorded(mark, key) for mark in marks.get(ident, [])) for ident in targets):
             replayed.add(key)
-    return replayed
+    repeated = given.keys() <= handoff.since.keys() and all(
+        keys[ident] and any(mark.get("note", "") == note and all(recorded(mark, key) for key in keys[ident])
+                            for mark in marks.get(ident, [])) for ident in ids)
+    return replayed, repeated
 
 
 def explicit_decisions(given: Mapping[str, str | lead_decisions.Decision], required: Mapping[str, datetime | None],
@@ -353,11 +372,11 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                        if key in required and key in latest
                        and not ask_state.answer_follows_question(latest[key], question["at"])} if required else set()
             recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
-            replayed = replayed_file_keys(handoff, ids, decisions or {}, decision_history, marks) if handoff else set()
+            replayed, repeated = (file_replay(handoff, ids, decisions or {}, decision_history, marks, answer)
+                                  if handoff else (set(), False))
             selected = explicit_decisions(decisions or {}, required, latest, auto_keys, reasked, replayed,
                                           when, recorded_sender, is_delivery)
-            if (decisions and decisions.keys() <= replayed and all(
-                    key in marks and marks[key][-1].get("note", "") == answer for key in ids)):
+            if repeated:
                 return {"questions": [], "decisions": [], "at": when}
             answers_by_key = {}
             for key, ref in refs_by_key.items():

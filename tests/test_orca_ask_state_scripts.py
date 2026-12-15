@@ -1444,6 +1444,25 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
 
+    def test_retry_command_with_inline_and_file_answers_preserves_each_handoff(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        refused = self.run_tool("inbox_read.py", *args, "--decision", f"{second}=継続", "--note", "初回")
+        retry = shlex.split(refused.stderr.splitlines()[-1])
+        self.write_lines(Path(retry[-1]), [{"decision": first, "answer": "残す"}])
+        original = json.loads(self.inbox.read_text())
+        later = "b1234567-1234-4567-8888-123456789abc"
+        for command in [retry[2:], [*args, "--decision", f"{first}=調査", "--note", "訂正"]]:
+            result = self.run_tool("inbox_read.py", *command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.write_lines(self.inbox, [original, {**original, "id": later, "text": first, "ts": "2026-11-14T09:04:00Z"}])
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:], "--decision", f"{first}=保留")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.log.read_bytes(), self.answers.read_bytes()
+        replay = self.run_tool("inbox_read.py", *retry[2:])
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
+
     def test_an_untimed_replay_keeps_a_correction_even_when_another_key_determines_the_mark_time(self) -> None:
         key, second = "keep:/w/a", "keep:/w/b"
         args = self.handoff_args(key, second)
