@@ -124,14 +124,13 @@ def local_time(epoch_ms: object) -> str:
 
 def run_of(record: dict[str, Any], home: Path, sessions: dict[str, triage_providers.Session] | None = None, *,
            resolve_transcript: bool = True) -> Run:
-    said = ((record.get("precheckResult") or {}).get("stdout") or "").strip()
     sessions = sessions or {}
     session = (triage_providers.scheduled_session(record, home, sessions.get(record.get("terminalPaneKey") or ""),
                                                   tuple(item.path for item in sessions.values()))
                if resolve_transcript else None)
     return Run(scheduled=local_time(record.get("scheduledFor")), status=str(record.get("status") or ""),
                started=local_time(record.get("startedAt")),
-               precheck=said.splitlines()[0] if record.get("status") == "skipped_precheck" and said else "",
+               precheck=hourly_runtime.precheck_reason(record),
                pane=record.get("terminalPaneKey") or "", transcript=str(session.path) if session else "",
                provider=session.provider.agent_id if session else (record.get("usage") or {}).get("provider"))
 
@@ -197,8 +196,8 @@ def set_prompt(orca: str, workspace: str, path: Path) -> int:
     return 0
 
 
-def automation_command(orca: str, workspace: str) -> list[str]:
-    automation = hourly_runtime.triage_automation(orca, workspace)
+def automation_command(orca: str, workspace: str, automation: dict[str, Any] | None = None) -> list[str]:
+    automation = automation or hourly_runtime.triage_automation(orca, workspace)
     role = triage_roles.role_for("hourly", workspace)
     current = str(automation.get("agentId") or "claude")
     provider = triage_providers.adapter((role.agent_id if role else None) or current)
@@ -281,6 +280,18 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         print(f"hourly runs: could not read Orca's automation runs: {error}", file=sys.stderr)
         return 1
+    if any(record.get("status") == "skipped_precheck" and
+           not hourly_runtime.TURN_WORKING.fullmatch(hourly_runtime.precheck_reason(record)) for record in records):
+        try:
+            automation = hourly_runtime.triage_automation(args.orca, args.workspace)
+            saved = (automation.get("precheck") or {}).get("command")
+            command = automation_command(args.orca, args.workspace, automation)
+            expected = command[command.index("--precheck") + 1]
+            if saved != expected:
+                repair = [args.orca, "automations", "edit", automation["id"], "--precheck", expected]
+                print(f"事前検査の登録内容が異なります。登録済み {saved}\n修正コマンド {shlex.join(repair)}", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+            print(f"事前検査の登録内容を取得できませんでした。{error}", file=sys.stderr)
     sessions = triage_providers.agent_sessions(Path(args.workspace).resolve())
     runs = []
     conversations = []

@@ -171,7 +171,7 @@ def inbox_around(inbox: Path, since: int) -> tuple[list[dict], list[dict], int]:
 def report_head(item: dict) -> str:
     worktree = str(item.get("worktree") or "-")
     where = f"{item['repo']}/{worktree}" if item.get("repo") else worktree
-    return f"- {item.get('ts') or '-'} {item.get('kind') or '-'} {where} id={item.get('id') or '-'}"
+    return f"- {scan_sessions.jst_timestamp(item.get('ts')) or '-'} {item.get('kind') or '-'} {where} id={item.get('id') or '-'}"
 
 
 def excerpt(text: object) -> str:
@@ -222,7 +222,7 @@ def overtaken(body: str, before: list[dict], after: list[dict], sender: inbox_re
             own = (record["id"] in own_deliveries or ask in own_deliveries) if lane_answer else (
                 bool(inbox_read.same_answer_session(record.get("sender"), source)
                      and record.get("how") in answer_evidence.DELIVERED))
-            found.append(Reason(str(record["id"]), f"- answered {record['id']} at {record.get('ts') or '-'} "
+            found.append(Reason(str(record["id"]), f"- answered {record['id']} at {scan_sessions.jst_timestamp(record.get('ts')) or '-'} "
                                 f"({record.get('how') or '-'})" + ("（この回の送信）" if own else "")
                                 + f"  {excerpt(record.get('note'))}", own, report[1] if report else None))
     return found
@@ -263,7 +263,7 @@ def handed_work(board: list[dict], reports: list[dict], lead: str, since: dateti
     lanes = timeline.Names({**timeline.recorded_names(reports, board), **dict.fromkeys(handles, name)})
     window = timeline.Window(since or datetime.min.replace(tzinfo=timezone.utc), None)
     targets = removal_targets(keys)
-    return [Reason(event.ref, f"- {event.at:%m/%d %H:%M:%S} {event.kind} {event.lane} → {event.to} id={event.ref}  "
+    return [Reason(event.ref, f"- {event.at.astimezone(scan_sessions.JST):%m/%d %H:%M:%S} {event.kind} {event.lane} → {event.to} id={event.ref}  "
                               f"{excerpt(event.text)}")
             for event in timeline.board_events(board, window, lanes)
             if event.kind in (timeline.SENT, timeline.STARTED) and event.lane == name and event.to
@@ -280,11 +280,11 @@ class LeadGate:
     stopped_watch: str | None = None
     unseen_sources: frozenset[str] = frozenset()
 
-    def recent_send(self, targets: set[str]) -> str | None:
+    def recent_send(self, targets: set[str], *, after: datetime | None = None) -> str | None:
         wanted = targets | {Path(target).name for target in targets}
         for at, event, names in self.sends:
-            if names & wanted:
-                return f"{at.isoformat()} 指揮 → {event['to']}: {excerpt(event.get('text'))}"
+            if names & wanted and (after is None or at >= after):
+                return f"{at.astimezone(scan_sessions.JST).isoformat()} 指揮 → {event['to']}: {excerpt(event.get('text'))}"
         return None
 
 
@@ -432,7 +432,7 @@ def lead_unseen_asks(projects: Path, worktree: str, orca: str | None = None) -> 
 
 def unseen_lines(asks: list[dict]) -> str:
     return (f"\n指揮が未読の ask {len(asks)} 件（会話記録に ID が無い）:" if asks else "") + "".join(
-        f"\n- {item['id'][:8]} {item['ts'] or '-'} {item['source']} {hourly_state.headline(item['text'])}"
+        f"\n- {item['id'][:8]} {scan_sessions.jst_timestamp(item['ts']) or '-'} {item['source']} {hourly_state.headline(item['text'])}"
         for item in asks)
 
 
@@ -446,7 +446,7 @@ def lead_state(projects: Path, worktree: str, orca: str | None = None) -> str:
             pending = cast(list[dict], details["pending_questions"])
             said = " ".join((final.get("text") or "").split())
             return (f"指揮の今（{Path(worktree).name}）: 未回答の質問 {sum(len(call['questions']) for call in pending)} 件。"
-                    + (f"最後の発言 {final['at']}: {said[:200]}" if said else "最後の発言なし")
+                    + (f"最後の発言 {scan_sessions.jst_timestamp(final['at']) or '-'}: {said[:200]}" if said else "最後の発言なし")
                     + unseen_lines(cast(list[dict], details["unseen_asks"])))
     claude = lead_claude(projects, worktree)
     name = Path(worktree).name
@@ -456,12 +456,12 @@ def lead_state(projects: Path, worktree: str, orca: str | None = None) -> str:
     transcript = Path(claude["transcript"])
     queued = queued_instructions(transcript)
     if said:
-        latest = f"最後の発言 {claude.get('final_at') or '-'}: {said[:200]}" + ("…" if len(said) > 200 else "")
+        latest = f"最後の発言 {scan_sessions.jst_timestamp(claude.get('final_at')) or '-'}: {said[:200]}" + ("…" if len(said) > 200 else "")
     else:
         now = datetime.now(timezone.utc)
         questions = transcript_questions(scan_sessions.load_jsonl(transcript))
         latest = "最後の発言なし" + "".join(
-            f"\n未回答の質問（{call.get('asked_at') or '-'}"
+            f"\n未回答の質問（{scan_sessions.jst_timestamp(call.get('asked_at')) or '-'}"
             + (f"、{max(0, int((now - at).total_seconds() // 60))} 分経過"
                if (at := scan_sessions.parse_time(call.get("asked_at"))) else "")
             + "）: " + "・".join(str(question.get("header") or question.get("question") or "-")
@@ -469,7 +469,7 @@ def lead_state(projects: Path, worktree: str, orca: str | None = None) -> str:
             for call in questions)
     return (f"指揮の今（{name}）: 未回答の質問 {len(claude['pending_questions'])} 件。"
             + latest
-            + "".join(f"\n未配信の指示（{item['enqueued_at'] or '-'}、{item['minutes']} 分経過）: {item['text']}"
+            + "".join(f"\n未配信の指示（{scan_sessions.jst_timestamp(item['enqueued_at']) or '-'}、{item['minutes']} 分経過）: {item['text']}"
                       for item in queued if not item.get("handled_at"))
             + unseen_lines(unseen_asks(lead_transcripts(projects, worktree, claude), scan_sessions.parse_time(
                 last_said(scan_sessions.load_jsonl(transcript))["at"]))))
@@ -685,6 +685,21 @@ def input_lead(provider: triage_providers.Provider, row: dict, worktree: str,
             "api_error": scan_sessions.summarize_rollout(current)[1].get("api_error") if current else None}, events
 
 
+def lead_times_in_jst(details: dict[str, object]) -> dict[str, object]:
+    rows = [cast(dict, details[key]) for key in ("final", "watch")]
+    for key in ("agents", "user_messages", "pending_questions", "answered", "rejected",
+                "unseen_asks", "queued_input", "matches"):
+        rows.extend(cast(list[dict], details.get(key, [])))
+    for call in cast(list[dict], details["pending_questions"]):
+        rows.extend(call["questions"])
+    for row in rows:
+        for field in ("at", "ts", "state_started_at", "stopped_at", "last_exit_at", "asked_at",
+                      "answered_at", "closed_at", "enqueued_at", "handled_at", "answered_elsewhere"):
+            if stamp := row.get(field):
+                row[field] = scan_sessions.jst_timestamp(stamp)
+    return details
+
+
 def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
                  state: dict | None = None, grep: str | None = None, since: datetime | None = None,
                  terminals_only: bool = False) -> dict[str, object]:
@@ -725,7 +740,7 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
         if grep is not None:
             result["matches"] = [event for event in events if grep.casefold() in event["text"].casefold()
                                  and (since is None or (at := scan_sessions.parse_time(event["at"])) is not None and at >= since)]
-        return result
+        return lead_times_in_jst(result)
     claude = lead_claude(projects, worktree)
     resumed = scan_sessions.resumed_after_error({"claude": claude, "codex": []},
                                                scan_sessions.agent_screens(terminals, screens, None, "claude"))
@@ -766,7 +781,7 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
         result["matches"] = [event for event in events if grep.casefold() in event["text"].casefold()
                              and (since is None or (at := scan_sessions.parse_time(event["at"])) is not None
                                   and at >= since)]
-    return result
+    return lead_times_in_jst(result)
 
 
 WATCH_ALERT_AFTER = timedelta(minutes=30)
@@ -971,7 +986,7 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
             print(f"handoff: 未送信。引き継ぎの鍵を記録できません: {error}", file=sys.stderr)
             return 1
     deliver(args.kind, written, appendix)
-    sent = datetime.now(timezone.utc)
+    sent = datetime.now(scan_sessions.JST)
     text = f"{written.strip()}\n\n{appendix}"
     try:
         # triage-notify records the text stripped with the appendix after it, under this workspace's name and

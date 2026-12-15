@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -343,6 +344,15 @@ echo '{"automations":[{"workspaceId":"repo::/w/hourly","id":"a1","prompt":"/orca
         self.claims.unlink()
         first_claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
         self.assertEqual(first_claim.returncode, 0, first_claim.stderr)
+        self.assertEqual(json.loads(first_claim.stdout.splitlines()[-1])["questions"], second["questions"])
+        args = ["questions", "--id", self.ASK[:8]]
+        own = json.loads(self.run_tool("inbox_read.py", *args, "--by", "lead").stdout)
+        self.assertEqual(own["questions"], second["questions"])
+        self.assertEqual([item["claimed_by_self"] for item in own["items"]], [True, True])
+        for flags in ([], ["--by", "another"]):
+            other = json.loads(self.run_tool("inbox_read.py", *args, *flags).stdout)
+            self.assertEqual(other["questions"], [])
+            self.assertEqual([item["id"] for item in other["claimed"]], [f"{self.ASK}:1", f"{self.ASK}:2"])
         self.run_tool("inbox_read.py", "claim", f"{self.ASK}:2", "--by", "/w/another")
         self.assertEqual(self.claimed(), [(self.ASK, "/w/lead")])
         self.claims.unlink()
@@ -1284,20 +1294,64 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(json.loads(self.log.read_text())["answer"], "待つ")
 
     def test_keyed_handoff_requires_each_answer_and_writes_nothing_on_missing_key(self) -> None:
+        self.env["TMPDIR"] = str(self.root)
         text = "merge:repo#1\nkeep:/w/a\n—— 送る直前に道具が足した事実 ——"
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text}])
         self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in ("merge:repo#1", "keep:/w/a")])
         args = ["answered", self.ASK, "--note", "別のタブで答えた", "--state-file", str(self.state),
                 "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
                 "--handoffs-dir", str(self.root / "handoffs")]
-        refused = self.run_tool("inbox_read.py", *args, "--decision", "merge:repo#1=merge する")
+        first = self.root / "first.jsonl"
+        self.write_lines(first, [{"decision": "merge:repo#1", "answer": "merge する"}])
+        refused = self.run_tool("inbox_read.py", *args, "--decision-file", str(first))
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("keep:/w/a", refused.stderr)
         self.assertFalse(self.answers.exists())
-        result = self.run_tool("inbox_read.py", *args, "--decision", "merge:repo#1=merge する",
-                               "--decision", "keep:/w/a=残す")
+        self.assertFalse(self.log.exists())
+        retry = shlex.split(next(line for line in refused.stderr.splitlines() if "--decision-file" in line))
+        self.write_lines(Path(retry[-1]), [{"decision": "keep:/w/a", "answer": "残す"}])
+        result = self.run_tool("inbox_read.py", *retry[2:])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([item["answer"] for item in map(json.loads, self.log.read_text().splitlines())], ["merge する", "残す"])
+
+    def test_handoff_retry_only_needs_unanswered_keys_and_preserves_the_decision_record(self) -> None:
+        self.env["TMPDIR"] = str(self.root)
+        first, second = "keep:/w/a", "remove:/w/b"
+        text = f"{first}\n{second}\n—— 送る直前に道具が足した事実 ——"
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text, "ts": self.AT}])
+        self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in (first, second)])
+        self.write_lines(self.log, [
+            {"id": "a", "decision": first, "answer": "残す", "decided_at": "2026-11-14T09:03:00Z"},
+            {"id": "b", "decision": second, "answer": "保留", "decided_at": "2026-11-14T09:00:00Z"}])
+        args = ["answered", self.ASK, "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
+                "--state-file", str(self.state), "--handoffs-dir", str(self.root / "handoffs")]
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"記録済み: {first}（18:03）", refused.stderr)
+        template = Path(shlex.split(next(line for line in refused.stderr.splitlines() if "record-many --file" in line))[-1])
+        self.assertEqual(json.loads(template.read_text()), {"decision": second, "answer": ""})
+        self.assertFalse(self.answers.exists())
+        answer = {"decision": second, "answer": "削除を許可", "decided_at": "2026-11-14T09:04:00Z", "approve": True}
+        before = self.log.read_bytes()
+        for invalid in ([answer, answer], [answer, {"decision": first, "answer": ""}],
+                        [{**answer, "decided_at": self.AT}]):
+            self.write_lines(template, invalid)
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(template))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.log.read_bytes(), before)
+            self.assertFalse(self.answers.exists())
+        self.write_lines(template, [answer])
+        result = self.run_tool("inbox_read.py", *args, "--decision-file", str(template))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.answers.read_text())["id"], self.ASK)
+        saved = self.log.read_bytes()
+        first_row, old, latest = map(json.loads, saved.splitlines())
+        self.assertEqual((first_row["id"], old["id"]), ("a", "b"))
+        self.assertTrue(latest["removal"]["approve"])
+        self.assertEqual(latest["decided_at"], "2026-11-14T09:04:00+00:00")
+        retry = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.log.read_bytes(), saved)
 
     def test_saved_handoff_decisions_override_incidental_keys_and_its_note_does_not_become_the_answer(self) -> None:
         text = "残す判断を伺う\n—— 送る直前に道具が足した事実 ——\n報告: merge:repo#1 は回答済み"

@@ -607,8 +607,11 @@ def unpresented_handoffs(history: list[lead_decisions.HandOff], data: dict,
     return rows
 
 
-def presented_resolutions(items: list[dict], data: dict, projects: Path, state_file: Path) -> None:
+def presented_resolutions(items: list[dict], data: dict, projects: Path, state_file: Path, entries: list[dict]) -> None:
     presented = [item for item in items if item.get("state") == PRESENTED]
+    asks = {entry["id"]: entry for entry in entries if entry.get("kind") == "ask" and entry.get("id")}
+    answers = inbox_read.answer_records(inbox_read.answers_path()) if any(
+        item["id"].startswith("answer:") for item in presented) else {}
     selected: dict[str, list[lead_decisions.PullRequest]] = {}
     by_repo: dict[str, set[int]] = {}
     for item in presented:
@@ -641,6 +644,14 @@ def presented_resolutions(items: list[dict], data: dict, projects: Path, state_f
                       for ref, state in resolved if state and state.state in CLOSED_STATES]
         if len(candidates) != len(refs):
             candidates = []
+        if answers and (reference := lead_decisions.answer_key_ref(key, asks)):
+            ask_id, parts = reference
+            numbers = parts or range(1, len(inbox_read.questions_of(asks[ask_id])) + 1)
+            records = inbox_read.answer_parts(ask_id, numbers, answers)
+            if records and len(records) == (len(numbers) or 1):
+                for record in {row["id"]: row for row in records}.values():
+                    candidates.append({"source": record["id"], "at": scan_sessions.jst_timestamp(record.get("ts")),
+                                       "text": f"受信箱で回答済み（{inbox_read.answer_note(record)}）"})
         text = data["presented"][key]["text"]
         check = {"id": key, "ts": item["presented_at"], "questions": [{"question": text}]}
         local_owner = item.get("owner")
@@ -1246,9 +1257,44 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
             "closed_at": item["closed_at"], "question": excerpt(asked), "questions": item["questions"],
             "ask": None, "answer": None}))
     found.sort(key=itemgetter(0))
-    return [{**item, "age_minutes": int((now - at).total_seconds() // 60),
+    return [{**item, "id": stale_id(item), "age_minutes": int((now - at).total_seconds() // 60),
              **({"answer_age_minutes": int((now - (scan_sessions.parse_time(item["answer"]["at"]) or now)).total_seconds() // 60)}
                 if item["answer"] else {})} for at, item in found]
+
+
+def stale_id(item: dict) -> str:
+    return (item.get("id") or (item.get("ask") or {}).get("id") or item.get("decision")
+            or next(iter(item.get("decisions") or []), None)
+            or next((proof["decision"] for proof in item.get("evidence", []) if proof.get("decision")), None)
+            or f"row:{item['row']}")
+
+
+def waiting_list(rows: list[dict], destination: Path) -> str:
+    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: []}
+    for row in rows:
+        if row.get("state") not in ("unasked", "unanswered", "unpresented_handoff", "user_wait", "rejected", PRESENTED):
+            continue
+        shown = row["state"] in (PRESENTED, "rejected") or row.get("asking")
+        groups[PRESENTED if shown else "未提示"].append(row)
+    lines = ["# 確認待ち（日本時間）"]
+    for label, items in groups.items():
+        items.sort(key=lambda row: scan_sessions.parse_time(row.get("since")) or datetime.max.replace(tzinfo=JST))
+        for index, row in enumerate(items):
+            if index % 5 == 0:
+                lines.extend(["", f"## {label}（{index + 1}〜{min(index + 5, len(items))} 件目）", ""])
+            at = scan_sessions.parse_time(row.get("since"))
+            stamp = f"{at.astimezone(JST):%Y-%m-%d %H:%M}" if at else "時刻不明"
+            if row.get("age_minutes") is not None:
+                stamp += f"（{row['age_minutes']} 分経過）"
+            label_text = excerpt(row.get("question") or (row.get("ask") or {}).get("text") or stale_id(row))
+            details = [row.get("name"), row.get("link"), excerpt(row.get("next_step"))]
+            tail = "".join(f" / {part}" for part in details if part and part != "-")
+            lines.append(f"{index + 1}. {stamp}　{label_text}{tail}")
+    counts = "、".join(f"{label} {len(items)} 件" for label, items in groups.items())
+    lines.insert(1, f"\n{counts}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return f"{counts} | {destination}"
 
 
 def waiting_sender(waits_on: str, report: dict) -> bool:
@@ -1625,7 +1671,10 @@ def asked_under(data: dict, decision: str) -> str:
     waiting = [key for key, item in named.items() if item["answer"] is None]
     found = waiting or list(named)
     if not found:
-        raise ValueError(f"no question was asked under decision {decision}")
+        command = shlex.join([sys.executable, str(Path(lead_decisions.__file__).resolve()), "record",
+                              "--decision", decision, "--answer-file", "/dev/stdin"])
+        raise ValueError(f"no question was asked under decision {decision}。指揮の回答を記録する場合は次のコマンドを実行し、"
+                         f"回答を入力して Ctrl-D で確定してください。\n{command}")
     if len(found) > 1:
         raise ValueError(f"decision {decision} names {len(found)} {'open ' if waiting else ''}questions; "
                          "give the id of one: "
@@ -2381,6 +2430,9 @@ def main(argv: list[str] | None = None) -> int:
     needs_owner.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"),
                              help="Orca CLI executable, read without --from (default: $ORCA_CLI_COMMAND or orca); "
                                   f"a paired Mac that does not answer within {REMOTE_ORCA_TIMEOUT} s is skipped")
+    waiting = commands.add_parser("waiting-list", help="group saved stale-asks into a Markdown waiting list in JST")
+    waiting.add_argument("--from", dest="from_file", type=Path, metavar="STALE_ASKS_JSON", required=True)
+    waiting.add_argument("--out", type=Path, required=True)
     stale = commands.add_parser(
         "stale-asks", help="print, longest waiting first, waiting rows, rows blocked on Miura, and rows an unanswered "
                            "handed-off ask key names; a question is unasked "
@@ -2571,6 +2623,19 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--json", action="store_true", help="print JSON (the default output format)")
     args = parser.parse_args(argv)
     path = Path(args.state_file).expanduser()
+    if args.action == "waiting-list":
+        try:
+            source, destination = args.from_file.expanduser(), args.out.expanduser()
+            rows = json.loads(source.read_text(encoding="utf-8"))
+            if not isinstance(rows, list) or not all(isinstance(row, dict) and "state" in row for row in rows):
+                raise ValueError("expected a stale-asks JSON array")
+            if destination.exists() and source.samefile(destination):
+                raise ValueError("--out must differ from --from")
+            print(waiting_list(rows, destination))
+            return 0
+        except READ_ERRORS as error:
+            print(f"hourly state: {error}", file=sys.stderr)
+            return 1
     if args.action == "stale-asks":
         try:
             data = read(path)
@@ -2627,7 +2692,7 @@ def main(argv: list[str] | None = None) -> int:
             stalled = stalled_spawns(rows, data, decided, latest_handoffs, evidence, entries, now)
             result = sorted([*result, *missing.values(), *user_waits_now(data, now), *stalled],
                             key=lambda item: -item["age_minutes"])
-            presented_resolutions(result, data, args.claude_projects.expanduser(), path)
+            presented_resolutions(result, data, args.claude_projects.expanduser(), path, entries)
             unseen: set[str] = set()
             if lead := appointed_lead(data):
                 try:
@@ -2717,11 +2782,12 @@ def main(argv: list[str] | None = None) -> int:
                     if lead not in workspaces:
                         workspaces.append(lead)
                 decided, bindings, resolved = current_decisions(data, args.decisions_file, lead_decisions.HANDED_OFF_LOG)
+                entries = inbox_entries()
                 pending_items = pending(data, decided, answer_evidence.from_arguments(args, inbox_read.answers_path()),
-                                        datetime.now(timezone.utc), inbox_entries(), unrecorded_questions(
+                                        datetime.now(timezone.utc), entries, unrecorded_questions(
                                             data, args.claude_projects.expanduser(), workspaces),
                                         bindings=bindings, resolved=resolved)
-                presented_resolutions(pending_items["presented"], data, args.claude_projects.expanduser(), path)
+                presented_resolutions(pending_items["presented"], data, args.claude_projects.expanduser(), path, entries)
                 if args.summary or args.kind or args.open_only:
                     pending_items["settled"] = [item for item in pending_items["settled"] if item["state"] != "withdrawn"]
                 if args.open_only:

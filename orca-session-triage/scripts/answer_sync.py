@@ -18,25 +18,29 @@ import inbox_read
 import lead_decisions
 
 
-def handoff_keys(ids: list[str], entries: list[dict], handed_off: Path, saved: Path) -> set[str]:
-    """Keys in the exact saved handoff, or named literally in an older/imported handoff's body."""
+def handoff_keys(ids: list[str], entries: list[dict], handed_off: Path, saved: Path) -> dict[str, datetime | None]:
+    """Latest requested handoff time per key. An undated handoff requires an explicit answer."""
     reports = [item for item in entries if item.get("id") in {value.partition(":")[0] for value in ids}
                and inbox_read.is_handoff(item)]
     if not reports:
-        return set()
+        return {}
     known = list(lead_decisions.handed_off(handed_off))
     exact = {}
     for path in sorted(saved.glob("*.json"), reverse=True):
         item = json.loads(path.read_text(encoding="utf-8"))
         exact.setdefault(str(item.get("text") or "").strip(), item.get("decisions") or [])
-    keys = set()
+    keys: dict[str, datetime | None] = {}
     for report in reports:
         text = str(report.get("text") or "").strip()
-        if text in exact:
-            keys.update(exact[text])
-        else:
-            keys.update(item.decision for item in known if item.ask_id == report["id"] or re.search(
-                r"(?<![A-Za-z0-9_/.-])" + re.escape(item.decision) + r"(?![A-Za-z0-9_/.-])", text))
+        required = exact.get(text)
+        if required is None:
+            required = [item.decision for item in known if item.ask_id == report["id"] or re.search(
+                r"(?<![A-Za-z0-9_/.-])" + re.escape(item.decision) + r"(?![A-Za-z0-9_/.-])", text)]
+        at = inbox_read.asked_at(report)
+        for key in required:
+            previous = keys.get(key)
+            if key not in keys or at is None or previous is not None and at > previous:
+                keys[key] = at
     return keys
 
 
@@ -175,7 +179,7 @@ def update_corrected_keys(items: list[dict], questions: Iterable[dict]) -> None:
 
 
 def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
-           decisions: Mapping[str, str] | None = None, state_file: Path | None = None,
+           decisions: Mapping[str, str | lead_decisions.Decision] | None = None, state_file: Path | None = None,
            decisions_file: Path | None = None, handed_off_file: Path | None = None,
            hold_id: str | None = None, hold_due_at: str | None = None) -> dict:
     """Validate related hourly answers first, then persist their shared text and timestamp.
@@ -256,8 +260,16 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                     return {"questions": [], "decisions": [], "at": when}
             latest = lead_decisions.latest(lead_decisions.records(decisions_file))
             explicit = {}
-            for key, text in (decisions or {}).items():
+            supplied = {}
+            for key, value in (decisions or {}).items():
                 previous = latest.get(key)
+                if isinstance(value, lead_decisions.Decision):
+                    if previous and datetime.fromisoformat(value.decided_at) < datetime.fromisoformat(previous.decided_at):
+                        raise ValueError(f"{key} has a newer lead decision")
+                    supplied[key] = value
+                    explicit[key] = value.answer
+                    continue
+                text = value
                 checked_at = previous.decided_at if previous and previous.answer == text else when
                 explicit[key] = (hourly_state.stamped_answer(text, checked_at)
                                  if not is_delivery or hourly_state.ANSWERED_AT in text else text)
@@ -333,11 +345,17 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                                                           prechecked=bool(refs) and (is_delivery or bool(bindings)),
                                                           delivered_after_post=after_post, entries=entries if is_delivery else None))
             recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
-            new = [lead_decisions.Decision(id=uuid.uuid4().hex, decision=key, answer=text, decided_at=when,
-                                           from_ask=key not in explicit, sender=recorded_sender)
-                   for key, text in keys.items() if key not in latest
-                   or (key in explicit and (latest[key].answer != text or key in auto_keys))
-                   or (key in auto_keys and latest[key].answer != text)]
+            new = []
+            for key, text in keys.items():
+                previous = latest.get(key)
+                if entry := supplied.get(key):
+                    if (not previous or key in auto_keys or previous.answer != text
+                            or previous.removal != entry.removal or previous.value != entry.value):
+                        new.append(entry)
+                elif (not previous or (key in explicit and (previous.answer != text or key in auto_keys))
+                      or (key in auto_keys and previous.answer != text)):
+                    new.append(lead_decisions.Decision(id=uuid.uuid4().hex, decision=key, answer=text, decided_at=when,
+                                                       from_ask=key not in explicit, sender=recorded_sender))
             if new:
                 append_decisions(*new)
             if changed:

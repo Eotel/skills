@@ -76,6 +76,7 @@ def read_json(path: Path) -> object:
 
 
 VERDICT_CLASSES = ("waiting", "blocked", "in_progress", "done_unmerged", "finished")
+KEY_SUFFIX = re.compile(r"([・、〜~])([0-9]{1,10})(?![\w-])", re.ASCII)
 BACKLOG_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-\d+(?![\w-])", re.ASCII)
 
 
@@ -994,6 +995,22 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
     return {"decision": "block", "reason": " ".join(reasons), **message} if reasons else message or None
 
 
+def reported_keys(report: str, expected: list[str]) -> set[str]:
+    found = set(BACKLOG_KEY.findall(report))
+    for match in BACKLOG_KEY.finditer(report):
+        prefix, _, number = match.group().rpartition("-")
+        offset = match.end()
+        while part := KEY_SUFFIX.match(report, offset):
+            offset = part.end()
+            if part[1] in "〜~":
+                found.update(key for key in expected if key.startswith(prefix + "-")
+                             and int(number) <= int(key.split("-")[-1]) <= int(part[2]))
+            else:
+                found.add(f"{prefix}-{part[2]}")
+            number = part[2]
+    return found
+
+
 def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
     pane = os.environ.get("ORCA_PANE_KEY")
     if not pane:
@@ -1037,7 +1054,7 @@ def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
                                            and block.get("type") == "text" and isinstance(block.get("text"), str))
                         if report.strip():
                             break
-    missing = set(keys) - set(BACKLOG_KEY.findall(report))
+    missing = set(keys) - reported_keys(report, keys)
     if not missing:
         return None
     try:
