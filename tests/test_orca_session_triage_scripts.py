@@ -12007,7 +12007,8 @@ class HourlyCleanupCommandTests(unittest.TestCase):
                 self.ps_failures -= 1
                 raise subprocess.CalledProcessError(2, args, stderr="Orca runtime is reconnecting")
             state = "working" if self.resumed or self.response_active and len(self.sent) >= 2 else "done"
-            result = {"worktrees": [{"path": "/w/triage", "hostId": "local", "agents": [{"paneKey": "old:leaf", "state": state,
+            result = {"worktrees": [{"path": "/w/triage", "hostId": "local", "environment": {"id": "local", "name": "local"},
+                       "agents": [{"paneKey": "old:leaf", "state": state,
                        "mainAgent": {"state": state}}]}]}
         elif command[:2] == ["terminal", "read"]:
             self.resumed = self.detached
