@@ -231,8 +231,8 @@ def file_replay(handoff: HandoffKeys, ids: list[str], given: Mapping[str, str | 
         elif targets and all(any(recorded(mark, key) for mark in marks.get(ident, [])) for ident in targets):
             replayed.add(key)
     repeated = given.keys() <= handoff.since.keys() and all(
-        keys[ident] and any(mark.get("note", "") == note and all(recorded(mark, key) for key in keys[ident])
-                            for mark in marks.get(ident, [])) for ident in ids)
+        any(mark.get("note", "") == note and all(recorded(mark, key) for key in keys[ident])
+            for mark in marks.get(ident, [])) for ident in ids)
     return replayed, repeated
 
 

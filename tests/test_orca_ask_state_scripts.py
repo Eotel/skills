@@ -1447,16 +1447,20 @@ assert writer is not None and writer.wait(timeout=10) == 0
     def test_retry_command_with_inline_and_file_answers_preserves_each_handoff(self) -> None:
         first, second = "keep:/w/a", "keep:/w/b"
         args = self.handoff_args(first, second)
-        refused = self.run_tool("inbox_read.py", *args, "--decision", f"{second}=継続", "--note", "初回")
+        original = json.loads(self.inbox.read_text())
+        regular = {**original, "id": "c1234567-1234-4567-8888-123456789abc", "text": "次に進めますか"}
+        self.write_lines(self.inbox, [original, regular])
+        batch = [args[0], f"{self.ASK},{regular['id']}", *args[2:]]
+        refused = self.run_tool("inbox_read.py", *batch, "--decision", f"{second}=継続", "--note", "初回")
         retry = shlex.split(refused.stderr.splitlines()[-1])
         self.write_lines(Path(retry[-1]), [{"decision": first, "answer": "残す"}])
-        original = json.loads(self.inbox.read_text())
         later = "b1234567-1234-4567-8888-123456789abc"
         for command in [retry[2:], [*args, "--decision", f"{first}=調査", "--note", "訂正"]]:
             result = self.run_tool("inbox_read.py", *command)
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.write_lines(self.inbox, [original, {**original, "id": later, "text": first, "ts": "2026-11-14T09:04:00Z"}])
-        result = self.run_tool("inbox_read.py", "answered", later, *args[2:], "--decision", f"{first}=保留")
+        self.write_lines(self.inbox, [original, regular, {**original, "id": later, "ts": "2026-11-14T09:04:00Z"}])
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:], "--decision", f"{first}=保留",
+                               "--decision", f"{second}=中止")
         self.assertEqual(result.returncode, 0, result.stderr)
         before = self.log.read_bytes(), self.answers.read_bytes()
         replay = self.run_tool("inbox_read.py", *retry[2:])
