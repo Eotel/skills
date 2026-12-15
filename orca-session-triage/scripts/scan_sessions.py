@@ -3057,6 +3057,7 @@ def with_automation_workspaces(rows: list[dict], orca: str, *, worktrees: list[d
         row["automation_workspaces"] = names
         row["automation_blocker"] = errors.get(row.get("environment")) or "; ".join(
             f"自動実行『{name}』の作業場" for name in names)
+    worktrees, terminals = one_per_path(worktrees, terminals)
     local = {w["path"]: w.get("agents") or [] for w in worktrees if not w.get("_environment")}
     scheduled = [row for row in rows if not row.get("environment") and row["automation_workspaces"]
                  and row.get("done_cards")]
@@ -3152,6 +3153,24 @@ def presented_for_row(key: str, owner: str | None, names: set[str], row: dict) -
         for found in lead_decisions.pull_requests(key)))
 
 
+def ask_targets(report: dict, row: dict, tabs: set[str], known_tabs: Collection[tuple[str | None, str]]) -> bool:
+    """A restored tab can have a new handle. Use its workspace only when the original handle is absent."""
+    def hostname(value: str) -> str:
+        return value.lower().removesuffix(".local")
+
+    environment = row.get("environment")
+    local = os.environ.get("TRIAGE_HOST") or socket.gethostname()
+    hosts = {hostname(value) for value in (environment or local, row.get("host_id"),
+                                          None if environment else socket.gethostname()) if value}
+    host_matches = not report.get("host") or hostname(report["host"]) in hosts
+    handle = report.get("handle")
+    environments = {host for host, tab in known_tabs if tab == handle}
+    if environments:
+        return handle in tabs and (len(environments) == 1 or host_matches)
+    return (host_matches and report.get("worktree") == Path(row["path"]).name
+            and (report.get("repo") or "") in row_repos(row))
+
+
 def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file: Path,
                              now: datetime | None = None, *,
                              entries: list[dict] | None = None, answers_file: Path | None = None,
@@ -3188,10 +3207,6 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     tabs_in_scan = {*known_tabs, *((row.get("environment"), term["handle"]) for row in rows
                                    for term in row.get("terminals") or [] if term.get("handle"))}
 
-    def hostname(value: str) -> str:
-        return value.lower().removesuffix(".local")
-
-    local_hostname = os.environ.get("TRIAGE_HOST") or socket.gethostname()
     current_holds = active_holds(now)
     removal_candidates: list[tuple[dict, list[dict]]] = []
 
@@ -3217,23 +3232,11 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
         if row.get("scanned_at") and not row.get("agent_ownership_observed"):
             blockers.append("構造化セッションの情報がない走査です。再走査してください")
         blockers.extend(f"未解決の request {key} の owner" for key, owner in requests if owner == row_identity(row))
-        row_hosts = {hostname(value) for value in
-                     (environment or local_hostname, row.get("host_id"), *([socket.gethostname()] if not environment else []))
-                     if value}
         question_blockers = [f"提示済み・未回答 {key}" for key, owner in presented.items()
                              if presented_for_row(key, owner, names, row)]
         for ask in open_asks:
-            report = ask.report
-            host_matches = not report.get("host") or hostname(report["host"]) in row_hosts
-            handle = report.get("handle")
-            known_environments = {host for host, tab in tabs_in_scan if tab == handle}
-            if known_environments:
-                matches = handle in tabs and (len(known_environments) == 1 or host_matches)
-            else:
-                matches = (host_matches and report.get("worktree") == Path(row["path"]).name
-                           and (report.get("repo") or "") in row_repos(row))
-            if matches:
-                question_blockers.append(f"開いた ask {report['id']}")
+            if ask_targets(ask.report, row, tabs, tabs_in_scan):
+                question_blockers.append(f"開いた ask {ask.report['id']}")
         if question_blockers:
             blockers.extend(question_blockers)
             protect_pending_questions(row, question_blockers)

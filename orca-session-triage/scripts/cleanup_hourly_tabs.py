@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -315,7 +315,7 @@ def no_pending_questions(state_file: Path, pane: str) -> bool:
         for question in questions.values())
 
 
-def protected_tab(workspace: str, handle: str) -> bool:
+def protected_tab(row: dict, known_tabs: set[tuple[str | None, str]], handle: str) -> bool:
     if (None, handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
         return True
     inbox, _ = inbox_read.paths()
@@ -324,8 +324,7 @@ def protected_tab(workspace: str, handle: str) -> bool:
     except FileNotFoundError:
         return False
     answered = inbox_read.answered_ids(inbox_read.answers_path()) | frozenset(inbox_read.withdrawal_times(entries))
-    return any(ask.report.get("handle") == handle or
-               (not ask.report.get("handle") and ask.report.get("worktree") == Path(workspace).name)
+    return any(scan_sessions.ask_targets(ask.report, row, {handle}, known_tabs)
                for ask in inbox_read.open_asks(entries, answered))
 
 
@@ -385,7 +384,7 @@ def dismiss_settled(args: argparse.Namespace, term: dict, pane: str) -> dict | N
     return read.get("terminal") or read
 
 
-def close_unrecorded(args: argparse.Namespace, term: dict) -> None:
+def close_unrecorded(args: argparse.Namespace, term: dict, protected: Callable[[str], bool]) -> None:
     """Close a tab no run record names once its screen shows a turn the usage limit ended, an empty composer, and
     no output for --min-idle-minutes: a run the limit stopped at once leaves no record to match."""
     label = tab_label(term, [])
@@ -396,7 +395,7 @@ def close_unrecorded(args: argparse.Namespace, term: dict) -> None:
         return
     read = hourly_runtime.orca_result(args.orca, "terminal", "read", "--terminal", term["handle"], "--screen")
     screen = read.get("terminal") or read
-    if not ended_on_usage_limit(screen) or screen_blockers(term, screen) or protected_tab(args.workspace, term["handle"]):
+    if not ended_on_usage_limit(screen) or screen_blockers(term, screen) or protected(term["handle"]):
         print(f"keep: {label}: run の記録に無い")
         return
     hourly_runtime.orca_result(args.orca, "terminal", "close", "--terminal", term["handle"])
@@ -421,18 +420,24 @@ def main(argv: list[str] | None = None) -> int:
         runs = hourly_runtime.scheduled_runs(args.orca, args.workspace)
         terminals = hourly_runtime.orca_result(args.orca, "terminal", "list")["terminals"]
         page = worktree_page(args.orca)
-        row = next((row for row in page["worktrees"]
+        worktrees, terminals = scan_sessions.one_per_path(page["worktrees"], terminals)
+        row = next((row for row in worktrees
                     if os.path.realpath(row["path"]) == os.path.realpath(args.workspace)), None)
         if row is None:
             print("keep: workspace is missing")
             return 0
+        known_tabs = {(None, term["handle"]) for term in terminals if term.get("connected") and term.get("handle")}
+
+        def protected(handle: str) -> bool:
+            return protected_tab({**row, "other_repos": row.get("_other_repos", [])}, known_tabs, handle)
+
         current = hourly_runtime.latest_pane(runs, hourly_runtime.live_panes(terminals))
         sessions = saved_sessions(args.agent_status_file, args.workspace)
         recorded = [session.transcript for session in sessions.values() if session.transcript]
         for run, term in prior_tabs(runs, terminals, row.get("agents") or [], args.workspace, current,
                                     sessions):
             if run is None:
-                close_unrecorded(args, term)
+                close_unrecorded(args, term, protected)
                 continue
             label = tab_label(term, [run])
             if not no_pending_questions(args.state_file, run["terminalPaneKey"]):
@@ -457,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
                                  "empty composer is not visible"}
             if (not provider.input_history and problems and not (set(problems) - selector_blockers)
                     and settled_selector(args.state_file, run["terminalPaneKey"], transcript, screen)
-                    and not protected_tab(args.workspace, term["handle"])):
+                    and not protected(term["handle"])):
                 screen = dismiss_settled(args, term, run["terminalPaneKey"])
                 if screen is None:
                     print(f"keep: {label}: settlement sent or selector dismissed; idle turn not confirmed")
@@ -492,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
                     carried.append(" ".join(ending.splitlines()))
             for line in carried:
                 print(f"carry: {term['handle']}: {final_at or '日時不明'}{old}: {line}")
-            if (protected_tab(args.workspace, term["handle"])
+            if (protected(term["handle"])
                     or not no_pending_questions(args.state_file, run["terminalPaneKey"])):
                 print(f"keep: {label}: 未回答の質問または保留中のタブ")
                 continue

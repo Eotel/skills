@@ -3082,10 +3082,14 @@ class ScanCommandTests(unittest.TestCase):
                 "connected": True, "handle": "old"}
         agent = {"paneKey": "old:leaf", "state": "done", "mainAgent": {"state": "done"}}
         screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
+        worktrees = [{"worktreeId": workspace, "path": row["path"], "agents": [agent]},
+                     {"worktreeId": "other::/w/app/daily", "path": row["path"], "agents": []}]
+        automation = {"workspaceId": workspace, "workspaceMode": "existing", "name": "daily"}
         with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(status)}):
             for runs in ([run, run], [{**run, "trigger": "manual"}], [run]):
-                row["scheduled_tabs"] = cleanup_hourly.scheduled_tabs(
-                    "/w/app/daily", [term], [agent], runs, {(None, "old"): screen}, datetime.now(timezone.utc))
+                with patch.object(hourly_runtime, "orca_result", side_effect=[{"automations": [automation]}, {"runs": runs}]):
+                    scan.with_automation_workspaces([row], "orca", worktrees=worktrees, terminals=[term],
+                                                    screens={(None, "old"): screen})
                 self.assertEqual(bool(row["scheduled_tabs"]), runs == [run])
         saved.write_text(json.dumps([row]))
         closed = []
@@ -3531,7 +3535,7 @@ class ScanCommandTests(unittest.TestCase):
               patch.object(scan, "read_screens", return_value={(None, term["handle"]): screen}) as screens,
               patch.object(scan, "read_mail", return_value={}),
               patch.object(scan, "worktree_processes", return_value={}),
-              patch.object(scan, "with_automation_workspaces", side_effect=lambda rows, _: rows),
+              patch.object(hourly_runtime, "orca_result", return_value={"automations": []}),
               patch.object(scan, "running_claude_transcripts", return_value={}),
               patch.object(scan, "process_table", return_value={}),
               patch.object(scan.rm_check, "process_table", return_value={}),
@@ -11891,10 +11895,12 @@ class HourlyCleanupCommandTests(unittest.TestCase):
     def test_connected_tab_matches_a_completed_run_without_pane_unless_held_or_asking(self) -> None:
         self.run_pane = None
         inbox = self.root / "inbox"
-        for blocked in ("hold", "ask", None):
+        for blocked in ("hold", "ask", "restored", None):
             with self.subTest(blocked=blocked):
-                write_jsonl(inbox, [{"kind": "ask", "handle": "old", "id": "open", "worktree": "triage",
-                                     "text": "確認", "ts": "2026-10-26T08:00:00Z"}] if blocked == "ask" else [])
+                handle = "previous" if blocked == "restored" else "old"
+                write_jsonl(inbox, [{"kind": "ask", "handle": handle, "id": "open", "worktree": "triage",
+                                     "text": "確認", "ts": "2026-10-26T08:00:00Z"}]
+                            if blocked in ("ask", "restored") else [])
                 with patch.object(scan, "active_holds", return_value={(None, "old"): {}} if blocked == "hold" else {}):
                     code, shown = self.call()
                 self.assertEqual((code, len(self.closed)), (0, int(blocked is None)), shown)
