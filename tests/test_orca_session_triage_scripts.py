@@ -3094,9 +3094,13 @@ class ScanCommandTests(unittest.TestCase):
         saved.write_text(json.dumps([row]))
         closed = []
 
-        write_agent_status(self.dir / "shared.db", {f"{name}:leaf": {
-            "worktreeId": workspace, "providerSession": {"id": "old-session", "transcriptPath": str(transcript)}}
-            for name in ("old", "manual")})
+        copy = self.dir / "manual" / transcript.name
+        copy.parent.mkdir()
+        copy.write_bytes(transcript.read_bytes())
+        write_agent_status(self.dir / "shared.db", {
+            "old:leaf": {"worktreeId": workspace, "providerSession": {
+                "id": "old-session", "transcriptPath": str(transcript)}},
+            "manual:leaf": {"worktreeId": workspace, "providerSession": {"transcriptPath": str(copy)}}})
         with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(self.dir / "shared.db")}):
             for recorded, expected in ((None, {}), ("old:leaf", {"old": "old:leaf"})):
                 self.assertEqual(cleanup_hourly.scheduled_tabs(
@@ -11929,9 +11933,10 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         write_jsonl(latest, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T09:00:00Z"}])
         sessions["manual:leaf"] = cleanup_hourly.PaneSession("latest", latest, {})
         runs = [{**run, "usage": {"providerSessionId": "latest"}}, {**run, "status": "completed"}]
-        with redirect_stdout(io.StringIO()):
+        with redirect_stdout(io.StringIO()) as output:
             self.assertEqual([term["handle"] for _, term in cleanup_hourly.prior_tabs(
                 runs, terms, agents, "/w/triage", None, sessions)], ["old"])
+        self.assertIn("keep: manual (run dispatch_failed", output.getvalue())
 
     def test_detached_tab_resuming_after_screen_read_is_kept(self) -> None:
         self.detached = True

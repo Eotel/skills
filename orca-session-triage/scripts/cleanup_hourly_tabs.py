@@ -67,7 +67,10 @@ def saved_sessions(path: Path, workspace: str) -> dict[str, PaneSession]:
         if hourly_runtime.workspace_path(entry.get("worktreeId")) != os.path.realpath(workspace):
             continue
         provider = entry.get("providerSession") or {}
-        sessions[pane] = PaneSession(provider.get("id") or "",
+        identifier = provider.get("id")
+        if not identifier and (verified := triage_providers.pane_session(entry)):
+            identifier = verified.id
+        sessions[pane] = PaneSession(identifier or "",
                                      Path(provider["transcriptPath"]) if provider.get("transcriptPath") else None,
                                      entry.get("payload") or {}, provider.get("provider"))
     return sessions
@@ -183,11 +186,15 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
             matches[0]["terminalPaneKey"] = pane
     latest = hourly_runtime.latest_pane(runs, live)
     for pane, (term, matches) in by_pane.items():
-        if (pane in (latest, current_pane, os.environ.get("ORCA_PANE_KEY"))
+        if (pane in (current_pane, os.environ.get("ORCA_PANE_KEY"))
                 or term.get("handle") and term["handle"] == os.environ.get("ORCA_TERMINAL_HANDLE")):
             continue
         saved = sessions.get(pane)
         label = tab_label(term, matches)
+        if pane == latest:
+            if any(run is candidate for run in matches for candidate in without_pane):
+                print(f"keep: {label}: latest scheduled run")
+            continue
         owned_agents = [agent for agent in agents
                         if agent.get("paneKey") == pane or agent.get("parentPaneKey") == pane]
         if not owned_agents and term.get("orphaned") and saved and saved.agent:
