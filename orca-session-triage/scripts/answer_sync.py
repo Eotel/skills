@@ -193,8 +193,32 @@ class MissingHandoffAnswers(ValueError):
         super().__init__("未回答のキー: " + ", ".join(self.keys))
 
 
+def replayed_file_keys(handoff: HandoffKeys, ids: list[str], given: Mapping[str, str | lead_decisions.Decision],
+                       history: dict[str, list[lead_decisions.Decision]], marks: dict[str, list[dict]]) -> set[str]:
+    replayed = set()
+    for key, value in given.items():
+        if not isinstance(value, lead_decisions.Decision) or value.untimed_answer is None:
+            continue
+        matches = [item for item in history.get(key, []) if not item.from_ask
+                   and item.removal == value.removal and item.value == value.value
+                   and item.answer == lead_decisions.stamped(value.untimed_answer, item.decided_at)]
+        if not matches:
+            continue
+        since = handoff.since[key]
+        if since and matches[-1] == history[key][-1] and datetime.fromisoformat(matches[-1].decided_at) > since:
+            replayed.add(key)
+            continue
+        matched_ids = {item.id for item in matches}
+        matched_times = {item.decided_at for item in matches}
+        targets = [ident for ident in ids if key in handoff.by_ask.get(ident.partition(":")[0], [])]
+        if targets and all(any(mark["decision_ids"].get(key) in matched_ids if "decision_ids" in mark
+                               else mark.get("ts") in matched_times for mark in marks.get(ident, [])) for ident in targets):
+            replayed.add(key)
+    return replayed
+
+
 def explicit_decisions(given: Mapping[str, str | lead_decisions.Decision], required: Mapping[str, datetime | None],
-                       latest: Mapping[str, lead_decisions.Decision], auto_keys: set[str], reasked: set[str],
+                       latest: Mapping[str, lead_decisions.Decision], auto_keys: set[str], reasked: set[str], replayed: set[str],
                        when: str, sender: dict[str, str | None], is_delivery: bool) -> dict[str, lead_decisions.Decision]:
     reusable = {key: latest[key] for key, since in required.items()
                 if since and key in latest and key not in auto_keys and datetime.fromisoformat(latest[key].decided_at) > since}
@@ -203,10 +227,7 @@ def explicit_decisions(given: Mapping[str, str | lead_decisions.Decision], requi
         previous = latest.get(key)
         if isinstance(value, lead_decisions.Decision):
             if previous:
-                if (value.untimed_answer is not None and key not in auto_keys
-                        and (key in reusable or required.get(key) is None)
-                        and value.removal == previous.removal and value.value == previous.value
-                        and lead_decisions.stamped(value.untimed_answer, previous.decided_at) == previous.answer):
+                if key in replayed and key not in auto_keys:
                     selected[key] = previous
                     continue
                 at, prior = datetime.fromisoformat(value.decided_at), datetime.fromisoformat(previous.decided_at)
@@ -259,12 +280,12 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             log = inbox_read.answers_path()
             recorded = inbox_read.answer_records(log)
             histories: dict[str, list[dict]] = {}
-            last_mark = {}
+            marks: dict[str, list[dict]] = {}
             for entry in inbox_read.answer_entries(log):
                 if entry.get("how") in inbox_read.DELIVERY_ANSWERS:
                     histories.setdefault(entry["id"], []).append(entry)
-                elif handoff and entry.get("how") == how:
-                    last_mark[entry["id"]] = entry
+                elif handoff and entry.get("how") == how and entry["id"] in ids:
+                    marks.setdefault(entry["id"], []).append(entry)
             records = {key: value for key, value in recorded.items() if value.get("how") in inbox_read.SUBSTANTIVE_ANSWERS}
             sender = inbox_read.answer_sender()
             touched = [ref for value in ids if (ref := ask_state.reference(value, entries))]
@@ -316,7 +337,8 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 when = max(retries, key=datetime.fromisoformat)
                 if obsolete:
                     return {"questions": [], "decisions": [], "at": when}
-            latest = lead_decisions.latest(lead_decisions.records(decisions_file))
+            decision_history = lead_decisions.history(lead_decisions.records(decisions_file))
+            latest = {key: items[-1] for key, items in decision_history.items()}
             required = handoff.since if handoff else {}
             handed_keys = {item.decision for item in handoffs}
             known = set(handed_keys)
@@ -331,7 +353,9 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                        if key in required and key in latest
                        and not ask_state.answer_follows_question(latest[key], question["at"])} if required else set()
             recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
-            selected = explicit_decisions(decisions or {}, required, latest, auto_keys, reasked, when, recorded_sender, is_delivery)
+            replayed = replayed_file_keys(handoff, ids, decisions or {}, decision_history, marks) if handoff else set()
+            selected = explicit_decisions(decisions or {}, required, latest, auto_keys, reasked, replayed,
+                                          when, recorded_sender, is_delivery)
             answers_by_key = {}
             for key, ref in refs_by_key.items():
                 if not ref or not ask_state.covered(ref, list(records), entries):
@@ -412,11 +436,16 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 hourly_state.save(state_file, data)
             for key, (text, source_at) in new_delivery.items():
                 related = handoff.by_ask.get(key.partition(":")[0], []) if handoff else []
+                decision_ids = {value: selected[value].id for value in related}
                 marked_at = max((selected[value].decided_at for value in related), key=datetime.fromisoformat, default=when)
-                existing = last_mark.get(key)
-                if existing and existing.get("note", "") == text and (not related or existing.get("ts") == marked_at):
-                    continue
+                if key in marks:
+                    existing = marks[key][-1]
+                    same = (existing["decision_ids"] == decision_ids if "decision_ids" in existing
+                            else not related or existing.get("ts") == marked_at)
+                    if same and existing.get("note", "") == text:
+                        continue
                 inbox_read.record_answers(log, [key], how, text, at=marked_at, sender=recorded_sender, answer_at=source_at,
+                                          decision_ids=decision_ids,
                                           sent_text=answer if answer != text else None,
                                           hold_id=hold_id, hold_due_at=hold_due_at)
     return {"questions": [item["id"] for item in changed], "decisions": list(selected), "at": when}

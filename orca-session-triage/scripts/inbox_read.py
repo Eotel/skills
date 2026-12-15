@@ -981,6 +981,7 @@ def same_answer_session(sender: Mapping[str, str | None] | None, source: Mapping
 def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: str | None = None,
                    sender: Mapping[str, str | None] | None = None, sent_text: str | None = None,
                    answer_at: str | None = None, transcript_input: str | None = None,
+                   decision_ids: Mapping[str, str] | None = None,
                    hold_id: str | None = None, hold_due_at: str | None = None,
                    notes: Mapping[str, str] | None = None, require_unanswered: Iterable[str] = ()) -> None:
     """Append one line per answered id with its source worktree/session; lock concurrent writers' lines whole.
@@ -1001,6 +1002,7 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
                 raise ValueError("すでに承認または補足が記録されています。--withdraws で確認全体を取り下げてから作り直してください。")
             ids = [key for key in ids if key not in closed and key.partition(":")[0] not in closed]
         lines = [json.dumps({"id": answer, "ts": stamp, "how": how, "sender": source,
+                               **({"decision_ids": decision_ids} if decision_ids else {}),
                                **({"note": note_by_id[answer]} if note_by_id[answer] else {}),
                                **({"sent_text": sent_text} if sent_text is not None else {}),
                                **({"input": transcript_input} if transcript_input is not None else {}),
