@@ -31,7 +31,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
@@ -156,6 +156,7 @@ class Decision:
     removal: RemovalTerms | None = None  # a remove: answer's condition and cleanup
     from_ask: bool | None = False
     sender: dict[str, str | None] | None = None
+    untimed_answer: str | None = field(default=None, compare=False, repr=False)
 
     @classmethod
     def parse(cls, raw: str, where: str) -> Decision:
@@ -172,6 +173,7 @@ class Decision:
     def view(self) -> dict:
         """The decision view omits absent removal terms and nonautomatic provenance."""
         found = asdict(self)
+        del found["untimed_answer"]
         if self.removal is None:
             del found["removal"]
         else:
@@ -399,6 +401,7 @@ def answer_line(raw: str) -> Decision:
         raise ValueError("decided_at must be an ISO 8601 time with its timezone offset")
     decision, at = str(texts["decision"]).strip(), decided_at(when)
     return Decision(id=uuid.uuid4().hex, decision=decision, answer=stamped(str(texts["answer"]).strip(), at),
+                    untimed_answer=str(texts["answer"]).strip() if when is None else None,
                     decided_at=at, value=answer_value(decision, item.get("value")),
                     removal=RemovalTerms.checked(decision, item.get("after"), item.get("discard", []),
                                                  item.get("compose_down", False),

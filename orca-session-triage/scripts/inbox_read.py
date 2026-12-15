@@ -38,7 +38,7 @@ worktree asks the user, that it is asking those asks (or questions) now, in
 ~/.cache/orca-briefs/ask-claims.jsonl ($TRIAGE_ASK_CLAIMS), apart from the answers. `open-asks`
 marks a claimed ask 伺い中 with who and since when, `watch` prints each claim once and
 leaves its ask out of the reminders, and `questions` leaves claimed questions out of
-the batch and lists them under `claimed`, so another tab does not ask them again.
+the batch and lists them under `claimed`, unless `questions --by WORKTREE` names their claimant.
 """
 
 from __future__ import annotations
@@ -61,14 +61,18 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
-from typing import Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import answer_evidence
 from commitment_store import CommitmentWriteError, hold_rows, read_lines, writing
 import hourly_runtime
 import triage_roles
 import json_output
+
+if TYPE_CHECKING:
+    import lead_decisions
 
 
 ReportKind = Literal["ask", "done", "info"]
@@ -841,6 +845,55 @@ def checked_answer_ids(value: str, entries: list[dict]) -> list[str]:
     return ids
 
 
+def record_inbox_answers(args: argparse.Namespace, ids: list[str], entries: list[dict]) -> None:
+    import answer_sync
+    import lead_decisions
+
+    handoff = answer_sync.handoff_keys(ids, entries, args.handed_off_file.expanduser(), args.handoffs_dir.expanduser())
+    required = handoff.since
+    decisions: dict[str, str | lead_decisions.Decision] = {}
+    for value in args.decision:
+        key, sep, text = value.partition("=")
+        if not sep or not key.strip() or not text.strip() or key.strip() in decisions:
+            raise ValueError("--decision requires one nonempty KEY=ANSWER per key")
+        decisions[key.strip()] = text.strip()
+    for path in args.decision_file:
+        rows, bad = lead_decisions.answers(path.read_text(encoding="utf-8"))
+        if bad or not rows:
+            raise ValueError("invalid --decision-file" + ("".join(f"\nline {item.number}: {item.reason}"
+                                                               for item in bad) or ": no answers"))
+        for row in rows:
+            if row.decision in decisions or row.decision not in required:
+                raise ValueError(f"duplicate or unrelated decision: {row.decision}")
+            if (since := required[row.decision]) and datetime.fromisoformat(row.decided_at) <= since:
+                raise ValueError(f"{row.decision}: decided_at must be after the handoff")
+            decisions[row.decision] = row
+    if not required and not decisions:
+        if ids:
+            record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
+        return
+    try:
+        answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions, handoff=handoff,
+                           state_file=args.state_file, decisions_file=args.decisions_file,
+                           handed_off_file=args.handed_off_file)
+    except answer_sync.MissingHandoffAnswers as error:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="decisions-", suffix=".jsonl",
+                                         delete=False) as template:
+            for key in error.keys:
+                print(json.dumps({"decision": key, "answer": ""}, ensure_ascii=False), file=template)
+        retry = [sys.executable, __file__, "answered", ",".join(ids), "--state-file", str(args.state_file.expanduser()),
+                 "--decisions-file", str(args.decisions_file.expanduser()), "--handed-off-file", str(args.handed_off_file.expanduser()),
+                 "--handoffs-dir", str(args.handoffs_dir.expanduser())]
+        for value in args.decision:
+            retry.extend(["--decision", value])
+        for path in args.decision_file:
+            retry.extend(["--decision-file", str(path)])
+        if args.note:
+            retry.extend(["--note", args.note])
+        retry.extend(["--decision-file", template.name])
+        raise ValueError(f"{error}\n{template.name} の answer を記入してください。\n{shlex.join(retry)}") from error
+
+
 @dataclass(frozen=True)
 class Reissue:
     """A later ask of the same lane that withdrew an ask (or some of its questions) or names its id: the lane may
@@ -928,6 +981,7 @@ def same_answer_session(sender: Mapping[str, str | None] | None, source: Mapping
 def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: str | None = None,
                    sender: Mapping[str, str | None] | None = None, sent_text: str | None = None,
                    answer_at: str | None = None, transcript_input: str | None = None,
+                   decision_ids: Mapping[str, str] | None = None,
                    hold_id: str | None = None, hold_due_at: str | None = None,
                    notes: Mapping[str, str] | None = None, require_unanswered: Iterable[str] = ()) -> None:
     """Append one line per answered id with its source worktree/session; lock concurrent writers' lines whole.
@@ -948,6 +1002,7 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
                 raise ValueError("すでに承認または補足が記録されています。--withdraws で確認全体を取り下げてから作り直してください。")
             ids = [key for key in ids if key not in closed and key.partition(":")[0] not in closed]
         lines = [json.dumps({"id": answer, "ts": stamp, "how": how, "sender": source,
+                               **({"decision_ids": decision_ids} if decision_ids else {}),
                                **({"note": note_by_id[answer]} if note_by_id[answer] else {}),
                                **({"sent_text": sent_text} if sent_text is not None else {}),
                                **({"input": transcript_input} if transcript_input is not None else {}),
@@ -1031,8 +1086,10 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
             continue
         if gate is None:
             gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca, sends_only=hourly_reviews)
-        if reason := gate.recent_send(sources):
-            permissions[key] = ClaimPermission(False, reason)
+        asked = asked_at(report)
+        if reason := gate.recent_send(sources, after=asked):
+            prefix = f"質問の受信（{asked.astimezone(scan_sessions.JST):%H:%M:%S}）以降に " if asked else ""
+            permissions[key] = ClaimPermission(False, prefix + reason)
         elif backlog_confirmation(report) and ask_state.same_workspace(by, str(hourly_workspace)):
             permissions[key] = ClaimPermission(True, "Backlog の投稿承認は定時タブで確認")
         elif gate.stopped_watch and ask_id in gate.unseen:
@@ -1232,13 +1289,20 @@ def ask_user_question(question: dict) -> dict:
 
 def question_batch(questions: list[PendingQuestion], after: str | None = None,
                    order: list[str] | None = None, claims: dict[str, Claim] | None = None,
-                   provider: str = "claude") -> dict:
+                   provider: str = "claude", *, by: str | None = None, ask_id: str | None = None) -> dict:
     """The next questions after the id `after` in `order` (every structured question, answered or not, so
     a batch answered since it was printed still pages on), with where each came from and what is left.
     A question another worktree claimed is left out and listed under `claimed`."""
+    import ask_state
+
+    if ask_id is not None:
+        questions = [question for question in questions if question.report["id"] == ask_id]
     claims = claims or {}
     taken = {question.id: claim for question in questions
              if (claim := question_claim(claims, question.report["id"], int(question.id.rsplit(":", 1)[1])))}
+    own = {key for key, claim in taken.items() if by and (
+        ask_state.same_workspace(claim.by, by) or ask_state.same_workspace(by, claim.by))}
+    taken = {key: claim for key, claim in taken.items() if key not in own}
     claimed = [{"id": question_id, **claim.view()} for question_id, claim in taken.items()]
     pairs = {question.report["id"] for question in questions if backlog_confirmation_pair(question.report)}
     pending = {question.id for question in questions}
@@ -1254,11 +1318,11 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
             raise ValueError(f"no structured question has id {after}")
         place = {question_id: index for index, question_id in enumerate(order)}
         cursor = place[after]
-        ask_id, _, number = after.partition(":")
-        if number == "1" and ask_id in pairs - blocked_pairs:
+        previous_ask, _, number = after.partition(":")
+        if number == "1" and previous_ask in pairs - blocked_pairs:
             cursor -= 1
         questions = [question for question in questions if place.get(question.id, -1) > cursor]
-    batch = questions[:QUESTIONS_PER_BATCH]
+    batch = questions if ask_id is not None else questions[:QUESTIONS_PER_BATCH]
     if batch and batch[-1].report["id"] in pairs and batch[-1].id.endswith(":1"):
         batch.pop()
     left = len(questions) - len(batch)
@@ -1270,7 +1334,8 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
         "questions": shown,
         "items": [{"id": question.id, "source": source_of(question.report), "host": question.report.get("host") or "",
                    "handle": question.report.get("handle") or "", "ts": question.report.get("ts") or "",
-                   "issue": question.question.get("issue") or ""} for question in batch],
+                   "issue": question.question.get("issue") or "",
+                   **({"claimed_by_self": True} if question.id in own else {})} for question in batch],
         "remaining": left, "next_after": batch[-1].id if left else None, "claimed": claimed,
         **({"incomplete_backlog_reviews": sorted(incomplete)} if incomplete else {}),
         **({"claude_only_backlog_reviews": sorted(claude_only)} if claude_only else {}),
@@ -1586,24 +1651,30 @@ def main(argv: list[str] | None = None) -> int:
     answered.add_argument("--note", default="", help="why, kept with the record")
     answered.add_argument("--decision", action="append", default=[], metavar="KEY=ANSWER",
                           help="answer each decision of a keyed handoff explicitly; repeat per key")
+    answered.add_argument("--decision-file", type=Path, action="append", default=[], metavar="FILE",
+                          help="answers to this handoff's keys as lead_decisions.py record-many JSON Lines; repeat per file")
     answered.add_argument("--state-file", type=Path, default=Path("~/.cache/orca-session-triage/hourly-state.json"))
     answered.add_argument("--handed-off-file", type=Path, default=Path("~/.cache/orca-session-triage/handed-off.jsonl"))
     answered.add_argument("--handoffs-dir", type=Path, default=Path("~/.cache/orca-session-triage/handoffs"))
     answer_evidence.add_arguments(answered)
     claim = actions.add_parser("claim", help="record that a worktree is asking the user these asks now, before "
                                              "it asks: open-asks marks them 伺い中, watch stops reminding of "
-                                             "them, and questions leaves them out")
+                                             "them, and questions omits them unless --by matches. Each claimed "
+                                             "Backlog review pair also prints one AskUserQuestion JSON line")
     claim.add_argument("ids", help="comma-separated ask ids, or <ask id>:<question number>")
     claim.add_argument("--by", required=True, help="the worktree asking them")
     claim.add_argument("--take-over", action="store_true",
                        help="claim them even though another worktree claims one; only when it is not asking")
     claim.add_argument("--since", metavar="HH:MM|ISO",
-                       help="refuse if the lead sent to any of these worktrees at or after this time")
+                       help="refuse lead sends at or after both this time and the ask")
     questions = actions.add_parser(
         "questions", help="print, as JSON, the next 4 unanswered structured questions: `questions` to pass to "
                           "AskUserQuestion, `items` naming each one's id and source, `remaining`, and "
                           "`next_after` for the following batch")
-    questions.add_argument("--after", metavar="ID", help="start after this question id (a batch's next_after)")
+    page = questions.add_mutually_exclusive_group()
+    page.add_argument("--after", metavar="ID", help="start after this question id (a batch's next_after)")
+    page.add_argument("--id", metavar="ASK_ID", help="only this ask's unanswered questions, without pagination")
+    questions.add_argument("--by", metavar="WORKTREE", help="include this worktree's own claims")
     from triage_providers import PROVIDERS
     questions.add_argument("--provider", choices=PROVIDERS, default="claude",
                            help="format the batch for the provider's native input tool")
@@ -1680,13 +1751,14 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.by.strip():
                     raise ValueError("--by names the worktree asking")
                 ids = checked_answer_ids(args.ids, entries)
-                paired = {item["id"] for item in entries if item.get("id") and backlog_confirmation_pair(item)}
+                paired = {item["id"]: item for item in entries if item.get("id") and backlog_confirmation_pair(item)}
                 ids = list(dict.fromkeys(key.partition(":")[0] if key.partition(":")[0] in paired else key
                                          for key in ids))
                 by = args.by.strip()
                 permissions = claim_permissions(ids, entries, by, args.since, now=now, claims=claims,
                                                 open_keys=open_keys, take_over=args.take_over)
                 claimed = 0
+                reviews = []
                 for ident, permission in permissions.items():
                     if not permission.allowed:
                         print(f"inbox-read: claim 拒否 {ident} | {permission.reason}。重ねて伺わないでください",
@@ -1706,8 +1778,12 @@ def main(argv: list[str] | None = None) -> int:
                               "（伺っていないと分かったときだけ --take-over）", file=sys.stderr)
                         continue
                     print(f"claim 記録 {ident} | {permission.reason}")
+                    if ident in paired:
+                        reviews.append({"questions": [ask_user_question(q) for q in questions_of(paired[ident])]})
                     claimed += 1
                 print(f"claimed: {claimed} by {by}")
+                for review in reviews:
+                    print(json.dumps(review, ensure_ascii=False))
                 return 0 if claimed == len(permissions) else 2 if claimed else 1
             elif args.action == "answered":
                 already_answered = 0
@@ -1730,24 +1806,7 @@ def main(argv: list[str] | None = None) -> int:
                     ids = [ask.report["id"] for ask in earlier
                            if answer_evidence.answers_to(ask.report, found, ask.open_questions, shared)]
                     refused = [ask for ask in earlier if ask.report["id"] not in ids]
-                import answer_sync
-                decisions = {}
-                for value in args.decision:
-                    key, sep, text = value.partition("=")
-                    if not sep or not key.strip() or not text.strip() or key.strip() in decisions:
-                        raise ValueError("--decision requires one nonempty KEY=ANSWER per key")
-                    decisions[key.strip()] = text.strip()
-                required = answer_sync.handoff_keys(ids, entries, args.handed_off_file.expanduser(),
-                                                    args.handoffs_dir.expanduser())
-                if required - decisions.keys():
-                    raise ValueError("keyed handoff requires --decision KEY=ANSWER for each key: "
-                                     + ", ".join(sorted(required)))
-                if decisions:
-                    answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions,
-                                       state_file=args.state_file, decisions_file=args.decisions_file,
-                                       handed_off_file=args.handed_off_file)
-                elif ids:
-                    record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
+                record_inbox_answers(args, ids, entries)
                 print(f"answered: {len(ids) + already_answered}")
                 for ask in refused:
                     print(f"not marked, no answer after it names this ask or each open question: "
@@ -1760,9 +1819,15 @@ def main(argv: list[str] | None = None) -> int:
                           file=sys.stderr)
                     return 1
             elif args.action == "questions":
+                selected = None
+                if args.id is not None:
+                    if "," in args.id or ":" in args.id:
+                        raise ValueError("--id requires one ask ID without a question number")
+                    selected = checked_answer_ids(args.id, entries)[0]
                 order = [question.id for question in pending_questions(
-                    open_asks(entries, frozenset(), include_superseded=True))]
-                print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims, args.provider),
+                    open_asks(entries, frozenset(), include_superseded=True))] if args.after else None
+                print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims, args.provider,
+                                                by=args.by, ask_id=selected),
                                  ensure_ascii=False, indent=2))
             elif args.json or args.out:
                 claims = checked_claims(claims, now, args.orca, args.claude_projects)

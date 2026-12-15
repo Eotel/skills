@@ -143,7 +143,7 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("t1 ask app/b id=l1\n後の質問\n二行目", body)
         self.assertIn("t2 info app/c id=l2  " + "経" * 160 + "…", body)
         self.assertNotIn("走査の前の質問", body)
-        self.assertIn("未回答の質問 0 件。最後の発言 2026-10-27T03:04:00Z: merge を始めました", body)
+        self.assertIn("未回答の質問 0 件。最後の発言 2026-10-27T12:04:00+09:00: merge を始めました", body)
         self.assertEqual(result.stdout.strip(), f"NEXT_OFFSET={self.inbox.stat().st_size}")
 
     def test_refuses_to_hand_off_a_question_the_lead_already_answered(self) -> None:
@@ -186,7 +186,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("remove:/w/a: 保留", result.stderr)
         self.assertIn("--seen eeeeeeee-ask --seen aaaaaaaa-send", result.stderr)
-        self.assertIn("2026-11-10T00:02:30Z", result.stderr)
+        self.assertIn("2026-11-10T09:02:30+09:00", result.stderr)
         self.assertIn("working", result.stderr)
         self.assertFalse(self.sent.exists())
 
@@ -207,7 +207,7 @@ class HandoffTests(unittest.TestCase):
         sent = json.loads(self.sent.read_text())[-1]
         for shown in (sent, result.stderr):
             self.assertIn("依存更新", shown)
-            self.assertIn(asked, shown)
+            self.assertIn("2026-11-25T00:18:00+09:00", shown)
             self.assertIn("分経過", shown)
         self.assertIn("送信済み", result.stderr)
 
@@ -359,7 +359,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(shown.returncode, 0, shown.stderr)
         queued = json.loads(shown.stdout)["queued_input"]
         self.assertEqual([item.get("handled_at") for item in queued],
-                         ["2026-11-14T00:02:00Z", "2026-11-14T00:03:00+00:00", *([None] * 8)])
+                         ["2026-11-14T09:02:00+09:00", "2026-11-14T09:03:00+09:00", *([None] * 8)])
         self.body.write_text("handoff")
         sent = self.run_tool("--since", str(self.inbox.stat().st_size), "--lead-worktree", "/w/lead",
                              env={"TRIAGE_INBOX": str(self.inbox)})
@@ -369,6 +369,7 @@ class HandoffTests(unittest.TestCase):
         self.assertNotIn(notification([ids[1]]), body)
         self.assertIn(notification([ids[2]]), body)
         self.assertIn("User instruction", body)
+        self.assertIn("未配信の指示（2026-11-14T09:01:00+09:00", body)
 
     def test_lead_state_and_the_handoff_name_open_asks_the_lead_spoke_past_without_its_transcripts_naming_them(
             self) -> None:

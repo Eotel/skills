@@ -14,9 +14,21 @@ from pathlib import Path
 import subprocess
 import sys
 
-import hourly_runtime
-import hourly_shells
-import triage_roles
+
+def failed(error: Exception) -> None:
+    detail = str(error).strip().rpartition("\n")[-1]
+    print(f"error: precheck failed: {type(error).__name__}: {detail}")
+    sys.exit(2)
+
+
+try:
+    import hourly_runtime
+    import hourly_shells
+    import triage_roles
+except Exception as error:
+    if __name__ != "__main__":
+        raise
+    failed(error)
 
 
 def workspace_row(page: dict, workspace: str) -> dict | None:
@@ -99,4 +111,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as error:
+        failed(error)

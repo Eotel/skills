@@ -76,7 +76,8 @@ refuses a missing one, and refuses to run without `TRIAGE_READ_OFFSET`, so it
 never skips `info` on the scheduled run's cursor).
 When the lead's watch stops with unread asks, the hourly run may claim them.
 `claim --take-over` can also take an unread ask claimed by the lead for at
-least 15 minutes. Recent lead sends to an ask's source still block its claim.
+least 15 minutes. Recent lead sends to an ask's source still block its claim
+if sent at or after the ask.
 Confirm each recorded ID in the output before presenting a batch. Exit 2
 indicates a partial batch and exit 1 indicates that every claim was refused.
 It prints every new `ask`, board answer (`info` with `step=board-answer`) and `done`, whatever its source, as a summary line;
@@ -133,8 +134,12 @@ the ask is still open and runs `"$ORCA_BRIEFS_BIN/triage-notify" --kind ask --wa
 with the original text and choices. For partially answered asks, replace only the remaining parts by ID.
 To add advice to the current ask, run `python3 ~/ghq/github.com/Eotel/orca-board/orca_board/commitments.py annotate "$id" "$note"`.
 The hourly Claude tab handles formal Backlog reviews even while the lead watch runs.
-Claim the original questions, send the scheduled handoff, and confirm both together in an
-authorized approval workspace. A board reply cannot authorize a post.
+Claim the original questions with `scripts/inbox_read.py claim "$id" --by triage-hourly`
+and send the scheduled handoff. In an authorized approval workspace, pass the
+JSON line printed for the pair directly to AskUserQuestion. To retrieve the
+pair again, use the `questions` array from
+`scripts/inbox_read.py questions --id "$id" --by triage-hourly`.
+A board reply cannot authorize a post.
 Never rephrase a backlog-post confirmation (an ask whose `backlog_report` phase is
 `review`), and do not add a `後続` citation to it: backlog-post permits the post
 only for an answer to the question and option exactly as `inbox_read.py questions`
@@ -154,10 +159,15 @@ each hourly question whose `covers` names that ask and each known
 questions they cover; a whole-ask question waits for every part. A correction to one part
 updates that part even after the whole ask was delivered. The inbox keeps delivery history
 and reuses the recorded wording and time when the same session relays it.
-For a handoff with decision keys, `inbox_read.py answered` requires
-`--decision KEY=ANSWER` for every key and writes those answers to
-`lead_decisions.py`. New decision text is checked against its recording time.
-A replay of an identical decision uses its existing time. Missing answers write nothing and print the keys.
+For a handoff with decision keys, `scripts/inbox_read.py answered` counts
+explicit decisions recorded after the handoff. Supply the remaining keys with
+`--decision KEY=ANSWER` or `--decision-file FILE` in the JSON Lines format of
+`scripts/lead_decisions.py record-many`. If any are missing, the command prints
+a template path and retry commands without recording answers.
+Replaying a file without timestamps for the same handoff preserves later corrections.
+If a related hourly question already has an answer, correct it first with
+`scripts/hourly_state.py answered` and `--replace-reason-file`. Then update the handoff
+with `scripts/inbox_read.py answered` using `--decision KEY=ANSWER` or a new `decided_at` in the file.
 
 For a decision from before delivery provenance was recorded, a matching `send --ask` entry
 with the same answer and timestamp identifies an automatic decision. If the logs do not establish
@@ -288,6 +298,10 @@ For an individual read, `inbox_read.py open-asks --out FILE`,
 `handoff.py lead-state --out FILE`, and `hourly_state.py stale-asks --from
 SCAN_JSON --out FILE` publish complete JSON atomically without stdout.
 `open-asks --out` implies JSON. `stale-asks --summary` is a separate text mode.
+To inspect saved results, run `scripts/hourly_read.py show NAME [--state STATE] [--key KEY]`.
+The commands at the end of the report specify the run directory with `--dir`.
+Without it, `show` uses the current run. Each line gives the key, state, JST
+timestamp if recorded, and the first 160 characters.
 
 `cleanup_hourly_tabs.py` checks Orca's run, terminal and agent records before closing previous
 scheduled tabs. Each per-tab `keep` or `closed` line includes the run's scheduled
@@ -415,7 +429,8 @@ keys only after that check passes, so a refused handoff is not counted.
 `--decision-ask KEY=ID` binds a decision to its inbox ask (repeat per key).
 The lead defaults to the shared state's appointed worktree; `--lead-worktree`
 overrides it, and `--state-file` selects the shared state for both `send` and
-`lead-state`. `handoff.py lead-state` prints JSON with `worktree` (path),
+`lead-state`. Both display timestamps in JST (+09:00).
+`handoff.py lead-state` prints JSON with `worktree` (path),
 `agents` (states and stop times), `final` (the lead's newest message of its
 own and its time, also while a turn runs or after an API error such as a usage
 limit ended it), `api_error` (that error's text, or null), `transcript` (the
@@ -710,7 +725,11 @@ once and allow notifications; a request from a terminal tab is refused.
 3. 運用担当者へ未提示、提示済み・未回答、回答後も次の作業が停滞している
    依頼を確認する。最新の回答、決定、実際の着手で解消した項目を除き、
    元の質問 ID、決定キー、依頼 ID を再利用する。
-4. 未解消分は定時の報告で運用担当者に直接提示する。未提示の項目を先にし、
+4. 定時の報告には `waiting-list.md` の一覧から解消した項目を除いて貼り付ける。
+   「予約の復旧確認」では予定していた処理の実行履歴を確認し、未実行なら復旧の要否を報告する。
+   保存済みの結果から再生成するには
+   `scripts/hourly_state.py waiting-list --from stale-asks.json --out waiting-list.md` を使う。
+   受信箱の回答や取り下げは解消の候補として確認する。未提示の項目を先にし、
    課題リンク、停滞内容、最終更新と経過時間、必要な回答または次の作業、
    担当を記載する。長い一覧は5件ずつに分ける。提示済みの項目は一覧に残し、
    新しく判断が必要な項目だけ推奨と理由を添えて質問する。

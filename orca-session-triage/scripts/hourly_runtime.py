@@ -84,17 +84,29 @@ def existing_workspace_automations(orca: str, environment: str | None = None) ->
     return found
 
 
+def precheck_reason(record: dict[str, Any]) -> str:
+    if record.get("status") != "skipped_precheck":
+        return ""
+    result = record.get("precheckResult") or {}
+    if message := (result.get("stdout") or "").strip():
+        return message.splitlines()[0]
+    detail = result.get("stderr") or result.get("error") or "理由不明"
+    last = str(detail).strip().rpartition("\n")[-1]
+    return f"exit {result.get('exitCode')}: {last}"
+
+
+def automation_runs(orca: str, automation: dict[str, Any]) -> list[dict[str, Any]]:
+    here = workspace_path(automation.get("workspaceId"))
+    records = orca_result(orca, "automations", "runs", "--id", automation["id"])["runs"]
+    return [run for run in records if run.get("trigger") == "scheduled"
+            and workspace_path(run.get("workspaceId")) == here]
+
+
 def scheduled_runs(orca: str, workspace: str) -> list[dict[str, Any]]:
     """Newest first; skip unrelated automations and manually triggered runs."""
     here = os.path.realpath(workspace)
-    runs = []
-    for automation in hourly_automations(orca):
-        if workspace_path(automation.get("workspaceId")) != here:
-            continue
-        for run in orca_result(orca, "automations", "runs", "--id", automation["id"])["runs"]:
-            if (run.get("trigger") == "scheduled" and
-                    workspace_path(run.get("workspaceId")) == here):
-                runs.append(run)
+    runs = [run for automation in hourly_automations(orca)
+            if workspace_path(automation.get("workspaceId")) == here for run in automation_runs(orca, automation)]
     runs.sort(key=lambda run: run.get("scheduledFor") or run.get("startedAt") or 0, reverse=True)
     return runs
 

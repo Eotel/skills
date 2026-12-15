@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -343,6 +344,15 @@ echo '{"automations":[{"workspaceId":"repo::/w/hourly","id":"a1","prompt":"/orca
         self.claims.unlink()
         first_claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
         self.assertEqual(first_claim.returncode, 0, first_claim.stderr)
+        self.assertEqual(json.loads(first_claim.stdout.splitlines()[-1])["questions"], second["questions"])
+        args = ["questions", "--id", self.ASK[:8]]
+        own = json.loads(self.run_tool("inbox_read.py", *args, "--by", "lead").stdout)
+        self.assertEqual(own["questions"], second["questions"])
+        self.assertEqual([item["claimed_by_self"] for item in own["items"]], [True, True])
+        for flags in ([], ["--by", "another"]):
+            other = json.loads(self.run_tool("inbox_read.py", *args, *flags).stdout)
+            self.assertEqual(other["questions"], [])
+            self.assertEqual([item["id"] for item in other["claimed"]], [f"{self.ASK}:1", f"{self.ASK}:2"])
         self.run_tool("inbox_read.py", "claim", f"{self.ASK}:2", "--by", "/w/another")
         self.assertEqual(self.claimed(), [(self.ASK, "/w/lead")])
         self.claims.unlink()
@@ -1284,20 +1294,337 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(json.loads(self.log.read_text())["answer"], "待つ")
 
     def test_keyed_handoff_requires_each_answer_and_writes_nothing_on_missing_key(self) -> None:
+        self.env["TMPDIR"] = str(self.root)
         text = "merge:repo#1\nkeep:/w/a\n—— 送る直前に道具が足した事実 ——"
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text}])
         self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in ("merge:repo#1", "keep:/w/a")])
         args = ["answered", self.ASK, "--note", "別のタブで答えた", "--state-file", str(self.state),
                 "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
                 "--handoffs-dir", str(self.root / "handoffs")]
-        refused = self.run_tool("inbox_read.py", *args, "--decision", "merge:repo#1=merge する")
+        first = self.root / "first.jsonl"
+        self.write_lines(first, [{"decision": "merge:repo#1", "answer": "merge する"}])
+        refused = self.run_tool("inbox_read.py", *args, "--decision-file", str(first))
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("keep:/w/a", refused.stderr)
         self.assertFalse(self.answers.exists())
-        result = self.run_tool("inbox_read.py", *args, "--decision", "merge:repo#1=merge する",
-                               "--decision", "keep:/w/a=残す")
+        self.assertFalse(self.log.exists())
+        retry = shlex.split(next(line for line in refused.stderr.splitlines() if "--decision-file" in line))
+        self.write_lines(Path(retry[-1]), [{"decision": "keep:/w/a", "answer": "残す"}])
+        result = self.run_tool("inbox_read.py", *retry[2:])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([item["answer"] for item in map(json.loads, self.log.read_text().splitlines())], ["merge する", "残す"])
+
+    def handoff_args(self, *keys: str) -> list[str]:
+        self.env["TMPDIR"] = str(self.root)
+        text = "\n".join((*keys, "—— 送る直前に道具が足した事実 ——"))
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text, "ts": self.AT}])
+        self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in keys])
+        return ["answered", self.ASK, "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
+                "--state-file", str(self.state), "--handoffs-dir", str(self.root / "handoffs")]
+
+    def test_decision_file_syncs_at_the_decision_time_only_to_earlier_questions(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        earlier = self.ask(covers=[first])
+        later = self.ask(key="review", covers=[second])
+        data = json.loads(self.state.read_text())
+        data["questions"][later["id"]]["asked_at"] = "2026-11-14T09:05:00+00:00"
+        self.state.write_text(json.dumps(data))
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:03:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when} for key in (first, second)])
+        result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        questions = json.loads(self.state.read_text())["questions"]
+        self.assertIsNone(questions[later["id"]]["answer"])
+        self.assertEqual(questions[earlier["id"]]["answered_at"], when)
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_batch_keeps_each_handoff_time_separate_from_an_ordinary_ask(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        other = "b1234567-1234-4567-8888-123456789abc"
+        ordinary = "c1234567-1234-4567-8888-123456789abc"
+        args[1] = ",".join([self.ASK, other, ordinary])
+        report = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [
+            {**report, "text": report["text"].replace(second, "")},
+            {**report, "id": other, "text": report["text"].replace(first, "")},
+            {"id": ordinary, "ts": "2026-11-14T09:04:00Z", "kind": "ask", "text": "公開しますか？"}])
+        file = self.root / "decisions.jsonl"
+        times = ["2026-11-14T09:03:00+00:00", "2026-11-14T09:05:00+00:00"]
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": stamp}
+                                for key, stamp in zip((first, second), times, strict=True)])
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        a, b, c = map(json.loads, self.answers.read_text().splitlines())
+        self.assertEqual([(row["id"], row["ts"]) for row in (a, b)], [(self.ASK, times[0]), (other, times[1])])
+        self.assertEqual(c["id"], ordinary)
+        self.assertGreaterEqual(datetime.fromisoformat(c["ts"]), start)
+
+    def test_combining_stamped_decisions_keeps_the_time_of_each_answer(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        question = self.ask(covers=[first, second])
+        file = self.root / "decisions.jsonl"
+        self.write_lines(file, [
+            {"decision": first, "answer": "{answered_at} 残す", "decided_at": "2026-11-14T09:03:00Z"},
+            {"decision": second, "answer": "{answered_at} 保留", "decided_at": "2026-11-14T09:15:00Z"}])
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        saved = json.loads(self.state.read_text())["questions"][question["id"]]
+        self.assertEqual(saved["answer"], "18:03 残す\n18:15 保留")
+        self.assertEqual(saved["answered_at"], "2026-11-14T09:15:00+00:00")
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], saved["answered_at"])
+
+    def test_a_question_combines_decisions_across_separate_handoffs_by_their_own_times(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        other = "b1234567-1234-4567-8888-123456789abc"
+        report = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [
+            {**report, "text": report["text"].replace(second, "")},
+            {**report, "id": other, "text": report["text"].replace(first, "")}])
+        question = self.ask(covers=[first, second])
+        file = self.root / "decisions.jsonl"
+        for ask_id, key, text, at in [(self.ASK, first, "残す", "2026-11-14T09:03:00Z"),
+                                      (other, second, "保留", "2026-11-14T09:15:00Z")]:
+            args[1] = ask_id
+            self.write_lines(file, [{"decision": key, "answer": "{answered_at} " + text, "decided_at": at}])
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            saved = json.loads(self.state.read_text())["questions"][question["id"]]
+            if ask_id == self.ASK:
+                self.assertIsNone(saved["answer"])
+            else:
+                self.assertEqual(saved["answer"], "18:03 残す\n18:15 保留")
+                self.assertEqual(saved["answered_at"], "2026-11-14T09:15:00+00:00")
+
+    def test_a_later_question_does_not_invalidate_an_answer_to_the_original_handoff(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        question = self.ask(covers=[key])
+        data = json.loads(self.state.read_text())
+        data["questions"][question["id"]]["asked_at"] = "2026-11-14T09:04:00Z"
+        self.state.write_text(json.dumps(data))
+        when = "2026-11-14T09:03:00+00:00"
+        self.write_lines(self.log, [{"id": "old", "decision": key, "answer": "残す", "decided_at": when}])
+        before = self.log.read_bytes()
+        for _ in range(2):
+            result = self.run_tool("inbox_read.py", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+        self.assertIsNone(json.loads(self.state.read_text())["questions"][question["id"]]["answer"])
+        self.assertEqual(self.log.read_bytes(), before)
+
+    def test_replaying_an_untimed_file_does_not_answer_a_later_handoff(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        original = json.loads(self.inbox.read_text())
+        later = "b1234567-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [original, {**original, "id": later, "ts": "2026-11-14T09:04:00Z"}])
+        file = self.root / "decisions.jsonl"
+        for stamp in ({"decided_at": "2026-11-14T09:03:00Z"}, {}):
+            self.write_lines(file, [{"decision": key, "answer": "{answered_at} 残す", **stamp}])
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("未回答", result.stderr)
+        self.assertEqual(json.loads(self.log.read_text())["answer"], "18:03 残す")
+        self.assertEqual(json.loads(self.answers.read_text())["id"], self.ASK)
+
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:], "--decision", f"{key}=保留")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.log.read_bytes(), self.answers.read_bytes()
+        replay = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
+
+    def test_retry_command_with_inline_and_file_answers_preserves_each_handoff(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        original = json.loads(self.inbox.read_text())
+        regular = {**original, "id": "c1234567-1234-4567-8888-123456789abc", "text": "次に進めますか"}
+        self.write_lines(self.inbox, [original, regular])
+        batch = [args[0], f"{self.ASK},{regular['id']}", *args[2:]]
+        refused = self.run_tool("inbox_read.py", *batch, "--decision", f"{second}=継続", "--note", "初回")
+        retry = shlex.split(refused.stderr.splitlines()[-1])
+        self.write_lines(Path(retry[-1]), [{"decision": first, "answer": "残す"}])
+        later = "b1234567-1234-4567-8888-123456789abc"
+        for command in [retry[2:], [*args, "--decision", f"{first}=調査", "--note", "訂正"]]:
+            result = self.run_tool("inbox_read.py", *command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.write_lines(self.inbox, [original, regular, {**original, "id": later, "ts": "2026-11-14T09:04:00Z"}])
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:], "--decision", f"{first}=保留",
+                               "--decision", f"{second}=中止")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.log.read_bytes(), self.answers.read_bytes()
+        replay = self.run_tool("inbox_read.py", *retry[2:])
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
+
+    def test_an_untimed_replay_keeps_a_correction_even_when_another_key_determines_the_mark_time(self) -> None:
+        key, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(key, second)
+        file = self.root / "decisions.jsonl"
+        for answer, stamp in (("{answered_at} 残す", "2026-11-14T09:03:00Z"), ("保留", "2026-11-14T09:04:00Z")):
+            self.write_lines(file, [{"decision": key, "answer": answer, "decided_at": stamp},
+                                    {"decision": second, "answer": "削除しない", "decided_at": "2026-11-14T09:05:00Z"}])
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.log.read_bytes(), self.answers.read_bytes()
+        original = json.loads(self.inbox.read_text())
+        later = "b1234567-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [original, {**original, "id": later, "ts": "2026-11-14T09:06:00Z",
+                                               "text": original["text"].replace(second, "")}])
+        self.write_lines(file, [{"decision": key, "answer": "{answered_at} 残す"}])
+        replay = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        pending = self.run_tool("inbox_read.py", "answered", later, *args[2:])
+        self.assertEqual(pending.returncode, 1, pending.stderr)
+        self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
+
+    def test_an_undated_handoff_needs_its_own_first_answer_before_reusing_the_template(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        report = json.loads(self.inbox.read_text())
+        del report["ts"]
+        self.write_lines(self.inbox, [report])
+        question = self.ask(covers=[key])
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:00:00Z"}
+        self.write_lines(self.log, [old])
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        retry = shlex.split(refused.stderr.splitlines()[-1])
+        self.write_lines(Path(retry[-1]), [{"decision": key, "answer": "残す"}])
+        for _ in range(2):
+            result = self.run_tool("inbox_read.py", *retry[2:])
+            self.assertEqual(result.returncode, 0, result.stderr)
+        saved = json.loads(self.state.read_text())["questions"][question["id"]]
+        self.assertEqual(saved["answer"], "残す")
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], saved["answered_at"])
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], saved["answered_at"]])
+
+    def test_explicit_time_is_preserved_on_an_undated_handoff_even_if_the_answer_matches(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        report = json.loads(self.inbox.read_text())
+        del report["ts"]
+        self.write_lines(self.inbox, [report])
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:00:00Z"}
+        self.write_lines(self.log, [old])
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:05:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when}])
+        for _ in range(2):
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], when])
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_repeated_answer_after_a_new_question_supersedes_the_earlier_decision(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        question = self.ask(covers=[key])
+        data = json.loads(self.state.read_text())
+        data["questions"][question["id"]]["asked_at"] = "2026-11-14T09:04:00Z"
+        self.state.write_text(json.dumps(data))
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:03:00Z"}
+        self.write_lines(self.log, [old])
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:05:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when}])
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], when])
+        self.assertEqual(json.loads(self.state.read_text())["questions"][question["id"]]["answered_at"], when)
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_handoff_retry_validates_all_decisions_before_recording_any(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        commands = [shlex.split(line) for line in refused.stderr.splitlines() if " --decisions-file " in line]
+        template = next(self.root.glob("decisions-*.jsonl"))
+        self.write_lines(template, [{"decision": first, "answer": "残す"},
+                                    {"decision": second, "answer": "残す", "decided_at": self.AT}])
+        results = [self.run_tool(command[1], *command[2:]) for command in commands]
+        result = results[-1]
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.answers.exists())
+        self.assertIn("decided_at", result.stderr)
+
+    def test_repeated_answer_after_a_new_handoff_is_recorded_once_and_reusable(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:00:00Z"}
+        self.write_lines(self.log, [old])
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:04:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when}])
+        for extra in (["--decision-file", str(file)], ["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], when])
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_handoff_does_not_reuse_an_automatic_send_without_provenance(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT, "ask_id": self.ASK}])
+        at = "2026-11-14T09:04:00+00:00"
+        self.write_lines(self.log, [{"id": "old", "decision": key, "answer": "残す", "decided_at": at}])
+        self.write_lines(self.answers, [{"id": self.ASK, "note": "残す", "ts": at, "how": "send"}])
+        before = self.answers.read_bytes()
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(key, refused.stderr)
+        self.assertEqual(self.answers.read_bytes(), before)
+
+    def test_handoff_retry_only_needs_unanswered_keys_and_preserves_the_decision_record(self) -> None:
+        first, second = "keep:/w/a", "remove:/w/b"
+        args = self.handoff_args(first, second)
+        self.write_lines(self.log, [
+            {"id": "a", "decision": first, "answer": "残す", "decided_at": "2026-11-14T09:03:00Z"},
+            {"id": "b", "decision": second, "answer": "保留", "decided_at": "2026-11-14T09:00:00Z"}])
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"記録済み: {first}（18:03）", refused.stderr)
+        template = Path(shlex.split(refused.stderr.splitlines()[-1])[-1])
+        self.assertEqual(json.loads(template.read_text()), {"decision": second, "answer": ""})
+        self.assertFalse(self.answers.exists())
+        answer = {"decision": second, "answer": "削除を許可", "decided_at": "2026-11-14T09:04:00Z", "approve": True}
+        before = self.log.read_bytes()
+        for invalid in ([answer, answer], [answer, {"decision": first, "answer": ""}],
+                        [{**answer, "decided_at": self.AT}]):
+            self.write_lines(template, invalid)
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(template))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.log.read_bytes(), before)
+            self.assertFalse(self.answers.exists())
+        self.write_lines(template, [answer])
+        result = self.run_tool("inbox_read.py", *args, "--decision-file", str(template))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.answers.read_text())["id"], self.ASK)
+        saved = self.log.read_bytes()
+        first_row, old, latest = map(json.loads, saved.splitlines())
+        self.assertEqual((first_row["id"], old["id"]), ("a", "b"))
+        self.assertTrue(latest["removal"]["approve"])
+        self.assertEqual(latest["decided_at"], "2026-11-14T09:04:00+00:00")
+        retry = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.log.read_bytes(), saved)
 
     def test_saved_handoff_decisions_override_incidental_keys_and_its_note_does_not_become_the_answer(self) -> None:
         text = "残す判断を伺う\n—— 送る直前に道具が足した事実 ——\n報告: merge:repo#1 は回答済み"

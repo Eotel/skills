@@ -21,8 +21,10 @@ import socket
 import subprocess
 import sys
 import time
+from threading import Thread
 from typing import Any, Protocol
 
+import hourly_runtime
 from inbox_read import complete_end
 
 
@@ -189,6 +191,39 @@ def process(inbox: Path, cursor: Path, send: Callable[[dict[str, object]], None]
     return position
 
 
+def check_prechecks(records: list[dict], marker: Path, workspace: Path) -> None:
+    failures = []
+    for run in records:
+        reason = hourly_runtime.precheck_reason(run)
+        if not reason or hourly_runtime.TURN_WORKING.fullmatch(reason):
+            break
+        failures.append(str(run["id"]))
+    if len(failures) < 2 or marker.exists() and marker.read_text().strip() in failures:
+        return
+    notify = Path.home() / ".local/share/eotel-harness/current/bin/triage-notify"
+    detail = hourly_runtime.precheck_reason(records[0])
+    subprocess.run([str(notify), "--kind", "ask", "--waits-on", "指揮",
+                    f"定時処理の事前検査が{len(failures)}回連続で異常終了しました。"
+                    f"直近の理由は「{detail}」です。hourly_runs.py で登録内容を確認し、復旧をお願いします。"],
+                   cwd=workspace, check=True, timeout=30)
+    marker.write_text(failures[0])
+
+
+def watch_prechecks(orca: str, directory: Path) -> None:
+    while True:
+        try:
+            for automation in hourly_runtime.hourly_automations(orca):
+                workspace = hourly_runtime.workspace_path(automation.get("workspaceId"))
+                if not workspace or not automation.get("enabled", True):
+                    continue
+                scheduled = hourly_runtime.automation_runs(orca, automation)
+                scheduled.sort(key=lambda run: run.get("scheduledFor") or 0, reverse=True)
+                check_prechecks(scheduled, directory / f"precheck-{automation['id']}.alert", Path(workspace))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"precheck alert: {error}", file=sys.stderr)
+        time.sleep(300)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inbox", type=Path, default=Path.home() / ".cache/orca-briefs/triage-inbox.jsonl")
@@ -196,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--once", action="store_true", help="read available records once, then exit")
     args = parser.parse_args(argv)
     tabs = OrcaTabs(shutil.which("orca") or "orca", socket.gethostname())
+    if not args.once and args.inbox == parser.get_default("inbox") and args.cursor == parser.get_default("cursor"):
+        Thread(target=watch_prechecks, args=(tabs.orca, args.cursor.parent), daemon=True).start()
     path = shutil.which("terminal-notifier")
     notifier: Notifier = TerminalNotifier(path) if path else AppleScript()
     try:

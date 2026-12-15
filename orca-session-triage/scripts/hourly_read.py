@@ -14,7 +14,7 @@ safety checks.
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -45,6 +45,13 @@ from rm_check import TOPIC_FIXER_JSON, legacy_topic_worktree, topic_check_output
 RECORD_KEYS = ("name", "command", "exit_code", "stdout", "stderr", "result", "error", "retry", "compared_to", "changes",
                "read_at", "next_offset", "gh_warning")
 DEFAULT_READS = Path("~/.cache/orca-session-triage/reads")
+SAVED_RESULTS = {
+    "stale-asks": "list / id・state・since・question",
+    "pending": "dict / 区分ごとの id・state・since・question",
+    "asana99-status": "list / url・github.state・task",
+    "customer-reply-candidates": "dict / keys",
+    "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
+}
 LOAD_TIMEOUT_FACTOR = 2.5
 SUMMARY_BYTES = 20_000
 PREVIEW_ROWS = 10
@@ -238,6 +245,33 @@ def comparison_data(path: Path, name: str) -> dict[str, dict | str]:
     if name == "tracker-gaps":
         return {row["key"]: row for row in rows}
     return {str(row.get("url") or row.get("task")): row for row in rows}
+
+
+def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | None, str]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if name == "customer-reply-candidates":
+        for key in data["keys"]:
+            yield key, "keys", "candidate", "-", key
+    elif name == "asana99-status":
+        for item in data:
+            github = item.get("github") or {}
+            stamp = github.get("merged_at") or github.get("closed_at") or github.get("approved_at") or github.get("commented_at")
+            yield item.get("url") or item["task"], name, github.get("state") or "-", stamp, item["task"]
+    else:
+        sections = {"stale-asks": data} if name == "stale-asks" else data
+        for section, rows in sections.items():
+            for item in rows:
+                stamp = next((item[k] for k in ("since", "asked_at", "opened_at", "started_at", "promised_at",
+                                                "left_at", "sent_at") if item.get(k)), "")
+                text = next((item[k] for k in ("question", "original", "task", "text", "final_message", "symptom")
+                             if item.get(k)), (item.get("info") or {}).get("text") or "-")
+                key = item.get("tool_use_id") or hourly_state.stale_id(item)
+                yield key, section, item.get("state") or section, stamp, text
+
+
+def saved_commands(directory: Path, *, available_only: bool = True) -> str:
+    return "\n".join(f"{shape} | " + shlex.join([str(Path(__file__).resolve()), "show", name, "--dir", str(directory)])
+                     for name, shape in SAVED_RESULTS.items() if not available_only or (directory / f"{name}.json").is_file())
 
 
 def has_partial_asana_output(directory: Path, record: dict) -> bool:
@@ -627,6 +661,10 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
             print_completion(result, emit, gh_warning)
             finished[result["name"]] = result
     retry_network(tasks, finished, directory, timeout, None, reachable, emit, gh_warning)
+    if finished["stale-asks"]["exit_code"] == 0:
+        source = Path(finished["stale-asks"]["result"])
+        rows = json.loads(source.read_text(encoding="utf-8"))
+        emit(hourly_state.waiting_list(rows, directory / "waiting-list.md"))
     return [finished[task.name] for task in tasks]
 
 
@@ -651,6 +689,11 @@ def print_scan_recovery(args: argparse.Namespace, root: Path, scan: dict, emit: 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    show = parser.add_subparsers(dest="action").add_parser("show", help="display a saved hourly read without running commands")
+    show.add_argument("name", choices=SAVED_RESULTS)
+    show.add_argument("--dir", type=Path, help="saved run directory (default: current under --output-root)")
+    show.add_argument("--state", help="match the state or section name")
+    show.add_argument("--key", help="match a result key")
     parser.add_argument("--workspace", default=hourly_runtime.workspace_path(
         os.environ.get("ORCA_WORKTREE_ID") or os.environ.get("ORCA_WORKTREE_PATH")),
         help="the hourly workspace whose old scheduled tabs cleanup may close")
@@ -667,6 +710,16 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--resume-scan", type=Path, metavar="SCAN_JSON",
                       help="run the four scan followups from a complete saved scan")
     args = parser.parse_args(argv)
+    if args.action == "show":
+        directory = (args.dir or args.output_root / "current").expanduser()
+        try:
+            for key, section, state, at, text in saved_lines(args.name, directory / f"{args.name}.json"):
+                if args.state in (None, section, state) and (args.key is None or args.key == key):
+                    print(f"{key} | {state} | {scan_sessions.jst_timestamp(at) or '-'} | {' '.join(text.split())[:160]}")
+            return 0
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+            print(f"hourly read show: {args.name}: {error}", file=sys.stderr)
+            return 1
     if args.timeout <= 0 or not (args.scan_prs or args.resume_scan or args.workspace):
         parser.error("--workspace (or ORCA_WORKTREE_ID) and a positive --timeout are required")
     try:
@@ -685,7 +738,8 @@ def main(argv: list[str] | None = None) -> int:
             latest.replace(root / "current")
         results_path = directory / "results.json"
         footer = f"results: {results_path}（命令ごとの記録の配列。各記録の鍵: {'・'.join(RECORD_KEYS)}）"
-        remaining = SUMMARY_BYTES - len((footer + "\n").encode()) - 128
+        remaining = SUMMARY_BYTES - len((footer + "\n").encode()) - 128 - len(
+            saved_commands(directory, available_only=False).encode())
         omitted = 0
 
         def emit(message: str) -> None:
@@ -713,6 +767,7 @@ def main(argv: list[str] | None = None) -> int:
             json_output.emit(results, results_path)
             for result in results:
                 print_read(result, now, emit)
+            print(saved_commands(directory))
             print(footer)
             return int(any(result["exit_code"] != 0 for result in results))
         inbox = read_inbox(directory, timeout, emit)
@@ -762,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
             emit(f"review queue: {queue_path}（{len(queue['rows'])} 行）／分類: orca-row-classify {directory}")
         if omitted:
             print(f"標準出力の上限により {omitted} 行省略。詳細は results の JSON を参照してください。")
+        print(saved_commands(directory))
         print(footer)
         return int(any(result["exit_code"] != 0 for result in results))
     except (OSError, ValueError) as error:

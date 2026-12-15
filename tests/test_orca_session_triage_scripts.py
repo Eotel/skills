@@ -9345,12 +9345,12 @@ class HandoffProposalTests(unittest.TestCase):
         result = json.loads(shown)
         self.assertEqual(result["worktree"], "/w/lead")
         self.assertEqual(result["agents"][0]["state"], "done")
-        self.assertEqual(result["agents"][0]["stopped_at"], scan.iso_time(agent["stateStartedAt"]))
-        self.assertEqual(result["final"], {"at": "2026-10-01T01:00:00Z", "text": "latest"})
-        self.assertEqual(result["pending_questions"], [{"id": "pending", "asked_at": "2026-10-01T02:00:00Z", **question}])
+        self.assertEqual(result["agents"][0]["stopped_at"], scan.jst_timestamp(scan.iso_time(agent["stateStartedAt"])))
+        self.assertEqual(result["final"], {"at": "2026-10-01T10:00:00+09:00", "text": "latest"})
+        self.assertEqual(result["pending_questions"], [{"id": "pending", "asked_at": "2026-10-01T11:00:00+09:00", **question}])
         self.assertEqual(result["terminals"], [{"handle": "lead-tab", "screen_tail": ["latest", "❯"]}])
         self.assertEqual([(item["text"], item["enqueued_at"]) for item in result["queued_input"]],
-                         [("undelivered", "2026-10-01T02:01:00Z")])
+                         [("undelivered", "2026-10-01T11:01:00+09:00")])
         self.assertIsInstance(result["queued_input"][0]["minutes"], int)
         self.assertEqual(run.call_count, 3)
 
@@ -9392,12 +9392,12 @@ class HandoffProposalTests(unittest.TestCase):
         self.assertIn("id=after | Merge? | Wait", summary)
         self.assertNotIn("id=before", summary)
         result = json.loads(shown)
-        self.assertEqual(result["final"], {"at": "2026-11-09T01:10:00Z", "text": "まとめました"})
-        self.assertEqual(result["answered"], [{"id": "after", "asked_at": "2026-11-09T01:20:00Z",
-                                               "answered_at": "2026-11-09T01:21:00Z", "answers": {"Merge?": "Wait"},
+        self.assertEqual(result["final"], {"at": "2026-11-09T10:10:00+09:00", "text": "まとめました"})
+        self.assertEqual(result["answered"], [{"id": "after", "asked_at": "2026-11-09T10:20:00+09:00",
+                                               "answered_at": "2026-11-09T10:21:00+09:00", "answers": {"Merge?": "Wait"},
                                                "notes": {"Merge?": "CI の後で"}}])
         self.assertEqual(result["transcript"], str(self.projects / "-w-lead" / "lead.jsonl"))
-        self.assertEqual(result["user_messages"], [{"at": "2026-11-09T01:30:00Z", "text": "続けて"}])
+        self.assertEqual(result["user_messages"], [{"at": "2026-11-09T10:30:00+09:00", "text": "続けて"}])
 
     def test_lead_state_clears_only_a_connection_error_followed_by_a_new_reply_and_running_line(self) -> None:
         self.state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
@@ -9448,10 +9448,10 @@ class HandoffProposalTests(unittest.TestCase):
 
         self.assertEqual(code, 0, err)
         result = json.loads(shown)
-        self.assertEqual(result["user_messages"], [{"at": "2026-11-14T01:00:00Z", "text": "MUSE は出してよい"}])
+        self.assertEqual(result["user_messages"], [{"at": "2026-11-14T10:00:00+09:00", "text": "MUSE は出してよい"}])
         self.assertEqual([(item["at"], item["kind"]) for item in result["matches"]], [
-            ("2026-11-14T01:00:00Z", "user"), ("2026-11-14T01:02:00Z", "assistant"),
-            ("2026-11-14T01:03:00Z", "AskUserQuestion"), ("2026-11-14T01:04:00Z", "tool_result")])
+            ("2026-11-14T10:00:00+09:00", "user"), ("2026-11-14T10:02:00+09:00", "assistant"),
+            ("2026-11-14T10:03:00+09:00", "AskUserQuestion"), ("2026-11-14T10:04:00+09:00", "tool_result")])
         self.assertIn("release", result["matches"][2]["text"])
         self.assertEqual(result["matches"][3]["text"], "muse: CI passed")
 
@@ -9475,7 +9475,7 @@ class HandoffProposalTests(unittest.TestCase):
                 args, 0, json.dumps({"result": replies[tuple(args[1:-1])]}))):
             _, shown, _ = self.call("lead-state")
             partial = json.loads(shown)["pending_questions"][0]
-            self.assertEqual(partial["questions"][0]["answered_elsewhere"], "2026-11-14T01:02:00Z")
+            self.assertEqual(partial["questions"][0]["answered_elsewhere"], "2026-11-14T10:02:00+09:00")
             self.assertNotIn("answered_elsewhere", partial["questions"][1])
             self.assertNotIn("close_selector", partial)
             write_jsonl(self.root / "answers.jsonl", [
@@ -9485,7 +9485,7 @@ class HandoffProposalTests(unittest.TestCase):
 
         self.assertEqual(code, 0, err)
         call = json.loads(shown)["pending_questions"][0]
-        self.assertEqual(call["answered_elsewhere"], "2026-11-14T01:03:00+00:00")
+        self.assertEqual(call["answered_elsewhere"], "2026-11-14T10:03:00+09:00")
         self.assertEqual(call["questions"][1]["answer_source"], "ask-answers ask-one:2")
         self.assertEqual([shlex.split(command) for command in call["close_selector"]], [[
             str(Path(handoff.NOTIFY).with_name("close-selector").expanduser()), "term_lead", "release's approval", "merge"]])
@@ -9559,7 +9559,7 @@ class HandoffProposalTests(unittest.TestCase):
         self.assertIn("指揮の今（lead）", body)
         self.assertIn("last reply", body)
         self.assertIn("pending instruction", body)
-        self.assertRegex(body, r"2026-10-01T01:00:00Z、\d+ 分経過")
+        self.assertRegex(body, r"2026-10-01T10:00:00\+09:00、\d+ 分経過")
 
 
 class HourlyStateTests(unittest.TestCase):
@@ -10033,6 +10033,10 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(result[0]["state"], "lost_schedule")
         self.assertIn("Release status", result[0]["question"])
+        report = self.root / "waiting-list.md"
+        hourly_state.waiting_list(result, report)
+        self.assertIn("予約の復旧確認 1 件", report.read_text())
+        self.assertIn("Release status", report.read_text())
 
     def test_stale_asks_marks_an_ask_whose_related_issues_are_all_closed(self) -> None:
         saved = self.root / "scan.json"
@@ -10576,6 +10580,23 @@ class HourlyStateTests(unittest.TestCase):
             self.assertEqual(kept["user:decision"]["resolution_candidates"][0]["text"], "変更する")
             self.assertFalse(kept["merge:acme/app#12"].get("resolution_candidates"))
             self.assertFalse(kept["user:unrelated"].get("resolution_candidates"))
+
+    def test_an_earlier_inbox_answer_is_a_candidate_without_closing_the_presentation(self) -> None:
+        saved = self.source("scan.json", "[]")
+        key = "answer:lane::abc12345"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": "abc12345-0000", "kind": "ask", "ts": "2026-11-19T00:00:00Z", "worktree": "lane"}])
+        write_jsonl(self.root / "answers.jsonl", [
+            {"id": "abc12345-0000", "ts": "2026-11-19T00:12:00Z", "how": "send", "note": "確認済み"}])
+        self.call("presented", "--key", key, "--text-file", self.source("item.txt", "実行しますか？"),
+                  "--since", "2026-11-19T00:00:00Z")
+        for args in (["pending"], ["stale-asks", "--from", saved]):
+            code, result = self.call(*args)
+            self.assertEqual(code, 0)
+            [item] = result["presented"] if isinstance(result, dict) else result
+            self.assertEqual(item["state"], "提示済み・未回答")
+            [proof] = item["resolution_candidates"]
+            self.assertIn("受信箱で回答済み（11/19 09:12・send）", proof["text"])
 
     def test_stale_asks_marks_an_ask_the_lead_spoke_past_without_its_transcripts_naming_it(self) -> None:
         saved = self.root / "scan.json"
@@ -11168,6 +11189,8 @@ class HourlyStateTests(unittest.TestCase):
             ("/w/fix-login", "stopped_after_answer", "2026-10-28T03:00:00+00:00"),
             ("/w/orca-deeplink-pr", "unasked", "2026-10-28T11:02:30Z")])
         rpt_ui, report, fix_login, deeplink = stale
+        self.assertEqual([item["id"] for item in stale],
+                         [item["ask"]["id"] for item in stale[:3]] + ["row:/w/orca-deeplink-pr"])
         self.assertEqual((report["ask"]["marked"], [answer["source"] for answer in report["candidates"]]),
                          (True, ["lead_decisions answer:report-decisions::figma-3"]))
         self.assertIn("deploy してよい", fix_login["answer"]["text"])
@@ -11256,7 +11279,7 @@ class HourlyStateTests(unittest.TestCase):
                          [("rejected", "lead", "2026-11-05T10:39:58Z", "2026-11-06T00:04:38Z", question["questions"])])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue())["rejected"], [
-            {"id": "after", "asked_at": "2026-11-05T10:39:58Z", "closed_at": "2026-11-06T00:04:38Z", **question}])
+            {"id": "after", "asked_at": "2026-11-05T19:39:58+09:00", "closed_at": "2026-11-06T09:04:38+09:00", **question}])
 
     def test_stale_asks_shows_the_pr_review_beside_its_merge_question(self) -> None:
         review_dir = self.root / "review"
@@ -12053,6 +12076,57 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_waiting_list_separates_work_after_an_answer_and_user_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            report = Path(root) / "waiting-list.md"
+            counts = hourly_state.waiting_list([
+                {"id": "a", "state": "stopped_after_answer", "question": "再開待ち"},
+                {"id": "missing", "state": "回答済み・作業場なし"},
+                {"id": "b", "state": "unanswered_user_comment", "question": "進捗の問い合わせ"},
+            ], report)
+            self.assertIn("回答後の停滞 2 件", counts)
+            self.assertIn("担当の未回答 1 件", counts)
+            self.assertIn("提示済み・未回答 0 件", counts)
+            for text in ("再開待ち", "missing", "進捗の問い合わせ"):
+                self.assertIn(text, report.read_text())
+
+    def test_saved_pending_matches_section_and_state(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "pending.json").write_text(json.dumps({
+                "presented": [{"id": "a", "state": "提示済み・未回答"}], "requests": [{"id": "b"}]}))
+            for state in ("presented", "提示済み・未回答"):
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(hourly.main(["show", "pending", "--dir", root, "--state", state]), 0)
+                self.assertEqual(out.getvalue().splitlines(), ["a | 提示済み・未回答 | - | -"])
+
+    def test_waiting_list_and_show_read_the_saved_run_without_starting_another_scan(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            rows = [{"row": f"/w/lane{i}", "state": "unasked", "since": f"2026-12-03T0{i}:00:00Z",
+                     "question": f"判断 {i}"} for i in reversed(range(6))]
+            rows.extend([{"id": "later", "question": "判断済み", "state": "settled"},
+                         {"id": "shown", "question": "回答待ち", "state": "提示済み・未回答",
+                          "since": "2026-12-02T05:00:00Z"}])
+            source = directory / "stale-asks.json"
+            source.write_text(json.dumps(rows))
+            report = directory / "waiting-list.md"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(hourly_state.main(["waiting-list", "--from", str(source), "--out", str(report)]), 0)
+            body = report.read_text()
+            self.assertEqual(body.count("## 未提示"), 2)
+            self.assertLess(body.index("判断 0"), body.index("判断 5"))
+            self.assertLess(body.index("判断 5"), body.index("回答待ち"))
+            self.assertNotIn("判断済み", body)
+            self.assertIn("09:00", body)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(hourly.main(["show", "stale-asks", "--dir", root, "--state", "unasked",
+                                              "--key", "row:/w/lane2"]), 0)
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+            self.assertIn("判断 2", out.getvalue())
+            self.assertIn("11:00", out.getvalue())
+
     def test_timeout_stops_a_scan_grandchild_before_it_can_write_more_output(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
@@ -12543,6 +12617,8 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(json.loads((run_dir / "scan.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "lead-state.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "asana99-status.json").read_text()), [])
+            self.assertTrue((run_dir / "waiting-list.md").is_file())
+            self.assertIn("show stale-asks", out.getvalue())
             self.assertEqual(json.loads((run_dir / "tracker-gaps.json").read_text()), {"gaps": [], "new": [], "gone": []})
             self.assertIn("topic unavailable", (run_dir / "topic-check.stderr").read_text())
             self.assertIn("topic-check: exit 7", out.getvalue())
@@ -12969,7 +13045,7 @@ class HourlyRunsTests(unittest.TestCase):
                      "workspaceId": "repo::/w/triage"},
                     {"status": "skipped_precheck", "scheduledFor": 1793080800000, "startedAt": 1793080828333,
                      "terminalPaneKey": None, "workspaceId": "repo::/w/triage",
-                     "precheckResult": {"exitCode": 1, "stdout": "skip: a scheduled turn is working\n"}}]
+                     "precheckResult": {"exitCode": 1, "stdout": "skip: a scheduled turn in /w/triage is working\n"}}]
             with patch.object(hourly_runtime, "scheduled_runs", return_value=runs), \
                     patch.object(Path, "home", return_value=home), redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(hourly_runs.main(["--workspace", "/w/triage"]), 0)
@@ -12979,7 +13055,7 @@ class HourlyRunsTests(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines(), [
             f"{local(1793084400000)} | completed | started {local(1793084415827)} | - | pane tab:leaf | {transcript}",
             f"{local(1793080800000)} | skipped_precheck | started {local(1793080828333)}"
-            " | skip: a scheduled turn is working | pane - | -",
+            " | skip: a scheduled turn in /w/triage is working | pane - | -",
         ])
 
     def test_set_prompt_replaces_the_triage_automations_prompt_and_fails_when_orca_reads_back_another(self) -> None:
@@ -13278,6 +13354,13 @@ class InboxReadTests(unittest.TestCase):
                 for claimant in (by, Path(by).name):
                     refused = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids))
                     self.assertFalse(any(item.allowed for item in refused.values()))
+                newer = dict(review, ts="2026-11-20T10:02:01+09:00")
+                allowed = inbox_read.claim_permissions(ids, [newer], by, open_keys=frozenset(ids))
+                self.assertTrue(all(item.allowed for item in allowed.values()))
+                earlier_review = dict(review, ts="2026-11-20T10:01:59+09:00")
+                denied = inbox_read.claim_permissions(ids, [earlier_review], by, open_keys=frozenset(ids))
+                self.assertFalse(any(item.allowed for item in denied.values()))
+                self.assertIn("10:01:59", denied[ids[0]].reason)
                 for stamp in (since, "2026-11-20T10:03:00+09:00"):
                     handoff.SavedHandoff("引き継ぎ", "ask", [], stamp, 0).save(handoff.HANDOFFS, datetime.fromisoformat(stamp))
                     result = stopcheck.claim_call(hook, Path(tmp), {0: ids[:1], 1: ids[1:]}, [review], "orca")
@@ -14686,6 +14769,20 @@ class StopCheckTests(unittest.TestCase):
         with (patch.dict(os.environ, {"ORCA_PANE_KEY": "hourly-pane", "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
               patch.object(hourly_state, "DEFAULT_READS", reads),
               patch.object(stopcheck.lead_decisions, "DEFAULT_LOG", log)):
+            for report in ("DEMO-1・2", "DEMO-1〜3", "DEMO-1、2を確認しました。", "DEMO-1、2 は返信済みです。",
+                           "**DEMO-1・2** は返信済み", "`DEMO-1〜3` は返信済み", "DEMO-1、2（返信待ち）",
+                           "| DEMO-1・2 | 対応中 |", "DEMO-1、2〜3", "DEMO-1・2 → 返信待ち",
+                           "DEMO-1・2 ※確認待ち"):
+                with self.subTest(report=report):
+                    self.assertIsNone(stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca))
+            for report in ("DEMO-1・20", "DEMO-1、2件の取込を確認中", "DEMO-1、2 件を確認中", "DEMO-1、2月末",
+                           "DEMO-1、2:30 に確認", "DEMO-1、2/15 に確認", "DEMO-1〜3時",
+                           "DEMO-1、2週間後に再確認", "DEMO-1、2営業日以内に返信", "DEMO-1、2行を取り込み済み",
+                           "DEMO-1、2〜3営業日で回答", "DEMO-1、2~3 日後", "DEMO-1、2～3営業日で回答",
+                           "DEMO-1、2-3営業日で回答", "DEMO-1、2％の差異を確認"):
+                with self.subTest(report=report):
+                    reason = stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca)
+                    self.assertIn("DEMO-2", reason or "")
             blocked = stopcheck.decide(hook, self.root, orca=orca)
             self.assertEqual(blocked["decision"], "block")
             self.assertIn("DEMO-1", blocked["reason"])
