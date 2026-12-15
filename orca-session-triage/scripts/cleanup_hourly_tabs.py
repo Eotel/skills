@@ -87,16 +87,21 @@ def pane_done(agents: list[dict], pane: str) -> bool:
         agent for agent in agents if pane in (agent.get("paneKey"), agent.get("parentPaneKey"))])
 
 
-def still_done(orca: str, workspace: str, pane: str) -> bool:
-    return pane_done([agent for w in worktree_page(orca)["worktrees"]
-                      if os.path.realpath(w["path"]) == os.path.realpath(workspace)
-                      for agent in w.get("agents") or []], pane)
+def still_done(orca: str, workspace: str, pane: str, detached_status: Path | None = None) -> bool:
+    owners = [agent for w in worktree_page(orca)["worktrees"]
+              if os.path.realpath(w["path"]) == os.path.realpath(workspace)
+              for agent in w.get("agents") or [] if pane in (agent.get("paneKey"), agent.get("parentPaneKey"))]
+    if not owners and detached_status:
+        saved = saved_sessions(detached_status, workspace).get(pane)
+        return bool(saved and all_done([saved.agent]))
+    return pane_done(owners, pane)
 
 
 def scheduled_tabs(workspace: str, terminals: list[dict], agents: list[dict], runs: list[dict],
                    screens: scan_sessions.Screens, now: datetime) -> dict[str, str]:
     """Identify finished non-hourly automation tabs by their own conversation, even after a pane was restored."""
     sessions = triage_providers.agent_sessions(Path(workspace))
+    live = hourly_runtime.live_panes([term for term in terminals if not term.get("_environment")])
     found = {}
     for term in terminals:
         handle, pane = term.get("handle"), hourly_runtime.pane_key(term)
@@ -109,6 +114,12 @@ def scheduled_tabs(workspace: str, terminals: list[dict], agents: list[dict], ru
         matches = [run for run in runs if (run.get("usage") or {}).get("providerSessionId") == session.id
                    and hourly_runtime.workspace_path(run.get("workspaceId")) == workspace]
         if len(matches) != 1 or matches[0].get("trigger") != "scheduled" or matches[0].get("status") != "completed":
+            continue
+        recorded = matches[0].get("terminalPaneKey")
+        if recorded and recorded != pane:
+            continue
+        if not recorded and any(key != pane and key in live and other.id == session.id
+                                for key, other in sessions.items()):
             continue
         screen = scan_sessions.rendered(screens.get((None, handle)))
         if (not screen or scan_sessions.composer_empty(screen, session.provider.agent_id) is not True
@@ -129,7 +140,8 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
     no run record names comes with None while its agents are done: it closes only on a usage-limit screen."""
     sessions = sessions or {}
     recorded = [session.transcript for session in sessions.values() if session.transcript]
-    latest = hourly_runtime.latest_run(runs, hourly_runtime.live_panes(terminals))
+    live = hourly_runtime.live_panes(terminals)
+    latest = hourly_runtime.latest_run(runs, live)
     without_pane = [run for run in runs if not run.get("terminalPaneKey")]
     for term in terminals:
         if hourly_runtime.workspace_path(term.get("worktreeId")) != os.path.realpath(workspace):
@@ -141,6 +153,12 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
         matches = [run for run in runs if run.get("terminalPaneKey") == pane]
         saved = sessions.get(pane)
         if not matches and term.get("connected") and saved and saved.transcript:
+            if any(key != pane and key in live and
+                   (saved.session_id and saved.session_id == other.session_id
+                    or other.transcript and saved.transcript.resolve() == other.transcript.resolve())
+                   for key, other in sessions.items()):
+                print(f"keep: {tab_label(term, [])}: multiple connected tabs share this conversation")
+                continue
             candidates = [run for run in without_pane if run.get("status") in ENDED_RUNS]
             if not term.get("orphaned"):
                 candidates = [run for run in candidates if saved.session_id and pane_done(agents, pane)
@@ -152,7 +170,8 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
                         if agent.get("paneKey") == pane or agent.get("parentPaneKey") == pane]
         if not owned_agents and term.get("orphaned") and saved and saved.agent:
             owned_agents = [saved.agent]
-        if latest and not latest.get("terminalPaneKey") and latest in matches:
+        if any(not run.get("terminalPaneKey") and (not latest or runs.index(run) <= runs.index(latest))
+               for run in matches):
             print(f"keep: {label}: latest scheduled run")
             continue
         if not matches:
@@ -395,7 +414,9 @@ def close_unrecorded(args: argparse.Namespace, term: dict, protected: Callable[[
         return
     read = hourly_runtime.orca_result(args.orca, "terminal", "read", "--terminal", term["handle"], "--screen")
     screen = read.get("terminal") or read
-    if not ended_on_usage_limit(screen) or screen_blockers(term, screen) or protected(term["handle"]):
+    if (not ended_on_usage_limit(screen) or screen_blockers(term, screen) or protected(term["handle"])
+            or not still_done(args.orca, args.workspace, hourly_runtime.pane_key(term),
+                              args.agent_status_file if term.get("orphaned") else None)):
         print(f"keep: {label}: run の記録に無い")
         return
     hourly_runtime.orca_result(args.orca, "terminal", "close", "--terminal", term["handle"])
@@ -501,7 +522,8 @@ def main(argv: list[str] | None = None) -> int:
                     or not no_pending_questions(args.state_file, run["terminalPaneKey"])):
                 print(f"keep: {label}: 未回答の質問または保留中のタブ")
                 continue
-            if not term.get("orphaned") and not still_done(args.orca, args.workspace, run["terminalPaneKey"]):
+            if not still_done(args.orca, args.workspace, run["terminalPaneKey"],
+                              args.agent_status_file if term.get("orphaned") else None):
                 print(f"keep: {label}: agent or background work is active or unknown")
                 continue
             hourly_runtime.orca_result(args.orca, "terminal", "close", "--terminal", term["handle"])

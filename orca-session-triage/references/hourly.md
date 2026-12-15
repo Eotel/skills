@@ -318,7 +318,9 @@ line of its final message that asks the user something as
 the script requires one transcript whose scheduled prompt matches the run's
 start time. When a run has no pane key, cleanup matches a connected tab by
 the provider session ID and transcript saved by Orca's agent hooks. It requires
-a unique match and a live agent record for that pane. For a detached tab
+a unique match and a live agent record for that pane. If several connected
+tabs share the conversation, only a pane explicitly named in the run can
+close. For a detached tab
 (`orphaned`), the saved pane record and matching transcript suffice.
 The latest run, tabs with an open inbox ask or active hold, and interrupted
 sessions stay open. Each tab gets one
