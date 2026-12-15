@@ -3040,7 +3040,8 @@ def handoff_names(row: Mapping) -> set[str]:
     return names
 
 
-def with_automation_workspaces(rows: list[dict], orca: str) -> list[dict]:
+def with_automation_workspaces(rows: list[dict], orca: str, *, worktrees: list[dict], terminals: list[dict],
+                               screens: Screens) -> list[dict]:
     """Read automation ownership once per Orca environment and retain each referenced workspace."""
     import hourly_runtime
     inventories = {}
@@ -3056,6 +3057,18 @@ def with_automation_workspaces(rows: list[dict], orca: str) -> list[dict]:
         row["automation_workspaces"] = names
         row["automation_blocker"] = errors.get(row.get("environment")) or "; ".join(
             f"自動実行『{name}』の作業場" for name in names)
+    local = {w["path"]: w.get("agents") or [] for w in worktrees if not w.get("_environment")}
+    scheduled = [row for row in rows if not row.get("environment") and row["automation_workspaces"]
+                 and row.get("done_cards")]
+    if scheduled:
+        import cleanup_hourly_tabs
+        try:
+            runs = hourly_runtime.orca_result(orca, "automations", "runs")["runs"]
+            for row in scheduled:
+                row["scheduled_tabs"] = cleanup_hourly_tabs.scheduled_tabs(
+                    row["path"], terminals, local.get(row["path"], []), runs, screens, datetime.now(timezone.utc))
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+            print(f"定時実行のタブを確認できません: {error}", file=sys.stderr)
     return rows
 
 
@@ -3240,7 +3253,16 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
                 row["reasons"].append(reason)
         row["cleanup_blockers"] = blockers
         if blocker := row.get("automation_blocker"):
-            row.update(closable=[], open_pr_cleanup=False)
+            eligible = row.get("scheduled_tabs") or {}
+            verdict = row.get("verdict") or {}
+            if (blockers or (verdict.get("class") or row["class"]) != "finished" or verdict.get("needs_user")
+                    or row.get("prompt_waiting") or row.get("screen_progress") or row.get("stop")
+                    or any(a.get("state") != "done" or a.get("turn") != "done" for a in row.get("agents") or [])):
+                eligible = {}
+            row["open_pr_cleanup"] = False
+            row["closable"] = [handle for handle in row.get("closable") or [] if handle in eligible]
+            row["meaningful_tabs"] = [term["handle"] for term in row.get("terminals") or []
+                                      if term.get("handle") and term["handle"] not in row["closable"]]
         promises = undelivered_handoffs(row, state)
         due = [item for item in promises if promise_due(item, now)]
         if promises:
@@ -3933,8 +3955,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                             "the scan's) through close_tabs.py, which reads each tab again just before closing it, "
                             "and name each other tab such a row keeps, with why: one `NAME: HANDLE: CLOSED|KEPT -> "
                             "why` line per tab. A row with cleanup blockers, one the lead's removal answer keeps, "
-                            "an automation's workspace, an undelivered handoff's destination, and a row "
-                            "the topic check holds keep their tabs. Exits 1 only when Orca refused to close a tab")
+                            "an undelivered handoff's destination, and a row the topic check holds keep their tabs. "
+                            "Automation workspaces stay and only verified finished scheduled tabs can close there. "
+                            "Exits 1 only when Orca refused to close a tab")
     views.add_argument("--wake", action="store_true",
                        help="with --from, print one line per row an API failure or interruption stopped: name | its agent's tab | "
                             "what it needs (通信断: wake it, 利用上限: wait until it resets, ログイン切れ: a person "
@@ -4736,7 +4759,7 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         pass
     if not args.ps_json:
-        rows = with_automation_workspaces(rows, args.orca)
+        rows = with_automation_workspaces(rows, args.orca, worktrees=worktrees, terminals=terminals, screens=screens)
     rows = with_verdicts(rows, verdicts)
     rows = constrain(rows, known_tabs)
     for row in rows:
@@ -4935,11 +4958,12 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
             *(row.get("cleanup_blockers") or []),
             *([f"指揮の回答: {' '.join(str(decision.get('answer') or '').split())[:80]}"]
               if decision and not decision.get("allows_removal") else []),
-            *([row["automation_blocker"]] if row.get("automation_blocker") else []),
             *(["未配信の約束の送り先"] if row.get("pending_handoffs") else [])])
         for handle in tabs:
             if held:
                 print(f"{name}: {handle}: KEPT -> {held}")
+            elif row.get("automation_blocker") and handle not in (row.get("scheduled_tabs") or {}):
+                print(f"{name}: {handle}: KEPT -> {row['automation_blocker']}")
             elif handle in closable:
                 own = [kept for kept in saved
                        if kept.get("environment") == row.get("environment") and kept["path"] == row["path"]]

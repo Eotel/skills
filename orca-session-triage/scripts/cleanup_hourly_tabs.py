@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ from typing import Any
 
 import hourly_runtime
 import hourly_state
+import inbox_read
 from commitment_store import read_document
 import orca_agent_status
 import scan_sessions
@@ -76,7 +78,47 @@ LIMIT_HEAD = 80
 
 def all_done(agents: list[dict[str, Any]]) -> bool:
     return bool(agents) and all(agent.get("state") == "done" and (agent.get("mainAgent") or {}).get("state") == "done"
+                                and not agent.get("interrupted")
                                 for agent in agents)
+
+
+def pane_done(agents: list[dict], pane: str) -> bool:
+    return any(agent.get("paneKey") == pane for agent in agents) and all_done([
+        agent for agent in agents if pane in (agent.get("paneKey"), agent.get("parentPaneKey"))])
+
+
+def still_done(orca: str, workspace: str, pane: str) -> bool:
+    return pane_done([agent for w in worktree_page(orca)["worktrees"]
+                      if os.path.realpath(w["path"]) == os.path.realpath(workspace)
+                      for agent in w.get("agents") or []], pane)
+
+
+def scheduled_tabs(workspace: str, terminals: list[dict], agents: list[dict], runs: list[dict],
+                   screens: scan_sessions.Screens, now: datetime) -> dict[str, str]:
+    """Identify finished non-hourly automation tabs by their own conversation, even after a pane was restored."""
+    sessions = triage_providers.agent_sessions(Path(workspace))
+    found = {}
+    for term in terminals:
+        handle, pane = term.get("handle"), hourly_runtime.pane_key(term)
+        session = sessions.get(pane)
+        if (not handle or term.get("_environment") or not term.get("connected") or not session
+                or hourly_runtime.workspace_path(term.get("worktreeId")) != workspace
+                or term.get("agentIdentity") != session.provider.agent_id or not pane_done(agents, pane)
+                or handle == os.environ.get("ORCA_TERMINAL_HANDLE") or pane == os.environ.get("ORCA_PANE_KEY")):
+            continue
+        matches = [run for run in runs if (run.get("usage") or {}).get("providerSessionId") == session.id
+                   and hourly_runtime.workspace_path(run.get("workspaceId")) == workspace]
+        if len(matches) != 1 or matches[0].get("trigger") != "scheduled" or matches[0].get("status") != "completed":
+            continue
+        screen = scan_sessions.rendered(screens.get((None, handle)))
+        if (not screen or scan_sessions.composer_empty(screen, session.provider.agent_id) is not True
+                or scan_sessions.has_draft(screen)
+                or session.provider.session_id(session.path) != session.id
+                or hourly_runtime.is_hourly_prompt(session.provider.first_prompt(session.path)[0])
+                or close_blockers(term, session.path, screen, 5, now, session.provider)):
+            continue
+        found[handle] = pane
+    return found
 
 
 def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agents: list[dict[str, Any]],
@@ -87,25 +129,32 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
     no run record names comes with None while its agents are done: it closes only on a usage-limit screen."""
     sessions = sessions or {}
     recorded = [session.transcript for session in sessions.values() if session.transcript]
-    transcripts = [(run, transcript_for(run, Path.home(), recorded)) for run in runs
-                   if run.get("status") in ENDED_RUNS and not run.get("terminalPaneKey")]
+    latest = hourly_runtime.latest_run(runs, hourly_runtime.live_panes(terminals))
+    without_pane = [run for run in runs if not run.get("terminalPaneKey")]
     for term in terminals:
         if hourly_runtime.workspace_path(term.get("worktreeId")) != os.path.realpath(workspace):
             continue
         pane = hourly_runtime.pane_key(term)
-        if pane in (current_pane, os.environ.get("ORCA_PANE_KEY")):
+        if (pane in (current_pane, os.environ.get("ORCA_PANE_KEY"))
+                or term.get("handle") and term["handle"] == os.environ.get("ORCA_TERMINAL_HANDLE")):
             continue
         matches = [run for run in runs if run.get("terminalPaneKey") == pane]
         saved = sessions.get(pane)
-        if not matches and term.get("orphaned") and term.get("connected"):
-            matches = [run for run, transcript in transcripts
-                       if saved and transcript and saved.transcript
+        if not matches and term.get("connected") and saved and saved.transcript:
+            candidates = [run for run in without_pane if run.get("status") in ENDED_RUNS]
+            if not term.get("orphaned"):
+                candidates = [run for run in candidates if saved.session_id and pane_done(agents, pane)
+                              and (run.get("usage") or {}).get("providerSessionId") == saved.session_id]
+            matches = [run for run in candidates if (transcript := transcript_for(run, Path.home(), recorded))
                        and transcript.resolve() == saved.transcript.resolve()]
         label = tab_label(term, matches)
         owned_agents = [agent for agent in agents
                         if agent.get("paneKey") == pane or agent.get("parentPaneKey") == pane]
         if not owned_agents and term.get("orphaned") and saved and saved.agent:
             owned_agents = [saved.agent]
+        if latest and not latest.get("terminalPaneKey") and latest in matches:
+            print(f"keep: {label}: latest scheduled run")
+            continue
         if not matches:
             if term.get("handle") and term.get("connected") and all_done(owned_agents):
                 yield None, term
@@ -248,7 +297,7 @@ def screen_blockers(term: dict, screen: dict) -> list[str]:
         problems.append("screen shows active input or work")
     prompt = next((line.strip() for line in reversed(lines[-10:]) if line.lstrip().startswith(("❯", "›"))), "")
     empty = scan_sessions.composer_empty(screen, "codex") if prompt.startswith("›") else prompt == "❯"
-    if empty is not True:
+    if empty is not True or scan_sessions.composer_empty(screen) is False:
         problems.append("empty composer is not visible")
     return problems
 
@@ -264,6 +313,20 @@ def no_pending_questions(state_file: Path, pane: str) -> bool:
         (question.get("answer") is not None or question.get("withdrawn_at") or
          question.get("owner_pane") not in (None, pane))
         for question in questions.values())
+
+
+def protected_tab(workspace: str, handle: str) -> bool:
+    if (None, handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
+        return True
+    inbox, _ = inbox_read.paths()
+    try:
+        entries = inbox_read.inbox_entries(inbox)
+    except FileNotFoundError:
+        return False
+    answered = inbox_read.answered_ids(inbox_read.answers_path()) | frozenset(inbox_read.withdrawal_times(entries))
+    return any(ask.report.get("handle") == handle or
+               (not ask.report.get("handle") and ask.report.get("worktree") == Path(workspace).name)
+               for ask in inbox_read.open_asks(entries, answered))
 
 
 def worktree_page(orca: str) -> dict:
@@ -333,7 +396,7 @@ def close_unrecorded(args: argparse.Namespace, term: dict) -> None:
         return
     read = hourly_runtime.orca_result(args.orca, "terminal", "read", "--terminal", term["handle"], "--screen")
     screen = read.get("terminal") or read
-    if not ended_on_usage_limit(screen) or screen_blockers(term, screen):
+    if not ended_on_usage_limit(screen) or screen_blockers(term, screen) or protected_tab(args.workspace, term["handle"]):
         print(f"keep: {label}: run の記録に無い")
         return
     hourly_runtime.orca_result(args.orca, "terminal", "close", "--terminal", term["handle"])
@@ -393,7 +456,8 @@ def main(argv: list[str] | None = None) -> int:
             selector_blockers = {"unanswered conversation question", "screen shows active input or work",
                                  "empty composer is not visible"}
             if (not provider.input_history and problems and not (set(problems) - selector_blockers)
-                    and settled_selector(args.state_file, run["terminalPaneKey"], transcript, screen)):
+                    and settled_selector(args.state_file, run["terminalPaneKey"], transcript, screen)
+                    and not protected_tab(args.workspace, term["handle"])):
                 screen = dismiss_settled(args, term, run["terminalPaneKey"])
                 if screen is None:
                     print(f"keep: {label}: settlement sent or selector dismissed; idle turn not confirmed")
@@ -428,9 +492,16 @@ def main(argv: list[str] | None = None) -> int:
                     carried.append(" ".join(ending.splitlines()))
             for line in carried:
                 print(f"carry: {term['handle']}: {final_at or '日時不明'}{old}: {line}")
+            if (protected_tab(args.workspace, term["handle"])
+                    or not no_pending_questions(args.state_file, run["terminalPaneKey"])):
+                print(f"keep: {label}: 未回答の質問または保留中のタブ")
+                continue
+            if not term.get("orphaned") and not still_done(args.orca, args.workspace, run["terminalPaneKey"]):
+                print(f"keep: {label}: agent or background work is active or unknown")
+                continue
             hourly_runtime.orca_result(args.orca, "terminal", "close", "--terminal", term["handle"])
             print(f"closed: {label}: idle transcript and empty composer")
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
         detail = error.stderr if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
         print(f"keep: could not verify previous tabs: {detail.strip()}")
         return 1

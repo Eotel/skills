@@ -316,9 +316,12 @@ line of its final message that asks the user something as
 `carry: HANDLE: LINE`; add each to this run's list of what awaits the user
 (the handoff, when another tab leads). When Orca has no provider session ID,
 the script requires one transcript whose scheduled prompt matches the run's
-start time. A tab Orca detached from
-the window (`orphaned`) whose run recorded no pane is matched by the provider
-session Orca's agent hooks saved for its recorded pane. Each tab gets one
+start time. When a run has no pane key, cleanup matches a connected tab by
+the provider session ID and transcript saved by Orca's agent hooks. It requires
+a unique match and a live agent record for that pane. For a detached tab
+(`orphaned`), the saved pane record and matching transcript suffice.
+The latest run, tabs with an open inbox ask or active hold, and interrupted
+sessions stay open. Each tab gets one
 `closed:` or `keep:` line with the reason. Inspect `keep:` output and retry on
 a later hourly run; leave the workspace open.
 
