@@ -721,6 +721,7 @@ once and allow notifications; a request from a terminal tab is refused.
    依頼を確認する。最新の回答、決定、実際の着手で解消した項目を除き、
    元の質問 ID、決定キー、依頼 ID を再利用する。
 4. 定時の報告には `waiting-list.md` の一覧から解消した項目を除いて貼り付ける。
+   「予約の復旧確認」では予定していた処理の実行履歴を確認し、未実行なら復旧の要否を報告する。
    保存済みの結果から再生成するには
    `scripts/hourly_state.py waiting-list --from stale-asks.json --out waiting-list.md` を使う。
    受信箱の回答や取り下げは解消の候補として確認する。未提示の項目を先にし、

@@ -1270,11 +1270,13 @@ def stale_id(item: dict) -> str:
 
 
 def waiting_list(rows: list[dict], destination: Path) -> str:
-    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: [], "担当の未回答": [], "回答後の停滞": []}
+    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: [], "担当の未回答": [], "回答後の停滞": [], "予約の復旧確認": []}
     for row in rows:
         state = row.get("state")
         if state in ("stopped_after_answer", "回答済み・作業場なし"):
             groups["回答後の停滞"].append(row)
+        elif state == "lost_schedule":
+            groups["予約の復旧確認"].append(row)
         elif state == "unanswered_user_comment":
             groups["担当の未回答"].append(row)
         elif state in ("unasked", "unanswered", "unpresented_handoff", "user_wait", "rejected", PRESENTED):

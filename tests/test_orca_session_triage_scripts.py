@@ -9953,6 +9953,10 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(result[0]["state"], "lost_schedule")
         self.assertIn("Release status", result[0]["question"])
+        report = self.root / "waiting-list.md"
+        hourly_state.waiting_list(result, report)
+        self.assertIn("予約の復旧確認 1 件", report.read_text())
+        self.assertIn("Release status", report.read_text())
 
     def test_stale_asks_marks_an_ask_whose_related_issues_are_all_closed(self) -> None:
         saved = self.root / "scan.json"
