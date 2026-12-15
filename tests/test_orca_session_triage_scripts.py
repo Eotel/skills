@@ -14635,7 +14635,8 @@ class StopCheckTests(unittest.TestCase):
             for report in ("DEMO-1・20", "DEMO-1、2件の取込を確認中", "DEMO-1、2 件を確認中", "DEMO-1、2月末",
                            "DEMO-1、2:30 に確認", "DEMO-1、2/15 に確認", "DEMO-1〜3時",
                            "DEMO-1、2週間後に再確認", "DEMO-1、2営業日以内に返信", "DEMO-1、2行を取り込み済み",
-                           "DEMO-1、2〜3営業日で回答", "DEMO-1、2~3 日後"):
+                           "DEMO-1、2〜3営業日で回答", "DEMO-1、2~3 日後", "DEMO-1、2～3営業日で回答",
+                           "DEMO-1、2-3営業日で回答", "DEMO-1、2％の差異を確認"):
                 with self.subTest(report=report):
                     reason = stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca)
                     self.assertIn("DEMO-2", reason or "")

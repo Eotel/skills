@@ -203,6 +203,12 @@ def explicit_decisions(given: Mapping[str, str | lead_decisions.Decision], requi
         previous = latest.get(key)
         if isinstance(value, lead_decisions.Decision):
             if previous:
+                if (value.untimed_answer is not None and key not in auto_keys
+                        and (key in reusable or required.get(key) is None)
+                        and value.removal == previous.removal and value.value == previous.value
+                        and lead_decisions.stamped(value.untimed_answer, previous.decided_at) == previous.answer):
+                    selected[key] = previous
+                    continue
                 at, prior = datetime.fromisoformat(value.decided_at), datetime.fromisoformat(previous.decided_at)
                 if at < prior:
                     raise ValueError(f"{key} has a newer lead decision")

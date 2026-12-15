@@ -1420,6 +1420,23 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertIsNone(json.loads(self.state.read_text())["questions"][question["id"]]["answer"])
         self.assertEqual(self.log.read_bytes(), before)
 
+    def test_replaying_an_untimed_file_does_not_answer_a_later_handoff(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        original = json.loads(self.inbox.read_text())
+        later = "b1234567-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [original, {**original, "id": later, "ts": "2026-11-14T09:04:00Z"}])
+        file = self.root / "decisions.jsonl"
+        for stamp in ({"decided_at": "2026-11-14T09:03:00Z"}, {}):
+            self.write_lines(file, [{"decision": key, "answer": "{answered_at} 残す", **stamp}])
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("未回答", result.stderr)
+        self.assertEqual(json.loads(self.log.read_text())["answer"], "18:03 残す")
+        self.assertEqual(json.loads(self.answers.read_text())["id"], self.ASK)
+
     def test_explicit_time_is_preserved_on_an_undated_handoff_even_if_the_answer_matches(self) -> None:
         key = "keep:/w/a"
         args = self.handoff_args(key)
