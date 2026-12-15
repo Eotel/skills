@@ -3103,6 +3103,15 @@ class ScanCommandTests(unittest.TestCase):
                     "/w/app/daily", [term, {**term, "tabId": "manual", "handle": "manual"}],
                     [agent, {**agent, "paneKey": "manual:leaf"}], [{**run, "terminalPaneKey": recorded}],
                     {(None, name): screen for name in ("old", "manual")}, datetime.now(timezone.utc)), expected)
+        missing = write_agent_status(self.dir / "missing.db", {
+            "old:leaf": {"worktreeId": workspace, "providerSession": {"id": "old-session"}},
+            "manual:leaf": {"worktreeId": workspace, "providerSession": {
+                "id": "old-session", "transcriptPath": str(transcript)}}})
+        with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(missing)}):
+            self.assertEqual(cleanup_hourly.scheduled_tabs(
+                "/w/app/daily", [term, {**term, "tabId": "manual", "handle": "manual"}],
+                [agent, {**agent, "paneKey": "manual:leaf"}], [run],
+                {(None, "manual"): screen}, datetime.now(timezone.utc)), {})
 
         def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if argv[1:3] == ["worktree", "ps"]:
@@ -11916,6 +11925,13 @@ class HourlyCleanupCommandTests(unittest.TestCase):
             agents = [{"paneKey": f"{name}:leaf", "state": "done", "mainAgent": {"state": "done"}} for name in names]
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(list(cleanup_hourly.prior_tabs(runs, terms, agents, "/w/triage", "now:leaf", sessions)), [])
+        latest = self.root / "latest.jsonl"
+        write_jsonl(latest, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T09:00:00Z"}])
+        sessions["manual:leaf"] = cleanup_hourly.PaneSession("latest", latest, {})
+        runs = [{**run, "usage": {"providerSessionId": "latest"}}, {**run, "status": "completed"}]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual([term["handle"] for _, term in cleanup_hourly.prior_tabs(
+                runs, terms, agents, "/w/triage", None, sessions)], ["old"])
 
     def test_detached_tab_resuming_after_screen_read_is_kept(self) -> None:
         self.detached = True
@@ -11929,7 +11945,7 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         for blocked in ("hold", "ask", "restored", None):
             with self.subTest(blocked=blocked):
                 handle = "previous" if blocked == "restored" else "old"
-                write_jsonl(inbox, [{"kind": "ask", "handle": handle, "id": "open", "worktree": "triage",
+                write_jsonl(inbox, [{"kind": "ask", "handle": handle, "id": "open", "worktree": "triage", "host": "local",
                                      "text": "確認", "ts": "2026-10-26T08:00:00Z"}]
                             if blocked in ("ask", "restored") else [])
                 with patch.object(scan, "active_holds", return_value={(None, "old"): {}} if blocked == "hold" else {}):
@@ -11986,7 +12002,7 @@ class HourlyCleanupCommandTests(unittest.TestCase):
                 self.ps_failures -= 1
                 raise subprocess.CalledProcessError(2, args, stderr="Orca runtime is reconnecting")
             state = "working" if self.resumed or self.response_active and len(self.sent) >= 2 else "done"
-            result = {"worktrees": [{"path": "/w/triage", "agents": [{"paneKey": "old:leaf", "state": state,
+            result = {"worktrees": [{"path": "/w/triage", "hostId": "local", "agents": [{"paneKey": "old:leaf", "state": state,
                        "mainAgent": {"state": state}}]}]}
         elif command[:2] == ["terminal", "read"]:
             self.resumed = self.detached
