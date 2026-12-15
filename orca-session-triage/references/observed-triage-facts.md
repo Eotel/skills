@@ -15,3 +15,8 @@
 - `review-pr` の結果を担当へ中継するときは、Asana のレビュー状態は人の正式レビューと PR コメントに基づくことを伝える。独立レビューだけが届いた段階では「レビュー待ち」を維持する。 <!-- triage-retro:dcb16535-cf96-5c79-9e02-2a8278fca50a -->
 - `gh search prs --reviewed-by USER --updated ">=DATE"` は PR の更新日で絞り込み、結果は `--limit` 件まで返す。当日のレビューを確認するときは、各 PR の `gh pr view --json latestReviews` で対象 reviewer の `submittedAt` を照合する。 <!-- triage-retro:26a1db41-087b-5450-a933-6ed595c5df3f -->
 - UTF-8 の途中で切れたデータを macOS の `cut -c` に渡すと `Illegal byte sequence` で終了する。長い行を抜粋するときは、Python で `errors="replace"` を指定して UTF-8 としてデコードし、文字単位で切り詰める。 <!-- triage-retro:b2f1732c-d719-58ff-85ee-3293a001773c -->
+- 定時のタブが作業場のコメント（要判断・回の結果）を書くときは orca worktree set --worktree path:<作業場のパス> --comment "<文>" を使う。orca worktree --help には comment が出ないので、命令は orca --help で引く <!-- triage-retro:ea956139-2a62-5106-9cd3-71aca0de687d -->
+- taihei-cvm-server の dry-run・照合の JSON は contract_id（または会社事業所コードと工番の組）で抽出・集計する。工番（contract_number）は会社事業所の間で重複する（例: 1060 と 1080 の M230167）。 <!-- triage-retro:0b14a9c1-f81c-5378-9275-e4bb16b7f2d6 -->
+- 伺う前と答えを送る前に、問いを受信箱の ask に結び付け、同じ担当の後続の ask で前提が変わっていないかを道具で確かめる。 <!-- triage-retro:e618a8aa-2076-4dfe-ae01-4499ecdcec05 -->
+- inbox_read.py answered は引き継ぎの報告時刻より後に lead_decisions へ記録した鍵を照合して満たしたと扱い、不足分は雛形と命令を表示して --decision-file で一括登録できるようにする。hourly_state.py answered の拒否にも record の命令を表示し、既存の承認検査は維持する。 <!-- triage-retro:116648ff-9fed-4401-acca-a472c2b1117f -->
+- 定時の回が stale-asks などの保存済みの read を自作の命令なしで参照できるようにする。stale-asks の全行に id を設定し、未提示と提示済み・未回答を古い順に5件ずつ書き出す waiting-list と、保存結果を1行1件で一覧表示する show を追加する（前回との差分は含めない）。 <!-- triage-retro:8c7c7267-1bf6-4d0f-a0e6-daaad55fab79 -->
