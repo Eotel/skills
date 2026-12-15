@@ -849,7 +849,8 @@ def record_inbox_answers(args: argparse.Namespace, ids: list[str], entries: list
     import answer_sync
     import lead_decisions
 
-    required = answer_sync.handoff_keys(ids, entries, args.handed_off_file.expanduser(), args.handoffs_dir.expanduser())
+    handoff = answer_sync.handoff_keys(ids, entries, args.handed_off_file.expanduser(), args.handoffs_dir.expanduser())
+    required = handoff.since
     decisions: dict[str, str | lead_decisions.Decision] = {}
     for value in args.decision:
         key, sep, text = value.partition("=")
@@ -872,7 +873,7 @@ def record_inbox_answers(args: argparse.Namespace, ids: list[str], entries: list
             record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
         return
     try:
-        answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions, handoff_times=required,
+        answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions, handoff=handoff,
                            state_file=args.state_file, decisions_file=args.decisions_file,
                            handed_off_file=args.handed_off_file)
     except answer_sync.MissingHandoffAnswers as error:

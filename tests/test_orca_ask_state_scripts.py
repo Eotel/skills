@@ -1340,6 +1340,66 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(questions[earlier["id"]]["answered_at"], when)
         self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
 
+    def test_batch_keeps_each_handoff_time_separate_from_an_ordinary_ask(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        other = "b1234567-1234-4567-8888-123456789abc"
+        ordinary = "c1234567-1234-4567-8888-123456789abc"
+        args[1] = ",".join([self.ASK, other, ordinary])
+        report = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [
+            {**report, "text": report["text"].replace(second, "")},
+            {**report, "id": other, "text": report["text"].replace(first, "")},
+            {"id": ordinary, "ts": "2026-11-14T09:04:00Z", "kind": "ask", "text": "公開しますか？"}])
+        file = self.root / "decisions.jsonl"
+        times = ["2026-11-14T09:03:00+00:00", "2026-11-14T09:05:00+00:00"]
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": stamp}
+                                for key, stamp in zip((first, second), times, strict=True)])
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        a, b, c = map(json.loads, self.answers.read_text().splitlines())
+        self.assertEqual([(row["id"], row["ts"]) for row in (a, b)], [(self.ASK, times[0]), (other, times[1])])
+        self.assertEqual(c["id"], ordinary)
+        self.assertGreaterEqual(datetime.fromisoformat(c["ts"]), start)
+
+    def test_combining_stamped_decisions_keeps_the_time_of_each_answer(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        question = self.ask(covers=[first, second])
+        file = self.root / "decisions.jsonl"
+        self.write_lines(file, [
+            {"decision": first, "answer": "{answered_at} 残す", "decided_at": "2026-11-14T09:03:00Z"},
+            {"decision": second, "answer": "{answered_at} 保留", "decided_at": "2026-11-14T09:15:00Z"}])
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        saved = json.loads(self.state.read_text())["questions"][question["id"]]
+        self.assertEqual(saved["answer"], "18:03 残す\n18:15 保留")
+        self.assertEqual(saved["answered_at"], "2026-11-14T09:15:00+00:00")
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], saved["answered_at"])
+
+    def test_repeated_answer_after_a_new_question_supersedes_the_earlier_decision(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        question = self.ask(covers=[key])
+        data = json.loads(self.state.read_text())
+        data["questions"][question["id"]]["asked_at"] = "2026-11-14T09:04:00Z"
+        self.state.write_text(json.dumps(data))
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:03:00Z"}
+        self.write_lines(self.log, [old])
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:05:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when}])
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], when])
+        self.assertEqual(json.loads(self.state.read_text())["questions"][question["id"]]["answered_at"], when)
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
     def test_handoff_retry_validates_all_decisions_before_recording_any(self) -> None:
         first, second = "keep:/w/a", "keep:/w/b"
         args = self.handoff_args(first, second)

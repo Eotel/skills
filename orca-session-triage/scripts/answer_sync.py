@@ -19,30 +19,38 @@ import inbox_read
 import lead_decisions
 
 
-def handoff_keys(ids: list[str], entries: list[dict], handed_off: Path, saved: Path) -> dict[str, datetime | None]:
-    """Latest requested handoff time per key. An undated handoff requires an explicit answer."""
-    reports = [item for item in entries if item.get("id") in {value.partition(":")[0] for value in ids}
-               and inbox_read.is_handoff(item)]
+@dataclass(frozen=True)
+class HandoffKeys:
+    since: dict[str, datetime | None]
+    by_ask: dict[str, list[str]]
+
+
+def handoff_keys(ids: list[str], entries: list[dict], handed_off: Path, saved: Path) -> HandoffKeys:
+    """Keys per ask and latest handoff time per key. An undated handoff requires an explicit answer."""
+    requested = {value.partition(":")[0] for value in ids}
+    reports = [item for item in entries if item.get("id") in requested and inbox_read.is_handoff(item)]
     if not reports:
-        return {}
+        return HandoffKeys({}, {})
     known = list(lead_decisions.handed_off(handed_off))
     exact = {}
     for path in sorted(saved.glob("*.json"), reverse=True):
         item = json.loads(path.read_text(encoding="utf-8"))
         exact.setdefault(str(item.get("text") or "").strip(), item.get("decisions") or [])
     keys: dict[str, datetime | None] = {}
+    by_ask = {}
     for report in reports:
         text = str(report.get("text") or "").strip()
         required = exact.get(text)
         if required is None:
             required = [item.decision for item in known if item.ask_id == report["id"] or re.search(
                 r"(?<![A-Za-z0-9_/.-])" + re.escape(item.decision) + r"(?![A-Za-z0-9_/.-])", text)]
+        by_ask[report["id"]] = required
         at = inbox_read.asked_at(report)
         for key in required:
             previous = keys.get(key)
             if key not in keys or at is None or previous is not None and at > previous:
                 keys[key] = at
-    return keys
+    return HandoffKeys(keys, by_ask)
 
 
 def answer_parts(ref: tuple[str, frozenset[int]], records: dict[str, dict], entries: list[dict]) -> list[dict]:
@@ -188,7 +196,7 @@ class MissingHandoffAnswers(ValueError):
 def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
            decisions: Mapping[str, str | lead_decisions.Decision] | None = None, state_file: Path | None = None,
            decisions_file: Path | None = None, handed_off_file: Path | None = None,
-           handoff_times: Mapping[str, datetime | None] | None = None,
+           handoff: HandoffKeys | None = None,
            hold_id: str | None = None, hold_due_at: str | None = None) -> dict:
     """Validate related hourly answers first, then persist their shared text and timestamp.
 
@@ -212,9 +220,12 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             log = inbox_read.answers_path()
             recorded = inbox_read.answer_records(log)
             histories: dict[str, list[dict]] = {}
+            last_mark = {}
             for entry in inbox_read.answer_entries(log):
                 if entry.get("how") in inbox_read.DELIVERY_ANSWERS:
                     histories.setdefault(entry["id"], []).append(entry)
+                elif handoff and entry.get("how") == how:
+                    last_mark[entry["id"]] = entry
             records = {key: value for key, value in recorded.items() if value.get("how") in inbox_read.SUBSTANTIVE_ANSWERS}
             sender = inbox_read.answer_sender()
             touched = [ref for value in ids if (ref := ask_state.reference(value, entries))]
@@ -267,9 +278,14 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 if obsolete:
                     return {"questions": [], "decisions": [], "at": when}
             latest = lead_decisions.latest(lead_decisions.records(decisions_file))
-            required = handoff_times or {}
+            required = handoff.since if handoff else {}
             expired = {key for key, since in required.items() if since and key in latest
                        and datetime.fromisoformat(latest[key].decided_at) <= since}
+            if required:
+                expired.update(key for question in ask_state.active(data)
+                               for key in ask_state.active_keys(question, bound)
+                               if key in required and key in latest and not ask_state.answer_follows_question(
+                                   latest[key], question["at"]))
             explicit = {}
             supplied = {}
             for key, value in (decisions or {}).items():
@@ -311,8 +327,14 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 missing.remove(key)
             if missing:
                 raise MissingHandoffAnswers(missing)
-            if supplied and required and required.keys() <= supplied.keys():
-                when = max((supplied[key].decided_at for key in required), key=datetime.fromisoformat)
+            for key in required.keys() & explicit.keys():
+                previous = latest.get(key)
+                if (previous and key not in expired and key not in auto_keys and previous.answer == explicit[key]
+                        and (key not in supplied or (previous.removal == supplied[key].removal
+                                                    and previous.value == supplied[key].value))):
+                    supplied[key] = previous
+            decision_times = {key: value.decided_at for key, value in supplied.items()}
+            decision_times.update({key: when for key in explicit.keys() - supplied.keys()})
             for key, text in keys.items():
                 if key not in latest:
                     continue
@@ -341,12 +363,14 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                         and how in inbox_read.DELIVERY_ANSWERS):
                     continue
                 answered_at = when
+                prechecked = bool(refs) and (is_delivery or bool(bindings))
                 if bindings:
                     if any(value in supplied and not ask_state.answer_follows_question(supplied[value], item["asked_at"])
                            for value in bindings):
                         continue
-                    if all(value in supplied for value in bindings):
-                        answered_at = max((supplied[value].decided_at for value in bindings), key=datetime.fromisoformat)
+                    if required and all(value in decision_times for value in bindings):
+                        answered_at = max((decision_times[value] for value in bindings), key=datetime.fromisoformat)
+                        prechecked = True
                     extra_refs = [ref for ref in refs if not any(ask_state.includes(target, ref) for value in bindings
                                                                  if (target := refs_by_key.get(value)))]
                     if not all(ask_state.covered(ref, list(records), entries) for ref in extra_refs):
@@ -372,14 +396,15 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                                        and any(inbox_read.backlog_approval_for(posted, f"{ref[0]}:{part}" if part else ref[0])
                                                for part in ref[1] or (None,)))
                 changed.append(hourly_state.record_answer(data, hourly_state.Answering(id=key, answer=text, answered_at=answered_at),
-                                                          prechecked=bool(refs) and (is_delivery or bool(bindings)),
+                                                          prechecked=prechecked,
                                                           delivered_after_post=after_post, entries=entries if is_delivery else None))
             recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
             new = []
             for key, text in keys.items():
                 previous = latest.get(key)
                 if entry := supplied.get(key):
-                    if (not previous or key in auto_keys or key in expired or previous.answer != text
+                    if (not previous or key in auto_keys or key in expired and previous.decided_at != entry.decided_at
+                            or previous.answer != text
                             or previous.removal != entry.removal or previous.value != entry.value):
                         new.append(entry)
                 elif (not previous or (key in explicit and (previous.answer != text or key in auto_keys or key in expired))
@@ -391,11 +416,12 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             if changed:
                 hourly_state.save(state_file, data)
             for key, (text, source_at) in new_delivery.items():
-                existing = recorded.get(key)
-                if (required and existing and existing.get("how") == how and existing.get("ts") == when
-                        and existing.get("note", "") == text):
+                related = handoff.by_ask.get(key.partition(":")[0], []) if handoff else []
+                marked_at = max((decision_times[value] for value in related), key=datetime.fromisoformat, default=when)
+                existing = last_mark.get(key)
+                if existing and existing.get("note", "") == text and (not related or existing.get("ts") == marked_at):
                     continue
-                inbox_read.record_answers(log, [key], how, text, at=when, sender=recorded_sender, answer_at=source_at,
+                inbox_read.record_answers(log, [key], how, text, at=marked_at, sender=recorded_sender, answer_at=source_at,
                                           sent_text=answer if answer != text else None,
                                           hold_id=hold_id, hold_due_at=hold_due_at)
     return {"questions": [item["id"] for item in changed], "decisions": list(keys), "at": when}

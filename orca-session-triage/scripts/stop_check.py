@@ -76,7 +76,8 @@ def read_json(path: Path) -> object:
 
 
 VERDICT_CLASSES = ("waiting", "blocked", "in_progress", "done_unmerged", "finished")
-KEY_SUFFIX = re.compile(r"([・、〜~])([0-9]{1,10})(?![\w-]|[ \t　]*(?:[件年月日時分秒]|[:：/／.,][0-9]))", re.ASCII)
+KEY_SUFFIX = re.compile(
+    r"([・、〜~])([0-9]{1,10})(?=[ \t　]*(?:$|[\r\n・、〜~。！？）】」)]|[をはがとのにもでへ]|[:：/／.,](?![0-9])))")
 BACKLOG_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-\d+(?![\w-])", re.ASCII)
 
 
