@@ -303,8 +303,13 @@ verdict's class, else the scan's) without a question: `hourly_read.py` runs
 `close_tabs.py` (which keeps a shell whose screen no longer ends at a bare
 prompt) and prints one `NAME: HANDLE: CLOSED` or `KEPT -> why` line per
 tab of those worktrees. A worktree with cleanup blockers, a lead's removal
-answer that keeps it, an automation's workspace, an undelivered handoff, or a
-topic-check hold keeps its tabs, named with that reason. Report what closed, and read the row of each tab kept for a
+answer that keeps it, an undelivered handoff, or a topic-check hold keeps its
+tabs, named with that reason. An automation keeps its workspace. In a finished
+local workspace the scan can close a done agent tab when its provider session
+matches one completed scheduled run, its transcript has a final reply and has
+been idle for five minutes, and its input is empty. Shells and unmatched tabs
+stay open. The hourly workspace uses the separate checks in `hourly.md`.
+Report what closed, and read the row of each tab kept for a
 reason other than unsent input. In other worktrees, shells close on the
 user's choice; agent sessions follow "Clearing done cards".
 

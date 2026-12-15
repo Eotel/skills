@@ -3062,6 +3062,86 @@ class NextStepFactTests(unittest.TestCase):
 
 
 class ScanCommandTests(unittest.TestCase):
+    def test_finished_scheduled_agent_closes_but_automation_checkout_and_other_tabs_stay(self) -> None:
+        saved = self.dir / "scan.json"
+        row = {"path": "/w/app/daily", "repo": "app", "class": "unsure", "verdict": {"class": "finished"},
+               "agent_ownership_observed": True, "scanned_at": "2026-12-02T01:00:00Z",
+               "automation_workspaces": ["daily"], "automation_blocker": "自動実行『daily』の作業場",
+               "agents": [{"state": "done", "turn": "done"}],
+               "terminals": [{"handle": h, "agent": "claude"} for h in ("old", "manual", "draft")],
+               "done_cards": [{"handle": h, "agent": "claude", "composer_empty": True, "draft": h == "draft"}
+                              for h in ("old", "manual", "draft")]}
+        workspace = "repo::/w/app/daily"
+        transcript = self.dir / "old-session.jsonl"
+        write_jsonl(transcript, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T08:00:00Z"}])
+        status = write_agent_status(self.dir / "last-status.db", {"old:leaf": {
+            "worktreeId": workspace, "providerSession": {"id": "old-session", "transcriptPath": str(transcript)}}})
+        run = {"workspaceId": workspace, "trigger": "scheduled", "status": "completed",
+               "usage": {"providerSessionId": "old-session"}}
+        term = {"worktreeId": workspace, "tabId": "old", "leafId": "leaf", "agentIdentity": "claude",
+                "connected": True, "handle": "old"}
+        agent = {"paneKey": "old:leaf", "state": "done", "mainAgent": {"state": "done"}}
+        screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
+        worktrees = [{"worktreeId": workspace, "path": row["path"], "agents": [agent]},
+                     {"worktreeId": "other::/w/app/daily", "path": row["path"], "agents": []}]
+        automation = {"workspaceId": workspace, "workspaceMode": "existing", "name": "daily"}
+        with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(status)}):
+            for runs in ([run, run], [{**run, "trigger": "manual"}], [run]):
+                with patch.object(hourly_runtime, "orca_result", side_effect=[{"automations": [automation]}, {"runs": runs}]):
+                    scan.with_automation_workspaces([row], "orca", worktrees=worktrees, terminals=[term],
+                                                    screens={(None, "old"): screen})
+                self.assertEqual(bool(row["scheduled_tabs"]), runs == [run])
+        saved.write_text(json.dumps([row]))
+        closed = []
+
+        copy = self.dir / "manual" / transcript.name
+        copy.parent.mkdir()
+        copy.write_bytes(transcript.read_bytes())
+        write_agent_status(self.dir / "shared.db", {
+            "old:leaf": {"worktreeId": workspace, "providerSession": {
+                "id": "old-session", "transcriptPath": str(transcript)}},
+            "manual:leaf": {"worktreeId": workspace, "providerSession": {"transcriptPath": str(copy)}}})
+        with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(self.dir / "shared.db")}):
+            for recorded, expected in ((None, {}), ("old:leaf", {"old": "old:leaf"})):
+                self.assertEqual(cleanup_hourly.scheduled_tabs(
+                    "/w/app/daily", [term, {**term, "tabId": "manual", "handle": "manual"}],
+                    [agent, {**agent, "paneKey": "manual:leaf"}], [{**run, "terminalPaneKey": recorded}],
+                    {(None, name): screen for name in ("old", "manual")}, datetime.now(timezone.utc)), expected)
+        missing = write_agent_status(self.dir / "missing.db", {
+            "old:leaf": {"worktreeId": workspace, "providerSession": {"id": "old-session"}},
+            "manual:leaf": {"worktreeId": workspace, "providerSession": {
+                "id": "old-session", "transcriptPath": str(transcript)}}})
+        with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(missing)}):
+            self.assertEqual(cleanup_hourly.scheduled_tabs(
+                "/w/app/daily", [term, {**term, "tabId": "manual", "handle": "manual"}],
+                [agent, {**agent, "paneKey": "manual:leaf"}], [run],
+                {(None, "manual"): screen}, datetime.now(timezone.utc)), {})
+
+        def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv[1:3] == ["worktree", "ps"]:
+                result = {"worktrees": [{"path": row["path"], "agents": [agent]}]}
+            elif argv[1:3] == ["terminal", "read"]:
+                result = {"terminal": screen}
+            else:
+                self.assertEqual(argv[1:3], ["terminal", "close"])
+                closed.append(argv[argv.index("--terminal") + 1])
+                result = {}
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": result}), "")
+
+        args = ["--from", str(saved), "--state-file", str(self.dir / "state.json"),
+                "--inbox", str(self.dir / "inbox"), "--decisions-file", str(self.dir / "decisions")]
+        with patch.object(close_tabs.subprocess, "run", side_effect=orca), redirect_stdout(io.StringIO()) as out:
+            agent["state"] = "working"
+            self.assertEqual(scan.main([*args, "--close-finished"]), 0)
+            self.assertEqual(closed, [])
+            agent["state"] = "done"
+            self.assertEqual(scan.main([*args, "--close-finished"]), 0)
+        self.assertEqual(closed, ["old"], out.getvalue())
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(scan.main([*args, "--rm-specs"]), 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("自動実行", err.getvalue())
+
     def test_a_saved_finished_verdict_does_not_close_waiting_or_draft_tabs(self) -> None:
         saved = self.dir / "scan.json"
         cases = [
@@ -3478,7 +3558,7 @@ class ScanCommandTests(unittest.TestCase):
               patch.object(scan, "read_screens", return_value={(None, term["handle"]): screen}) as screens,
               patch.object(scan, "read_mail", return_value={}),
               patch.object(scan, "worktree_processes", return_value={}),
-              patch.object(scan, "with_automation_workspaces", side_effect=lambda rows, _: rows),
+              patch.object(hourly_runtime, "orca_result", return_value={"automations": []}),
               patch.object(scan, "running_claude_transcripts", return_value={}),
               patch.object(scan, "process_table", return_value={}),
               patch.object(scan.rm_check, "process_table", return_value={}),
@@ -4672,7 +4752,7 @@ class ScanCommandTests(unittest.TestCase):
              "workspaceId": "repo-id::/w/app/scheduled"},
             {"name": "New workspace", "workspaceMode": "new_per_run", "workspaceId": "repo-id::/w/app/scheduled"}]}
         with patch.object(hourly_runtime, "orca_result", return_value=payload):
-            rows = scan.with_automation_workspaces(rows, "orca")
+            rows = scan.with_automation_workspaces(rows, "orca", worktrees=[], terminals=[], screens={})
         saved = self.dir / "scan.json"
         saved.write_text(json.dumps(rows))
         for named in ([], ["--row=scheduled"]):
@@ -11811,10 +11891,19 @@ class PrecheckTests(unittest.TestCase):
 
 
 class HourlyCleanupCommandTests(unittest.TestCase):
+    run_pane: str | None = "old:leaf"
+    detached = False
+    resumed = False
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        isolation = patch.dict(os.environ, {"TRIAGE_INBOX": str(self.root / "inbox"),
+                                             "TRIAGE_ASK_ANSWERS": str(self.root / "answers"),
+                                             "TRIAGE_HOLDS": str(self.root / "holds.sqlite")})
+        isolation.start()
+        self.addCleanup(isolation.stop)
         self.transcript = self.root / "old-session.jsonl"
         write_jsonl(self.transcript, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T08:00:00Z"}])
         self.state = self.root / "state.json"
@@ -11827,6 +11916,46 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         self.response_started = True
         self.response_active = False
         self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
+
+    def test_shared_conversation_and_latest_failed_dispatch_without_a_pane_stay_open(self) -> None:
+        workspace = "repo::/w/triage"
+        run = {"workspaceId": workspace, "status": "dispatch_failed", "usage": {"providerSessionId": "old-session"}}
+        newer = {"workspaceId": workspace, "status": "dispatched", "terminalPaneKey": "now:leaf"}
+        sessions = cleanup_hourly.saved_sessions(self.status, "/w/triage")
+        sessions["manual:leaf"] = sessions["old:leaf"]
+        for runs, names in (([run, newer], ["old"]), ([newer, run], ["old", "manual"])):
+            terms = [{"worktreeId": workspace, "tabId": name, "leafId": "leaf",
+                      "connected": True, "handle": name} for name in names]
+            agents = [{"paneKey": f"{name}:leaf", "state": "done", "mainAgent": {"state": "done"}} for name in names]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(list(cleanup_hourly.prior_tabs(runs, terms, agents, "/w/triage", "now:leaf", sessions)), [])
+        latest = self.root / "latest.jsonl"
+        write_jsonl(latest, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T09:00:00Z"}])
+        sessions["manual:leaf"] = cleanup_hourly.PaneSession("latest", latest, {})
+        runs = [{**run, "usage": {"providerSessionId": "latest"}}, {**run, "status": "completed"}]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual([term["handle"] for _, term in cleanup_hourly.prior_tabs(
+                runs, terms, agents, "/w/triage", None, sessions)], ["old"])
+        self.assertIn("keep: manual (run dispatch_failed", output.getvalue())
+
+    def test_detached_tab_resuming_after_screen_read_is_kept(self) -> None:
+        self.detached = True
+        code, shown = self.call()
+        self.assertEqual((code, self.closed), (0, []), shown)
+        self.assertIn("agent or background work is active", shown)
+
+    def test_connected_tab_matches_a_completed_run_without_pane_unless_held_or_asking(self) -> None:
+        self.run_pane = None
+        inbox = self.root / "inbox"
+        for blocked in ("hold", "ask", "restored", None):
+            with self.subTest(blocked=blocked):
+                handle = "previous" if blocked == "restored" else "old"
+                write_jsonl(inbox, [{"kind": "ask", "handle": handle, "id": "open", "worktree": "triage", "host": "local",
+                                     "text": "確認", "ts": "2026-10-26T08:00:00Z"}]
+                            if blocked in ("ask", "restored") else [])
+                with patch.object(scan, "active_holds", return_value={(None, "old"): {}} if blocked == "hold" else {}):
+                    code, shown = self.call()
+                self.assertEqual((code, len(self.closed)), (0, int(blocked is None)), shown)
 
     def test_cleanup_dismisses_only_a_selector_whose_entire_batch_is_recorded_settled(self) -> None:
         questions = ["公開しますか？", "確認を終えましたか？"]
@@ -11867,20 +11996,21 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         elif command == ["automations", "runs", "--id", "hourly"]:
             result = {"runs": [{"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "now:leaf",
                        "workspaceId": "repo::/w/triage", "startedAt": 2},
-                      {"status": "completed", "trigger": "scheduled", "terminalPaneKey": "old:leaf",
+                      {"status": "completed", "trigger": "scheduled", "terminalPaneKey": self.run_pane,
                        "workspaceId": "repo::/w/triage", "startedAt": 1,
                        "usage": {"providerSessionId": "old-session"}}]}
         elif command == ["terminal", "list"]:
             result = {"terminals": [{"worktreeId": "repo::/w/triage", "tabId": name, "leafId": "leaf",
-                       "handle": name, "connected": True} for name in ("now", "old")]}
+                       "handle": name, "connected": True, "orphaned": self.detached} for name in ("now", "old")]}
         elif tuple(command) == WORKTREE_PS:
             if self.ps_failures:
                 self.ps_failures -= 1
                 raise subprocess.CalledProcessError(2, args, stderr="Orca runtime is reconnecting")
-            state = "working" if self.response_active and len(self.sent) >= 2 else "done"
-            result = {"worktrees": [{"path": "/w/triage", "agents": [{"paneKey": "old:leaf", "state": state,
+            state = "working" if self.resumed or self.response_active and len(self.sent) >= 2 else "done"
+            result = {"worktrees": [{"path": "/w/triage", "hostId": "local", "agents": [{"paneKey": "old:leaf", "state": state,
                        "mainAgent": {"state": state}}]}]}
         elif command[:2] == ["terminal", "read"]:
+            self.resumed = self.detached
             result = self.screen
         elif command[:2] == ["terminal", "send"]:
             self.sent.append(command)
@@ -12468,6 +12598,10 @@ class HourlyTabCleanupTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        isolation = patch.dict(os.environ, {"TRIAGE_INBOX": str(self.root / "inbox"),
+                                             "TRIAGE_HOLDS": str(self.root / "holds.sqlite")})
+        isolation.start()
+        self.addCleanup(isolation.stop)
         self.status = write_agent_status(self.root / "last-status.db", {})
 
     def test_unmatched_workspace_tabs_are_kept_with_a_reason(self) -> None:
@@ -12513,6 +12647,7 @@ class HourlyTabCleanupTests(unittest.TestCase):
                    "mentions": ["⏺ The usage limit is resolved. Should I deploy the fix?", "✻ Baked for 9s · done 9:10",
                                 *composer],
                    "draft": [*notice, "✻ Baked for 0s · done 6:00", "─" * 40, "❯ 次の指示", "─" * 40]}
+        screens["restarted"] = screens["limit"]
         terms = [{"worktreeId": "repo::/w/triage", "tabId": name, "leafId": "leaf", "handle": name,
                   "connected": True, "lastOutputAt": (time.time() - 3600) * 1000}
                  for name in (*screens, "busy")]
@@ -12526,6 +12661,8 @@ class HourlyTabCleanupTests(unittest.TestCase):
             if args == WORKTREE_PS:
                 return {"worktrees": [{"path": "/w/triage", "agents": agents}]}
             if args[:2] == ("terminal", "read"):
+                if args[3] == "restarted":
+                    next(a for a in agents if a["paneKey"] == "restarted:leaf")["state"] = "working"
                 return {"source": "screen", "tail": screens[args[3]]}
             if args[:2] == ("terminal", "close"):
                 closed.append(args[3])

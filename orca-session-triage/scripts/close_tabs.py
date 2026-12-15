@@ -273,6 +273,9 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
     row = row_of(rows, handle)
     if row is None:
         return False, f"{handle}: KEPT -> not a tab of any row in the scan"
+    scheduled_pane = (row.get("scheduled_tabs") or {}).get(handle)
+    if handle == caller.handle or scheduled_pane and scheduled_pane == caller.pane:
+        return False, f"{handle}: KEPT -> 実行中のタブ"
     try:
         if (row.get("environment"), handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
             return False, f"{handle}: KEPT -> 保留中のタブ"
@@ -301,6 +304,12 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
             lines = [line.strip() for line in scan_sessions.screen_lines(frame) if line.strip()]
             agent = "codex" if "codex" in agents else (agents or [None])[0]
             empty = scan_sessions.composer_empty(frame, agent) if agent else None
+            if scheduled_pane:
+                import cleanup_hourly_tabs
+                if (empty is not True or cleanup_hourly_tabs.screen_blockers({}, frame)
+                        or not cleanup_hourly_tabs.still_done(host.orca, row["path"], scheduled_pane)
+                        or not cleanup_hourly_tabs.no_pending_questions(state_file.expanduser(), scheduled_pane)):
+                    return False, f"{handle}: KEPT -> 定時実行の終了と入力欄、未回答の質問を確認できない"
             if shell and (not lines or lines[-1] not in scan_sessions.BARE_PROMPTS):
                 return False, f"{handle}: KEPT -> シェルがプロンプトで止まっていない（走査の後の入力か実行）"
             if agent and (scan_sessions.has_draft(frame) or empty is False):

@@ -273,7 +273,9 @@ Before assigning new work or sending additional instructions to a lane, apply
   an agent's own "done" or "uncommitted". `--confirm-gone` confirms a removal
   finished. Both scanning and removal retain workspaces an Orca automation
   references with `workspaceMode: existing`, including disabled automations,
-  and name the automation in the reason.
+  and name the automation in the reason. In a finished local automation
+  workspace, only verified idle tabs of completed scheduled runs can be
+  `closable` (see `references/cleanup.md`).
 - `scripts/close_tabs.py --from SCAN_JSON HANDLE ...` (or `--row NAME`, repeatable, for a
   row's `closable`, `meaningful_tabs`, and done-card handles): closes tabs the saved
   scan listed, and keeps each one whose worktree's transcripts, triage inbox
