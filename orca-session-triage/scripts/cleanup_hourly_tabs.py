@@ -473,10 +473,11 @@ def main(argv: list[str] | None = None) -> int:
             print("keep: workspace is missing")
             return 0
         known_tabs = {(None, term["handle"]) for term in terminals if term.get("connected") and term.get("handle")}
+        local_row = {"path": row["path"], "repo": row.get("repo"), "other_repos": row.get("_other_repos", []),
+                     "host_id": row.get("hostId"), "environment": None}
 
         def protected(handle: str) -> bool:
-            return protected_tab({**row, "host_id": row.get("hostId"), "other_repos": row.get("_other_repos", [])},
-                                 known_tabs, handle)
+            return protected_tab(local_row, known_tabs, handle)
 
         sessions = saved_sessions(args.agent_status_file, args.workspace)
         recorded = [session.transcript for session in sessions.values() if session.transcript]
