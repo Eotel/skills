@@ -1314,21 +1314,86 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([item["answer"] for item in map(json.loads, self.log.read_text().splitlines())], ["merge する", "残す"])
 
-    def test_handoff_retry_only_needs_unanswered_keys_and_preserves_the_decision_record(self) -> None:
+    def handoff_args(self, *keys: str) -> list[str]:
         self.env["TMPDIR"] = str(self.root)
-        first, second = "keep:/w/a", "remove:/w/b"
-        text = f"{first}\n{second}\n—— 送る直前に道具が足した事実 ——"
+        text = "\n".join((*keys, "—— 送る直前に道具が足した事実 ——"))
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text, "ts": self.AT}])
-        self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in (first, second)])
+        self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in keys])
+        return ["answered", self.ASK, "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
+                "--state-file", str(self.state), "--handoffs-dir", str(self.root / "handoffs")]
+
+    def test_decision_file_syncs_at_the_decision_time_only_to_earlier_questions(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        earlier = self.ask(covers=[first])
+        later = self.ask(key="review", covers=[second])
+        data = json.loads(self.state.read_text())
+        data["questions"][later["id"]]["asked_at"] = "2026-11-14T09:05:00+00:00"
+        self.state.write_text(json.dumps(data))
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:03:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when} for key in (first, second)])
+        result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        questions = json.loads(self.state.read_text())["questions"]
+        self.assertIsNone(questions[later["id"]]["answer"])
+        self.assertEqual(questions[earlier["id"]]["answered_at"], when)
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_handoff_retry_validates_all_decisions_before_recording_any(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        commands = [shlex.split(line) for line in refused.stderr.splitlines() if " --decisions-file " in line]
+        template = next(self.root.glob("decisions-*.jsonl"))
+        self.write_lines(template, [{"decision": first, "answer": "残す"},
+                                    {"decision": second, "answer": "残す", "decided_at": self.AT}])
+        results = [self.run_tool(command[1], *command[2:]) for command in commands]
+        result = results[-1]
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.answers.exists())
+        self.assertIn("decided_at", result.stderr)
+
+    def test_repeated_answer_after_a_new_handoff_is_recorded_once_and_reusable(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:00:00Z"}
+        self.write_lines(self.log, [old])
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:04:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when}])
+        for extra in (["--decision-file", str(file)], ["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], when])
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_handoff_does_not_reuse_an_automatic_send_without_provenance(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT, "ask_id": self.ASK}])
+        at = "2026-11-14T09:04:00+00:00"
+        self.write_lines(self.log, [{"id": "old", "decision": key, "answer": "残す", "decided_at": at}])
+        self.write_lines(self.answers, [{"id": self.ASK, "note": "残す", "ts": at, "how": "send"}])
+        before = self.answers.read_bytes()
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(key, refused.stderr)
+        self.assertEqual(self.answers.read_bytes(), before)
+
+    def test_handoff_retry_only_needs_unanswered_keys_and_preserves_the_decision_record(self) -> None:
+        first, second = "keep:/w/a", "remove:/w/b"
+        args = self.handoff_args(first, second)
         self.write_lines(self.log, [
             {"id": "a", "decision": first, "answer": "残す", "decided_at": "2026-11-14T09:03:00Z"},
             {"id": "b", "decision": second, "answer": "保留", "decided_at": "2026-11-14T09:00:00Z"}])
-        args = ["answered", self.ASK, "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
-                "--state-file", str(self.state), "--handoffs-dir", str(self.root / "handoffs")]
         refused = self.run_tool("inbox_read.py", *args)
         self.assertEqual(refused.returncode, 1)
         self.assertIn(f"記録済み: {first}（18:03）", refused.stderr)
-        template = Path(shlex.split(next(line for line in refused.stderr.splitlines() if "record-many --file" in line))[-1])
+        template = Path(shlex.split(refused.stderr.splitlines()[-1])[-1])
         self.assertEqual(json.loads(template.read_text()), {"decision": second, "answer": ""})
         self.assertFalse(self.answers.exists())
         answer = {"decision": second, "answer": "削除を許可", "decided_at": "2026-11-14T09:04:00Z", "approve": True}

@@ -845,10 +845,9 @@ def checked_answer_ids(value: str, entries: list[dict]) -> list[str]:
     return ids
 
 
-def handoff_answers(args: argparse.Namespace, ids: list[str], entries: list[dict]) -> dict[str, str | lead_decisions.Decision]:
+def record_inbox_answers(args: argparse.Namespace, ids: list[str], entries: list[dict]) -> None:
     import answer_sync
     import lead_decisions
-    import scan_sessions
 
     required = answer_sync.handoff_keys(ids, entries, args.handed_off_file.expanduser(), args.handoffs_dir.expanduser())
     decisions: dict[str, str | lead_decisions.Decision] = {}
@@ -868,22 +867,19 @@ def handoff_answers(args: argparse.Namespace, ids: list[str], entries: list[dict
             if (since := required[row.decision]) and datetime.fromisoformat(row.decided_at) <= since:
                 raise ValueError(f"{row.decision}: decided_at must be after the handoff")
             decisions[row.decision] = row
-    missing = required.keys() - decisions.keys()
-    if missing:
-        latest = lead_decisions.latest(lead_decisions.records(args.decisions_file.expanduser()))
-        for key in sorted(missing):
-            previous = latest.get(key)
-            if (previous and not previous.from_ask and (since := required[key])
-                    and (at := scan_sessions.parse_time(previous.decided_at)) and at > since):
-                print(f"記録済み: {key}（{at.astimezone(scan_sessions.JST):%H:%M}）", file=sys.stderr)
-                missing.remove(key)
-    if missing:
+    if not required and not decisions:
+        if ids:
+            record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
+        return
+    try:
+        answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions, handoff_times=required,
+                           state_file=args.state_file, decisions_file=args.decisions_file,
+                           handed_off_file=args.handed_off_file)
+    except answer_sync.MissingHandoffAnswers as error:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="decisions-", suffix=".jsonl",
                                          delete=False) as template:
-            for key in sorted(missing):
+            for key in error.keys:
                 print(json.dumps({"decision": key, "answer": ""}, ensure_ascii=False), file=template)
-        record = [sys.executable, lead_decisions.__file__, "--decisions-file", str(args.decisions_file.expanduser()),
-                  "record-many", "--file", template.name]
         retry = [sys.executable, __file__, "answered", ",".join(ids), "--state-file", str(args.state_file.expanduser()),
                  "--decisions-file", str(args.decisions_file.expanduser()), "--handed-off-file", str(args.handed_off_file.expanduser()),
                  "--handoffs-dir", str(args.handoffs_dir.expanduser())]
@@ -893,13 +889,8 @@ def handoff_answers(args: argparse.Namespace, ids: list[str], entries: list[dict
             retry.extend(["--decision-file", str(path)])
         if args.note:
             retry.extend(["--note", args.note])
-        if all(required[key] for key in missing):
-            commands = [shlex.join(record), shlex.join(retry)]
-        else:
-            commands = [shlex.join([*retry, "--decision-file", template.name])]
-        raise ValueError(f"未回答のキー: {', '.join(sorted(missing))}\n{template.name} の answer を記入してください。\n"
-                         + "\n".join(commands))
-    return decisions
+        retry.extend(["--decision-file", template.name])
+        raise ValueError(f"{error}\n{template.name} の answer を記入してください。\n{shlex.join(retry)}") from error
 
 
 @dataclass(frozen=True)
@@ -1812,14 +1803,7 @@ def main(argv: list[str] | None = None) -> int:
                     ids = [ask.report["id"] for ask in earlier
                            if answer_evidence.answers_to(ask.report, found, ask.open_questions, shared)]
                     refused = [ask for ask in earlier if ask.report["id"] not in ids]
-                import answer_sync
-                decisions = handoff_answers(args, ids, entries)
-                if decisions:
-                    answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions,
-                                       state_file=args.state_file, decisions_file=args.decisions_file,
-                                       handed_off_file=args.handed_off_file)
-                elif ids:
-                    record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
+                record_inbox_answers(args, ids, entries)
                 print(f"answered: {len(ids) + already_answered}")
                 for ask in refused:
                     print(f"not marked, no answer after it names this ask or each open question: "

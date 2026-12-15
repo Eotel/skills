@@ -11941,6 +11941,30 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_waiting_list_separates_work_after_an_answer_and_user_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            report = Path(root) / "waiting-list.md"
+            counts = hourly_state.waiting_list([
+                {"id": "a", "state": "stopped_after_answer", "question": "再開待ち"},
+                {"id": "missing", "state": "回答済み・作業場なし"},
+                {"id": "b", "state": "unanswered_user_comment", "question": "進捗の問い合わせ"},
+            ], report)
+            self.assertIn("回答後の停滞 2 件", counts)
+            self.assertIn("担当の未回答 1 件", counts)
+            self.assertIn("提示済み・未回答 0 件", counts)
+            for text in ("再開待ち", "missing", "進捗の問い合わせ"):
+                self.assertIn(text, report.read_text())
+
+    def test_saved_pending_matches_section_and_state(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "pending.json").write_text(json.dumps({
+                "presented": [{"id": "a", "state": "提示済み・未回答"}], "requests": [{"id": "b"}]}))
+            for state in ("presented", "提示済み・未回答"):
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(hourly.main(["show", "pending", "--dir", root, "--state", state]), 0)
+                self.assertEqual(out.getvalue().splitlines(), ["a | 提示済み・未回答 | - | -"])
+
     def test_waiting_list_and_show_read_the_saved_run_without_starting_another_scan(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
@@ -14603,9 +14627,13 @@ class StopCheckTests(unittest.TestCase):
         with (patch.dict(os.environ, {"ORCA_PANE_KEY": "hourly-pane", "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
               patch.object(hourly_state, "DEFAULT_READS", reads),
               patch.object(stopcheck.lead_decisions, "DEFAULT_LOG", log)):
-            for report in ("DEMO-1・2", "DEMO-1〜3", "DEMO-1、2"):
+            for report in ("DEMO-1・2", "DEMO-1〜3", "DEMO-1、2を確認しました。"):
                 self.assertIsNone(stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca))
-            self.assertIn("DEMO-2", stopcheck.customer_reply_reason({**hook, "last_assistant_message": "DEMO-1・20"}, orca) or "")
+            for report in ("DEMO-1・20", "DEMO-1、2件の取込を確認中", "DEMO-1、2 件を確認中", "DEMO-1、2月末",
+                           "DEMO-1、2:30 に確認", "DEMO-1、2/15 に確認", "DEMO-1〜3時"):
+                with self.subTest(report=report):
+                    reason = stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca)
+                    self.assertIn("DEMO-2", reason or "")
             blocked = stopcheck.decide(hook, self.root, orca=orca)
             self.assertEqual(blocked["decision"], "block")
             self.assertIn("DEMO-1", blocked["reason"])

@@ -1270,12 +1270,16 @@ def stale_id(item: dict) -> str:
 
 
 def waiting_list(rows: list[dict], destination: Path) -> str:
-    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: []}
+    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: [], "担当の未回答": [], "回答後の停滞": []}
     for row in rows:
-        if row.get("state") not in ("unasked", "unanswered", "unpresented_handoff", "user_wait", "rejected", PRESENTED):
-            continue
-        shown = row["state"] in (PRESENTED, "rejected") or row.get("asking")
-        groups[PRESENTED if shown else "未提示"].append(row)
+        state = row.get("state")
+        if state in ("stopped_after_answer", "回答済み・作業場なし"):
+            groups["回答後の停滞"].append(row)
+        elif state == "unanswered_user_comment":
+            groups["担当の未回答"].append(row)
+        elif state in ("unasked", "unanswered", "unpresented_handoff", "user_wait", "rejected", PRESENTED):
+            shown = state in (PRESENTED, "rejected") or row.get("asking")
+            groups[PRESENTED if shown else "未提示"].append(row)
     lines = ["# 確認待ち（日本時間）"]
     for label, items in groups.items():
         items.sort(key=lambda row: scan_sessions.parse_time(row.get("since")) or datetime.max.replace(tzinfo=JST))

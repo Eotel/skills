@@ -247,16 +247,16 @@ def comparison_data(path: Path, name: str) -> dict[str, dict | str]:
     return {str(row.get("url") or row.get("task")): row for row in rows}
 
 
-def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str | None, str]]:
+def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | None, str]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if name == "customer-reply-candidates":
         for key in data["keys"]:
-            yield key, "candidate", "-", key
+            yield key, "keys", "candidate", "-", key
     elif name == "asana99-status":
         for item in data:
             github = item.get("github") or {}
             stamp = github.get("merged_at") or github.get("closed_at") or github.get("approved_at") or github.get("commented_at")
-            yield item.get("url") or item["task"], github.get("state") or "-", stamp, item["task"]
+            yield item.get("url") or item["task"], name, github.get("state") or "-", stamp, item["task"]
     else:
         sections = {"stale-asks": data} if name == "stale-asks" else data
         for section, rows in sections.items():
@@ -266,7 +266,7 @@ def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str | None, s
                 text = next((item[k] for k in ("question", "original", "task", "text", "final_message", "symptom")
                              if item.get(k)), (item.get("info") or {}).get("text") or "-")
                 key = item.get("tool_use_id") or hourly_state.stale_id(item)
-                yield key, item.get("state") or section, stamp, text
+                yield key, section, item.get("state") or section, stamp, text
 
 
 def saved_commands(directory: Path, *, available_only: bool = True) -> str:
@@ -713,8 +713,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "show":
         directory = (args.dir or args.output_root / "current").expanduser()
         try:
-            for key, state, at, text in saved_lines(args.name, directory / f"{args.name}.json"):
-                if (args.state is None or args.state == state) and (args.key is None or args.key == key):
+            for key, section, state, at, text in saved_lines(args.name, directory / f"{args.name}.json"):
+                if args.state in (None, section, state) and (args.key is None or args.key == key):
                     print(f"{key} | {state} | {scan_sessions.jst_timestamp(at) or '-'} | {' '.join(text.split())[:160]}")
             return 0
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:

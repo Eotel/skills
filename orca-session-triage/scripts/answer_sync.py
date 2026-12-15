@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import uuid
 
 import ask_state
@@ -178,9 +179,16 @@ def update_corrected_keys(items: list[dict], questions: Iterable[dict]) -> None:
             append_decisions(*updates)
 
 
+class MissingHandoffAnswers(ValueError):
+    def __init__(self, keys: set[str]) -> None:
+        self.keys = sorted(keys)
+        super().__init__("未回答のキー: " + ", ".join(self.keys))
+
+
 def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
            decisions: Mapping[str, str | lead_decisions.Decision] | None = None, state_file: Path | None = None,
            decisions_file: Path | None = None, handed_off_file: Path | None = None,
+           handoff_times: Mapping[str, datetime | None] | None = None,
            hold_id: str | None = None, hold_due_at: str | None = None) -> dict:
     """Validate related hourly answers first, then persist their shared text and timestamp.
 
@@ -259,6 +267,9 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 if obsolete:
                     return {"questions": [], "decisions": [], "at": when}
             latest = lead_decisions.latest(lead_decisions.records(decisions_file))
+            required = handoff_times or {}
+            expired = {key for key, since in required.items() if since and key in latest
+                       and datetime.fromisoformat(latest[key].decided_at) <= since}
             explicit = {}
             supplied = {}
             for key, value in (decisions or {}).items():
@@ -270,7 +281,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                     explicit[key] = value.answer
                     continue
                 text = value
-                checked_at = previous.decided_at if previous and previous.answer == text else when
+                checked_at = previous.decided_at if previous and previous.answer == text and key not in expired else when
                 explicit[key] = (hourly_state.stamped_answer(text, checked_at)
                                  if not is_delivery or hourly_state.ANSWERED_AT in text else text)
             keys = dict(explicit)
@@ -287,8 +298,21 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 if (ref := refs_by_key[key]) and any(ask_state.overlaps(ref, given) for given in touched):
                     keys.setdefault(key, text)
             deliveries = [entry for history in histories.values() for entry in history]
-            auto_keys = {key for key in keys if key in latest
+            auto_keys = {key for key in keys.keys() | required.keys() if key in latest
                          and automatic(latest[key], refs_by_key.get(key), deliveries)}
+            missing = required.keys() - explicit.keys()
+            for key in sorted(missing):
+                if not required[key] or key not in latest or key in expired or key in auto_keys:
+                    continue
+                supplied[key] = latest[key]
+                keys[key] = latest[key].answer
+                at_jst = datetime.fromisoformat(latest[key].decided_at).astimezone(hourly_state.JST)
+                print(f"記録済み: {key}（{at_jst:%H:%M}）", file=sys.stderr)
+                missing.remove(key)
+            if missing:
+                raise MissingHandoffAnswers(missing)
+            if supplied and required and required.keys() <= supplied.keys():
+                when = max((supplied[key].decided_at for key in required), key=datetime.fromisoformat)
             for key, text in keys.items():
                 if key not in latest:
                     continue
@@ -316,7 +340,13 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 if (matched and inbox_read.same_answer_session(item.get("answered_by"), sender) and item.get("answer") is not None
                         and how in inbox_read.DELIVERY_ANSWERS):
                     continue
+                answered_at = when
                 if bindings:
+                    if any(value in supplied and not ask_state.answer_follows_question(supplied[value], item["asked_at"])
+                           for value in bindings):
+                        continue
+                    if all(value in supplied for value in bindings):
+                        answered_at = max((supplied[value].decided_at for value in bindings), key=datetime.fromisoformat)
                     extra_refs = [ref for ref in refs if not any(ask_state.includes(target, ref) for value in bindings
                                                                  if (target := refs_by_key.get(value)))]
                     if not all(ask_state.covered(ref, list(records), entries) for ref in extra_refs):
@@ -341,7 +371,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 after_post = frozenset(ref[0] for ref in refs if ask_state.covered(ref, manual_records, entries)
                                        and any(inbox_read.backlog_approval_for(posted, f"{ref[0]}:{part}" if part else ref[0])
                                                for part in ref[1] or (None,)))
-                changed.append(hourly_state.record_answer(data, hourly_state.Answering(id=key, answer=text, answered_at=when),
+                changed.append(hourly_state.record_answer(data, hourly_state.Answering(id=key, answer=text, answered_at=answered_at),
                                                           prechecked=bool(refs) and (is_delivery or bool(bindings)),
                                                           delivered_after_post=after_post, entries=entries if is_delivery else None))
             recorded_sender = {**sender, "handle": os.environ.get("ORCA_TERMINAL_HANDLE")}
@@ -349,10 +379,10 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             for key, text in keys.items():
                 previous = latest.get(key)
                 if entry := supplied.get(key):
-                    if (not previous or key in auto_keys or previous.answer != text
+                    if (not previous or key in auto_keys or key in expired or previous.answer != text
                             or previous.removal != entry.removal or previous.value != entry.value):
                         new.append(entry)
-                elif (not previous or (key in explicit and (previous.answer != text or key in auto_keys))
+                elif (not previous or (key in explicit and (previous.answer != text or key in auto_keys or key in expired))
                       or (key in auto_keys and previous.answer != text)):
                     new.append(lead_decisions.Decision(id=uuid.uuid4().hex, decision=key, answer=text, decided_at=when,
                                                        from_ask=key not in explicit, sender=recorded_sender))
@@ -361,6 +391,10 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             if changed:
                 hourly_state.save(state_file, data)
             for key, (text, source_at) in new_delivery.items():
+                existing = recorded.get(key)
+                if (required and existing and existing.get("how") == how and existing.get("ts") == when
+                        and existing.get("note", "") == text):
+                    continue
                 inbox_read.record_answers(log, [key], how, text, at=when, sender=recorded_sender, answer_at=source_at,
                                           sent_text=answer if answer != text else None,
                                           hold_id=hold_id, hold_due_at=hold_due_at)
