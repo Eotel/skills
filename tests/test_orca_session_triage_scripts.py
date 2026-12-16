@@ -3358,7 +3358,7 @@ class ScanCommandTests(unittest.TestCase):
                 handle = argv[argv.index("--from") + 1]
                 if handle in {"term_coordinator", "term_remote_shell"}:
                     self.assertEqual(argv[argv.index("--environment") + 1], "macbook-pro-16")
-                run = {"objective": "Harness service lanes", "coordinator_handle": handle} if handle == "term_coordinator" else None
+                run = {"id": "run_service", "objective": "Harness service lanes"} if handle == "term_coordinator" else None
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"run": run}}), "")
             handle = argv[argv.index("--terminal") + 1]
             if argv[1:3] == ["terminal", "read"]:
