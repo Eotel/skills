@@ -13312,6 +13312,31 @@ class InboxReadTests(unittest.TestCase):
                 self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
             self.assertIn("引き継ぎ後の新着", out.getvalue())
 
+    def test_lead_watch_respects_shared_ack_and_notifies_its_unread_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            inbox, seed, events = path / "inbox.jsonl", path / "lead-watch.offset", path / "events.jsonl"
+            seed.write_text("0\n")
+            seed.with_name(f"{seed.name}.term_existing").write_text("0\n")
+            prior = (datetime.now().astimezone() - timedelta(minutes=1)).isoformat()
+            now = datetime.now().astimezone().isoformat()
+            write_jsonl(events, [{"type": "send", "from": "term_existing", "to": "worker", "ts": prior}])
+            write_jsonl(inbox, [
+                {"kind": "info", "ts": now, "handle": "worker", "worktree": "worker", "text": "ペイン固有の未読返信"},
+                {"kind": "ask", "id": "shared-ask", "ts": now, "worktree": "lane", "text": "共有オフセットで確認済み"},
+            ])
+            with patch.object(inbox_read, "LEAD_WATCH_CURSOR", seed), patch.dict(os.environ, {
+                "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(seed), "ORCA_TERMINAL_HANDLE": "term_existing",
+                "TRIAGE_ASK_ANSWERS": str(path / "answers.jsonl"), "TRIAGE_ASK_CLAIMS": str(path / "claims.jsonl"),
+                "ORCA_BOARD_EVENTS": str(events), "TRIAGE_HOLDS": str(path / "holds.sqlite"),
+            }):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(["ack", str(inbox.stat().st_size)]), 0)
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                self.assertNotIn("共有オフセットで確認済み", out.getvalue())
+                self.assertIn("ペイン固有の未読返信", out.getvalue())
+
     def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

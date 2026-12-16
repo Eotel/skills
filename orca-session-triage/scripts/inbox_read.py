@@ -1536,9 +1536,15 @@ def save_watch_checkpoint(path: Path, state: dict) -> None:
 
 
 def inherit_lead_watch(cursor: Path, seed: Path, reminded: set[str], announced: set[tuple[str, str, str]]) -> int:
-    if not cursor.exists():
-        save(cursor, int(seed.read_text().strip()))
-    confirmed_through = 0
+    initialized = cursor.exists()
+    try:
+        confirmed_through = int(seed.read_text().strip())
+    except FileNotFoundError:
+        if not initialized:
+            raise
+        confirmed_through = 0
+    if not initialized:
+        save(cursor, confirmed_through)
     for prior in watch_cursors(seed):
         try:
             state = json.loads(confirmed_watch_state(prior).read_text(encoding="utf-8"))
