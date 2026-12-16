@@ -72,8 +72,9 @@ the watch lets a done, a waited info, a reminder or 伺い中 wait up to 10 minu
 next notice, so one wake covers several; a new ask or board answer switches to the short batch interval.
 Initialize `lead-watch.offset` once. After reading a watch's output, run
 `TRIAGE_READ_OFFSET="$HOME/.cache/orca-session-triage/lead-watch.offset" scripts/inbox_read.py watch --acknowledge`
-in the same Orca terminal before restarting the watch. A replacement terminal inherits acknowledged
-offsets, reminders and claim notices. Unacknowledged notifications can appear again after handover.
+in the same Orca terminal before restarting the watch. A replacement terminal skips acknowledged
+shared notifications, reminders and claim notices. It still checks for replies to its own sends.
+Unacknowledged notifications can appear again after handover.
 One watch per terminal can run at a time.
 Claim a question before presenting it. Only the terminal that acquired the claim can proceed.
 When the lead's watch stops with unread asks, the hourly run may claim them.

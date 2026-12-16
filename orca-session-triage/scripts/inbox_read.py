@@ -1452,16 +1452,24 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
     return reasons
 
 
-def new_lines(inbox: Path, start: int, data: bytes, me: str | None) -> list[tuple[str, bool]]:
+def new_lines(inbox: Path, start: int, data: bytes, me: str | None, *,
+              confirmed_through: int = 0) -> list[tuple[str, bool]]:
     """A summary line per new ask, board answer and done, and per info this tab waits on (`waited_reasons`) with its reason,
     each with whether it needs the short batching interval."""
-    items = [item for item in map(entry, data.splitlines()) if item]
+    items, ends = [], []
+    end = start
+    for raw in data.splitlines(keepends=True):
+        end += len(raw)
+        if item := entry(raw):
+            items.append(item)
+            ends.append(end)
     waits_on = me and any(item.get("kind") == "info" for item in items)
     reasons = waited_reasons(items, last_reports(inbox, start), me) if waits_on else [None] * len(items)
     lines = []
-    for item, reason in zip(items, reasons):
+    for item, reason, end in zip(items, reasons, ends):
         answer = item.get("kind") == "info" and item.get("step") == "board-answer"
-        if item.get("kind") in WATCHED_KINDS or reason or answer:
+        shared = item.get("kind") in WATCHED_KINDS or answer
+        if (shared and end > confirmed_through) or (reason and not shared):
             line = summary_line(item) + (f"  [{reason}]" if reason else "")
             lines.append((line, item.get("kind") == "ask" or answer))
     return lines
@@ -1527,8 +1535,8 @@ def save_watch_checkpoint(path: Path, state: dict) -> None:
     temporary.replace(path)
 
 
-def initialize_lead_watch(cursor: Path, seed: Path) -> None:
-    position = int(seed.read_text().strip())
+def inherit_lead_watch(cursor: Path, seed: Path) -> int:
+    start = confirmed_through = int(seed.read_text().strip())
     reminded: set[str] = set()
     announced: set[tuple[str, str, str]] = set()
     for prior in watch_cursors(seed):
@@ -1536,11 +1544,13 @@ def initialize_lead_watch(cursor: Path, seed: Path) -> None:
             state = json.loads(confirmed_watch_state(prior).read_text(encoding="utf-8"))
         except FileNotFoundError:
             continue
-        position = max(position, state["position"])
+        confirmed_through = max(confirmed_through, state["position"])
         reminded.update(state["reminded"])
         announced.update(tuple(key) for key in state["announced"])
-    save_watch_checkpoint(watch_state(cursor), {"reminded": sorted(reminded), "announced": sorted(announced)})
-    save(cursor, position)
+    if not cursor.exists():
+        save_watch_checkpoint(watch_state(cursor), {"reminded": sorted(reminded), "announced": sorted(announced)})
+        save(cursor, start)
+    return confirmed_through
 
 
 def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, seed: Path | None = None,
@@ -1569,8 +1579,7 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
             save_watch_checkpoint(confirmed_watch_state(cursor), state)
             print(f"acknowledged watch notifications through {position}")
             return
-        if seed is not None and not cursor.exists():
-            initialize_lead_watch(cursor, seed)
+        confirmed_through = inherit_lead_watch(cursor, seed) if seed is not None else 0
         me = os.environ.get("ORCA_TERMINAL_HANDLE")
         if not me:
             print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
@@ -1583,7 +1592,8 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
         while True:
             data = bytes_after(inbox, position)
             complete = complete_end(data)
-            tagged = new_lines(inbox, position, data[:complete], me) if complete else []
+            tagged = new_lines(inbox, position, data[:complete], me,
+                               confirmed_through=confirmed_through) if complete else []
             lines = [line for line, _ in tagged]
             urgent = urgent or any(immediate for _, immediate in tagged)
             position += complete

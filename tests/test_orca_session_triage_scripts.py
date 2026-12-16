@@ -13253,10 +13253,14 @@ class InboxReadTests(unittest.TestCase):
             inbox = Path(root) / "inbox.jsonl"
             cursor = Path(root) / "lead-watch.offset"
             claims = Path(root) / "claims.jsonl"
+            events = Path(root) / "events.jsonl"
             old = (datetime.now().astimezone() - timedelta(hours=1)).isoformat()
+            now = datetime.now().astimezone().isoformat()
+            write_jsonl(events, [{"type": "send", "from": "term_third", "to": "worker", "ts": old}])
             write_jsonl(inbox, [
-                {"id": ident, "ts": old, "kind": "ask", "host": "h", "worktree": ident, "text": label}
-                for ident, label in [("claimed", "対応中の質問"), ("reminder", "未回答の質問")]
+                {"kind": "info", "ts": now, "handle": "worker", "worktree": "worker", "text": "交代先のタブだけが待つ返信"},
+                {"id": "claimed", "ts": old, "kind": "ask", "worktree": "claimed", "text": "対応中の質問"},
+                {"id": "reminder", "ts": old, "kind": "ask", "worktree": "reminder", "text": "未回答の質問"},
             ])
             write_jsonl(claims, [{"id": "claimed", "by": "lead", "ts": old}])
             cursor.write_text("0\n")
@@ -13266,6 +13270,7 @@ class InboxReadTests(unittest.TestCase):
                     "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
                     "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
                     "TRIAGE_ASK_CLAIMS": str(claims),
+                    "ORCA_BOARD_EVENTS": str(events), "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"),
                 }):
                     for handle in ("term_first", "term_second"):
                         with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
@@ -13287,6 +13292,8 @@ class InboxReadTests(unittest.TestCase):
                         self.assertIn("新着の質問", out.getvalue())
                         self.assertNotIn("伺い中", out.getvalue())
                         self.assertNotIn("unanswered", out.getvalue())
+                        self.assertEqual("交代先のタブだけが待つ返信" in out.getvalue(), handle == "term_third")
+                        self.assertNotIn("対応中の質問", out.getvalue())
             self.assertEqual(cursor.read_text(), "0\n")
 
     def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:
