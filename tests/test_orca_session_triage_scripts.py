@@ -753,6 +753,11 @@ class CodexRolloutTests(unittest.TestCase):
             ], interactive=True)
             modified = NOW - age * 86400
             os.utime(rollout, (modified, modified))
+        automated = self.rollout("rollout-exec.jsonl", cwd, [
+            codex_user("2026-10-04T01:00:00Z", "run a check"),
+            codex_assistant("2026-10-04T01:00:01Z", "Automated check complete"),
+        ])
+        os.utime(automated, (NOW, NOW))
         rows = scan.read_codex([self.root], NOW - 86400, worktree_paths={cwd, recent_cwd},
                                live_codex_paths={cwd, recent_cwd})
         self.assertEqual([Path(row["rollout"]).name for row in rows[cwd]], ["rollout-old.jsonl"])
@@ -891,11 +896,13 @@ class ClassifyTests(unittest.TestCase):
     def test_idle_shell_in_registered_main_checkout_is_a_close_candidate(self) -> None:
         path = "/var/folders/example/tmp.bench/repos/checkout"
         rows = scan.build_inventory([worktree(path, main=True)],
-                                    [terminal(path, None, "term_service", "Harness service coordinator",
+                                    [terminal(path, None, "term_shell", "maintenance",
+                                              preview="checkout\n❯", quiet_minutes=90),
+                                     terminal(path, None, "term_service", "Harness service coordinator: fixture",
                                               preview="checkout\n❯", quiet_minutes=90)],
                                     self.projects, {}, "", now=NOW)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["closable"], ["term_service"])
+        self.assertEqual(rows[0]["closable"], ["term_shell"])
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.projects = Path(self.tmp.name)
@@ -2838,9 +2845,9 @@ class NextStepFactTests(unittest.TestCase):
         self.assertEqual(result["/w/no-session-open"], ("finished", ["no local work beyond open PR head"]))
 
     def test_open_pr_cleanup_uses_published_head_not_upstream(self) -> None:
-        names = ("clean", "human-replied", "dirty", "unpushed", "other-head", "unknown-unpushed")
+        names = ("clean", "human-replied", "dirty", "unpushed", "other-head", "unknown-unpushed", "main")
         rows = [{"path": "/w/" + name, "class": "stalled", "reasons": [scan.NO_SESSION_REASON],
-                 "linked_pr": None, "claude": None, "codex": []} for name in names]
+                 "linked_pr": None, "claude": None, "codex": [], "main": name == "main"} for name in names]
 
         def git_lookup(path: str) -> dict:
             name = path.rsplit("/", 1)[-1]
@@ -2858,7 +2865,8 @@ class NextStepFactTests(unittest.TestCase):
         self.assertEqual({name: (row["class"], row.get("open_pr_cleanup", False)) for name, row in result.items()},
                          {"clean": ("finished", True), "human-replied": ("finished", True),
                           "dirty": ("stalled", False), "unpushed": ("finished", True),
-                          "other-head": ("stalled", False), "unknown-unpushed": ("finished", True)})
+                          "other-head": ("stalled", False), "unknown-unpushed": ("finished", True),
+                          "main": ("stalled", False)})
 
     def test_open_pr_cleanup_keeps_a_checkout_another_lane_committed_or_reviewed_in_lately(self) -> None:
         now = datetime.now(timezone.utc)
@@ -13243,7 +13251,15 @@ class InboxReadTests(unittest.TestCase):
                         with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
                                 redirect_stdout(io.StringIO()) as out:
                             self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
-                        self.assertIn("完了", out.getvalue())
+                        self.assertEqual("完了" in out.getvalue(), handle == "term_first")
+                    with inbox.open("a", encoding="utf-8") as log:
+                        log.write(json.dumps({"id": "d2", "ts": datetime.now().astimezone().isoformat(),
+                                              "kind": "done", "worktree": "lane", "text": "新しい通知"}) + "\n")
+                    for handle in ("term_first", "term_second"):
+                        with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
+                                redirect_stdout(io.StringIO()) as out:
+                            self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                        self.assertIn("新しい通知", out.getvalue())
             self.assertEqual(cursor.read_text(), "0\n")
 
     def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:

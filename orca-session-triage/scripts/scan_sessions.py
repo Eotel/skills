@@ -1030,10 +1030,14 @@ def disconnected_terminal(term: dict) -> bool:
             and term.get("verdict") in (None, "exited"))
 
 
+def service_coordinator(term: dict) -> bool:
+    return (term.get("title") or "").partition(": ")[0] == "Harness service coordinator"
+
+
 def closable_terminals(agents_closable: bool, terms: list[dict], now: float, idle_minutes: float,
                        screens: Screens, app_started: float | None = None) -> list[str]:
     """Handles to close in a kept worktree: idle shells, plus agents once nothing is pending."""
-    return [t["handle"] for t in terms if t.get("handle")
+    return [t["handle"] for t in terms if t.get("handle") and not service_coordinator(t)
             and (agents_closable if t.get("agentIdentity") else disconnected_terminal(t) or shell_is_idle(
                 t, now, idle_minutes, screens.get((t.get("_environment"), t["handle"])), app_started))]
 
@@ -2590,7 +2594,7 @@ def merged_with_nothing_left(row: dict, pr: dict) -> bool:
 
 def open_pr_with_no_local_work(row: dict, pr: dict, git: dict) -> bool:
     """An exact PR head match proves this HEAD was pushed to the PR."""
-    return (not row.get("agents")
+    return (not row.get("main") and not row.get("agents")
             and not any(term.get("agent") for term in row.get("terminals", []))
             and pr.get("state") == "OPEN" and pr.get("head_matches") is True
             and git.get("dirty") == 0)
@@ -3453,6 +3457,8 @@ def removal_answer_approves(decision: Mapping) -> bool:
 
 
 def removal_blocker(row: dict) -> str | None:
+    if row.get("main"):
+        return "メインチェックアウト"
     if blockers := row.get("cleanup_blockers"):
         return "。".join(blockers)
     if blocker := row.get("automation_blocker"):
@@ -3703,7 +3709,13 @@ def read_codex(session_roots: Sequence[str | Path], since: float | None = None, 
             cwd, summary = summarize_rollout(path, worktree_paths=worktree_paths)
             if cwd:
                 by_cwd.setdefault(cwd, []).append(summary)
-    missing = (live_codex_paths or set()) - by_cwd.keys()
+    missing = set()
+    for cwd in live_codex_paths or set():
+        interactive = [session for session in by_cwd.get(cwd, []) if session.get("interactive_tui")]
+        if interactive:
+            by_cwd[cwd] = interactive
+        else:
+            missing.add(cwd)
     for _, path in sorted(older, reverse=True):
         if not missing:
             break

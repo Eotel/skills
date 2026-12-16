@@ -169,6 +169,15 @@ class CloseTabsTests(unittest.TestCase):
         self.assertFalse(ok, message)
         closed.assert_not_called()
 
+    def test_a_service_coordinator_is_left_to_its_run(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0].update(agent=None, title="Harness service coordinator: fixture")
+        tabs = FakeTabs()
+        ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                           close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok, message)
+        self.assertEqual(tabs.closed, [])
+
     def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:
         scan = close_tabs.scan_sessions
         prompt = "› Ask Codex to do anything"

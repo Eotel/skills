@@ -279,6 +279,9 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
     row = row_of(rows, handle)
     if row is None:
         return False, f"{handle}: KEPT -> not a tab of any row in the scan"
+    if any(tab.get("handle") == handle and scan_sessions.service_coordinator(tab)
+           for tab in row.get("terminals") or []):
+        return False, f"{handle}: KEPT -> Run の状態で管理するコーディネーター端末"
     scheduled_pane = (row.get("scheduled_tabs") or {}).get(handle)
     if handle == caller.handle or scheduled_pane and scheduled_pane == caller.pane:
         return False, f"{handle}: KEPT -> 実行中のタブ"

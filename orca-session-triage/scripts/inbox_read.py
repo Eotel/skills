@@ -1471,12 +1471,16 @@ def watch_state(cursor: Path) -> Path:
     return cursor.with_name(cursor.name + ".watch.json")
 
 
-def watch_status(cursor: Path) -> dict[str, bool | str | None]:
+def watch_cursors(cursor: Path) -> list[Path]:
     cursor = cursor.expanduser()
-    locks = [cursor.with_name(cursor.name + ".lock"), *cursor.parent.glob(f"{cursor.name}.term_*.lock")]
+    return [cursor, *(lock.with_name(lock.stem) for lock in cursor.parent.glob(f"{cursor.name}.term_*.lock"))]
+
+
+def watch_status(cursor: Path) -> dict[str, bool | str | None]:
     active = False
     exits = []
-    for path in locks:
+    for scoped in watch_cursors(cursor):
+        path = scoped.with_name(scoped.name + ".lock")
         try:
             with path.open("rb") as lock:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -1484,7 +1488,7 @@ def watch_status(cursor: Path) -> dict[str, bool | str | None]:
             pass
         except BlockingIOError:
             active = True
-        _, _, last_exit = load_watch_state(path.with_name(path.stem))
+        _, _, last_exit = load_watch_state(scoped)
         if last_exit:
             exits.append(last_exit)
     return {"active": active, "last_exit_at": max(exits, key=datetime.fromisoformat, default=None)}
@@ -1525,7 +1529,8 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
         except BlockingIOError:
             raise ValueError(f"another watch reads {cursor}: stop it before starting this one") from None
         if seed is not None and not cursor.exists():
-            save(cursor, int(seed.read_text().strip()))
+            positions = [int(prior.read_text().strip()) for prior in watch_cursors(seed) if prior.exists()]
+            save(cursor, max(positions))
         me = os.environ.get("ORCA_TERMINAL_HANDLE")
         if not me:
             print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
