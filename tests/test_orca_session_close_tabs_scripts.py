@@ -186,28 +186,47 @@ class CloseTabsTests(unittest.TestCase):
         self.assertFalse(ok, message)
         self.assertEqual(tabs.closed, [])
 
-    def test_registered_coordinator_stays_open_after_the_shell_changes_its_title(self) -> None:
+    def test_coordinator_stays_open_after_the_shell_changes_its_title(self) -> None:
         scan = close_tabs.scan_sessions
-        terms = [{"handle": handle, "title": "zsh", "worktreeId": "web", "connected": True, "lastOutputAt": 1000,
-                  "preview": "$"}
-                 for handle in ("term_agent", "term_shell")]
-        worktrees = [{"path": str(self.worktree), "worktreeId": "web", "isMainWorktree": True, "agents": []}]
-        saved_before_registration = scan.build_inventory(worktrees, terms, self.dir, {}, "要判断", now=4000)
-        saved_before_registration[0]["scanned_at"] = SCANNED_AT.isoformat()
-        self.assertIn("term_agent", saved_before_registration[0]["closable"])
-        state = self.dir / "orchestration-lanes.json"
-        state.write_text(json.dumps({"version": 1, "service_coordinators": {
-            "run_active": {"checkout": str(self.worktree), "handle": "term_agent"},
-        }}))
-        with patch.dict(os.environ, {"TRIAGE_ORCH_STATE": str(state)}):
-            rows = scan.build_inventory(worktrees, terms, self.dir, {}, "要判断", now=4000)
-            self.assertEqual(rows[0]["closable"], ["term_shell"])
-            tabs = FakeTabs()
-            ok, message = close_tabs.close_one(saved_before_registration, "term_agent", tabs, self.projects, self.inbox,
-                                               close_tabs.Caller(None, None, None), self.dir / "state.json")
-        self.assertFalse(ok, message)
-        self.assertIn("コーディネーター", message)
-        self.assertEqual(tabs.closed, [])
+        tabs = close_tabs.OrcaTabs("fixture-orca")
+        responses = {
+            "term_agent": {"run": {"objective": "Harness service lanes", "coordinator_handle": "term_agent"}},
+            "term_shell": {"run": None},
+            "term_unknown": {},
+        }
+        for environment in (None, "macbook-pro-16"):
+            with self.subTest(environment=environment):
+                terms = [{"handle": handle, "title": "zsh", "worktreeId": "web", "connected": True, "lastOutputAt": 1000,
+                          "preview": "$", "_environment": environment} for handle in responses]
+                worktrees = [{"path": str(self.worktree), "worktreeId": "web", "isMainWorktree": True, "agents": [],
+                              "_environment": environment}]
+                saved = scan.build_inventory(worktrees, terms, self.dir, {}, "要判断", now=4000)
+                saved[0]["scanned_at"] = SCANNED_AT.isoformat()
+                self.assertIn("term_agent", saved[0]["closable"])
+
+                def run_current(orca: str, *args: str, timeout: float) -> dict:
+                    self.assertEqual(orca, tabs.orca)
+                    self.assertEqual(args[:3], ("orchestration", "run-current", "--from"))
+                    self.assertEqual(args[4:], ("--full", "--environment", environment or "local"))
+                    return responses[args[3]]
+
+                with (patch.object(scan.hourly_runtime, "orca_result", side_effect=run_current),
+                      patch.object(tabs, "agent_changes", return_value=[]),
+                      patch.object(tabs, "close") as closed, patch.object(scan, "read_screens") as frames):
+                    rows = scan.build_inventory(worktrees, terms, self.dir, {}, "要判断", now=4000, orca=tabs.orca)
+                    self.assertEqual(rows[0]["closable"], ["term_shell"])
+                    for handle, reason in (("term_agent", "コーディネーター"), ("term_unknown", "Run を照合できない")):
+                        ok, message = close_tabs.close_one(saved, handle, tabs, self.projects, self.inbox,
+                                                          close_tabs.Caller(None, None, None), self.dir / "state.json")
+                        self.assertFalse(ok, message)
+                        self.assertIn(reason, message)
+                    closed.assert_not_called()
+                    frames.assert_not_called()
+                    frames.return_value = {(environment, "term_shell"): {"source": "screen", "tail": ["$"]}}
+                    ok, message = close_tabs.close_one(saved, "term_shell", tabs, self.projects, self.inbox,
+                                                       close_tabs.Caller(None, None, None), self.dir / "state.json")
+                    self.assertTrue(ok, message)
+                    closed.assert_called_once_with(environment, "term_shell")
 
     def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:
         scan = close_tabs.scan_sessions

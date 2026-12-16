@@ -1030,36 +1030,27 @@ def disconnected_terminal(term: dict) -> bool:
             and term.get("verdict") in (None, "exited"))
 
 
-def service_coordinator_handles() -> set[str]:
-    legacy = Path.home() / ".cache/orca-briefs/orchestration-lanes.json"
-    persistent = Path.home() / ".local/state/eotel-harness/briefs/orchestration-lanes.json"
-    path = Path(os.environ.get("TRIAGE_ORCH_STATE") or legacy).expanduser()
-    if path in (legacy, persistent):
-        path = persistent if persistent.exists() else legacy
-        if path == persistent and legacy.exists() and not legacy.samefile(persistent):
-            raise ValueError("Run の対応表が永続領域とキャッシュに分かれています")
+def coordinator_close_blocker(orca: str, environment: str | None, handle: str) -> str | None:
     try:
-        state = json.loads(path.read_text())
-    except FileNotFoundError:
-        return set()
-    coordinators = state.get("service_coordinators", {}) if isinstance(state, dict) and state.get("version") == 1 else None
-    if not isinstance(coordinators, dict) or any(
-            not isinstance(item, dict) or not isinstance(item.get("handle"), str) or not item["handle"]
-            for item in coordinators.values()):
-        raise ValueError(f"Run の対応表の形式が不正です: {path}")
-    return {item["handle"] for item in coordinators.values()}
+        run = hourly_runtime.orca_result(orca, "orchestration", "run-current", "--from", handle, "--full",
+                                         "--environment", environment or "local", timeout=ORCA_TIMEOUT)["run"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return "端末が担当する Run を照合できない"
+    if run is None:
+        return None
+    if not isinstance(run, dict) or not isinstance(run.get("objective"), str) or run.get("coordinator_handle") != handle:
+        return "端末が担当する Run を照合できない"
+    return "Run の状態で管理するコーディネーター端末" if run["objective"] == "Harness service lanes" else None
 
 
-def service_coordinator(term: dict, coordinator_handles: Collection[str] = ()) -> bool:
-    return ((term.get("title") or "").partition(": ")[0] == "Harness service coordinator"
-            or not term.get("_environment") and term.get("handle") in coordinator_handles)
+def service_coordinator(term: dict) -> bool:
+    return (term.get("title") or "").partition(": ")[0] == "Harness service coordinator"
 
 
 def closable_terminals(agents_closable: bool, terms: list[dict], now: float, idle_minutes: float,
-                       screens: Screens, app_started: float | None = None, *,
-                       coordinator_handles: Collection[str] = ()) -> list[str]:
+                       screens: Screens, app_started: float | None = None) -> list[str]:
     """Handles to close in a kept worktree: idle shells, plus agents once nothing is pending."""
-    return [t["handle"] for t in terms if t.get("handle") and not service_coordinator(t, coordinator_handles)
+    return [t["handle"] for t in terms if t.get("handle") and not service_coordinator(t)
             and (agents_closable if t.get("agentIdentity") else disconnected_terminal(t) or shell_is_idle(
                 t, now, idle_minutes, screens.get((t.get("_environment"), t["handle"])), app_started))]
 
@@ -1885,7 +1876,8 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
                     live_sessions: dict[str, list[dict]] | None = None,
                     interruption_times: dict[str, StopReason] | None = None,
                     interruption_observations: dict[str, str] | None = None,
-                    include_inactive_main: bool = False, app_started: float | None = None) -> list[dict]:
+                    include_inactive_main: bool = False, app_started: float | None = None,
+                    orca: str | None = None) -> list[dict]:
     """Join Orca worktrees with their terminals and transcripts and classify each one.
 
     `judge(message)` returns Jev's verdict on the newest final message, a dict of
@@ -1907,7 +1899,6 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
         interruption_times = {}
     now = time.time() if now is None else now
     worktrees, terminals = one_per_path(worktrees, terminals)
-    coordinator_handles = service_coordinator_handles()
     by_worktree = {}
     for term in terminals:
         # An orphaned shell with no agent, title, screen, or output time cannot
@@ -1928,8 +1919,7 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
         main = bool(w.get("isMainWorktree"))
         terms = by_worktree.get((w.get("_environment"), w.get("worktreeId")), [])
         idle_checkout = (main and not w.get("agents") and not any(t.get("agentIdentity") for t in terms)
-                         and bool(closable_terminals(False, terms, now, shell_idle_minutes, screens, app_started,
-                                                     coordinator_handles=coordinator_handles)))
+                         and bool(closable_terminals(False, terms, now, shell_idle_minutes, screens, app_started)))
         if main and not w.get("agents") and not include_inactive_main and not idle_checkout:
             continue
         ordered_agents = sorted(w.get("agents") or [], key=lambda agent: (
@@ -2138,11 +2128,24 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
         if drafts:
             row["draft_tabs"] = drafts
         row["closable"] = [handle for handle in closable_terminals(agents_done(row), terms, now, shell_idle_minutes, screens,
-                                                                   app_started, coordinator_handles=coordinator_handles)
+                                                                   app_started)
                            if handle not in drafts and handle not in updates]
         row["meaningful_tabs"] = [t.get("handle") or NO_HANDLE + (t.get("title") or "")
                                   for t in terms if t.get("handle") not in row["closable"]]
         rows.append(row)
+    if orca:
+        shells = [(row.get("environment"), tab["handle"]) for row in rows for tab in row["terminals"]
+                  if tab.get("handle") in row["closable"] and not tab.get("agent")]
+        if shells:
+            with ThreadPoolExecutor(max_workers=min(8, len(shells))) as pool:
+                blockers = dict(zip(shells, pool.map(lambda key: coordinator_close_blocker(orca, *key), shells)))
+            for row in rows:
+                environment = row.get("environment")
+                for handle in row["closable"][:]:
+                    if blocker := blockers.get((environment, handle)):
+                        row["closable"].remove(handle)
+                        row["meaningful_tabs"].append(handle)
+                        row.setdefault("run_close_blockers", {})[handle] = blocker
     return rows
 
 
@@ -4630,7 +4633,8 @@ def read_live_row(args: argparse.Namespace, path: str, environment: str | None, 
     row, = build_inventory(worktrees, terminals, Path(args.claude_projects).expanduser(), codex,
                            args.decision_marker, shell_idle_minutes=args.shell_idle_minutes, screens=screens,
                            include_inactive_main=True,
-                           app_started=None if environment else orca_app_started(args.orca, time.time()))
+                           app_started=None if environment else orca_app_started(args.orca, time.time()),
+                           orca=args.orca)
     if inactive_main_only:
         row["class"], row["reasons"] = "unstarted", ["main checkout: no agent in Orca"]
     return row
@@ -4814,7 +4818,7 @@ def main(argv: list[str] | None = None) -> int:
                                                processes=processes, live_sessions=live_sessions,
                                                interruption_times=interruption_times,
                                                interruption_observations=interruption_observations,
-                                               app_started=app_started),
+                                               app_started=app_started, orca=None if args.ps_json else args.orca),
                                pr_lookup=partial(gh_prs, cache_dir=Path(args.pr_cache).expanduser(), reach=reach),
                                git_lookup=partial(git_state, refresh_stale=not args.ps_json),
                                verdicts=verdicts, proposals=ledger_proposals)
@@ -5014,6 +5018,8 @@ def print_rm_specs(specs: list[str], scan_file: Path, decisions_file: Path) -> N
 
 def kept_tab_reason(row: dict, handle: str) -> str:
     """Why the scan did not list a finished row's tab as closable."""
+    if blocker := (row.get("run_close_blockers") or {}).get(handle):
+        return blocker
     if handle in (row.get("draft_tabs") or []):
         return "未送信の入力"
     if handle in (row.get("codex_updates") or []):
