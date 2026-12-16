@@ -52,6 +52,7 @@ import scan_sessions
 class AgentChange:
     pane: str | None  # Orca's paneKey (tabId:leafId) of the agent's tab
     at: datetime
+    state: str | None = None
 
 
 class TabHost(Protocol):
@@ -86,9 +87,11 @@ class OrcaTabs:
         page = hourly_runtime.worktree_page(self.orca, environment=environment, timeout=scan_sessions.ORCA_TIMEOUT)
         agents = [agent for worktree in page["worktrees"]
                   if worktree.get("path") == path for agent in worktree.get("agents") or []]
-        return [AgentChange(agent.get("paneKey"), datetime.fromtimestamp(stamp / 1000, tz=timezone.utc))
+        return [AgentChange(agent.get("paneKey"), datetime.fromtimestamp(stamp / 1000, tz=timezone.utc),
+                            state.get("state"))
                 for agent in agents
-                for stamp in (agent.get("stateStartedAt"), (agent.get("mainAgent") or {}).get("stateStartedAt"))
+                for state in (agent, agent.get("mainAgent") or {})
+                if (stamp := state.get("stateStartedAt")) is not None
                 if isinstance(stamp, (int, float))]
 
     def close(self, environment: str | None, handle: str) -> None:
@@ -240,7 +243,8 @@ def inbox_activity(row: dict, inbox: Path, caller: Caller) -> Iterator[Activity]
                 if (at := scan_sessions.parse_time(item.get("ts"))) is not None)
 
 
-def moved_after_scan(row: dict, host: TabHost, projects: Path, inbox: Path, caller: Caller) -> list[Activity]:
+def moved_after_scan(row: dict, host: TabHost, projects: Path, inbox: Path, caller: Caller,
+                     pane: str | None = None) -> list[Activity]:
     started = scan_sessions.parse_time(row.get("scanned_at"))
     if started is None:
         raise ValueError("the scan has no scanned_at (saved before close_tabs.py existed): scan again")
@@ -248,6 +252,8 @@ def moved_after_scan(row: dict, host: TabHost, projects: Path, inbox: Path, call
     written = [*transcript_activity(transcripts(row, projects, caller), started, compactions)]
     changes = [change for change in host.agent_changes(row.get("environment"), row["path"])
                if not (caller.pane and change.pane == caller.pane)]
+    if pane and any(change.pane == pane and change.state in ("working", "waiting") for change in changes):
+        raise ValueError("Orca のエージェントが作業中または回答待ち")
     panes = {change.pane for change in changes}
     compacting_agent_is_the_only_one = len(panes) == 1 and None not in panes
     seen = [*written, *inbox_activity(row, inbox, caller),
@@ -283,7 +289,9 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
             return False, f"{handle}: KEPT -> 未送信の入力"
         if scan_sessions.pending_handoffs(row, state_file.expanduser()):
             return False, f"{handle}: KEPT -> 未配信の約束の送り先"
-        moved = moved_after_scan(row, host, projects, inbox, caller)
+        pane = next((tab.get("pane") for tab in row.get("terminals") or [] if tab.get("handle") == handle),
+                    scheduled_pane)
+        moved = moved_after_scan(row, host, projects, inbox, caller, pane)
     except (OSError, sqlite3.Error, subprocess.SubprocessError, RuntimeError, ValueError, KeyError) as error:
         return False, f"{handle}: KEPT -> {error}"
     if moved:
@@ -291,11 +299,18 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
         return False, (f"{handle}: KEPT -> 走査の後に動いた（{last.at.astimezone().strftime('%H:%M:%S')} {last.what}"
                        + (f" ほか {len(moved) - 1} 件" if len(moved) > 1 else "") + "）")
     try:
+        environment = row.get("environment")
+        disconnected = False
+        if isinstance(host, OrcaTabs) and not scheduled_pane and any(
+                tab.get("handle") == handle and tab.get("disconnected") for tab in row.get("terminals") or []):
+            current = host.run(environment, "terminal", "show", "--terminal", handle)["terminal"]
+            disconnected = current.get("handle") == handle and scan_sessions.disconnected_terminal(current)
+            if not disconnected:
+                return False, f"{handle}: KEPT -> 走査後に端末の接続状態が変わった"
         agents = [tab.get("agent") for source in ("terminals", "done_cards") for tab in row.get(source) or []
                   if tab.get("handle") == handle and tab.get("agent")]
         shell = not agents and any(tab.get("handle") == handle for tab in row.get("terminals") or [])
-        if isinstance(host, OrcaTabs) and (agents or shell):
-            environment = row.get("environment")
+        if isinstance(host, OrcaTabs) and (agents or shell) and not disconnected:
             key = environment, handle
             frames = scan_sessions.read_screens(host.orca, [{"_environment": environment, "handle": handle}])
             frame = scan_sessions.rendered(frames.get(key))

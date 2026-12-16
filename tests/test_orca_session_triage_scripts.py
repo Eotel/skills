@@ -739,6 +739,23 @@ class CodexRolloutTests(unittest.TestCase):
         write_jsonl(path, [codex_row("2026-10-01T00:00:00Z", "session_meta", {"cwd": cwd})] + rows)
         return path
 
+    def test_live_codex_tab_recovers_its_latest_old_rollout(self) -> None:
+        cwd = "/w/app/completed"
+        recent_cwd = "/w/app/recent"
+        for name, path, age in [("old", cwd, 7), ("oldest", cwd, 8),
+                                ("recent", recent_cwd, 0), ("recent-old", recent_cwd, 6)]:
+            rollout = self.rollout(f"rollout-{name}.jsonl", path, [
+                codex_user("2026-10-01T01:00:00Z", "go"),
+                codex_assistant("2026-10-01T01:00:01Z", name),
+            ])
+            modified = NOW - age * 86400
+            os.utime(rollout, (modified, modified))
+        rows = scan.read_codex([self.root], NOW - 86400, worktree_paths={cwd, recent_cwd},
+                               live_codex_paths={cwd, recent_cwd})
+        self.assertEqual([Path(row["rollout"]).name for row in rows[cwd]], ["rollout-old.jsonl"])
+        self.assertEqual([Path(row["rollout"]).name for row in rows[recent_cwd]], ["rollout-recent.jsonl"])
+
+
     def test_groups_rollouts_by_cwd_and_keeps_unanswered_requests(self) -> None:
         self.rollout("rollout-a.jsonl", "/w/app/one", [
             codex_user("2026-10-01T01:00:00Z", "<environment_context>ignored</environment_context>"),
@@ -868,6 +885,14 @@ def judging(table: dict[str, dict]) -> Callable[[str], dict]:
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_idle_shell_in_registered_main_checkout_is_a_close_candidate(self) -> None:
+        path = "/var/folders/example/tmp.bench/repos/checkout"
+        rows = scan.build_inventory([worktree(path, main=True)],
+                                    [terminal(path, None, "term_service", "Harness service coordinator",
+                                              preview="checkout\n❯", quiet_minutes=90)],
+                                    self.projects, {}, "", now=NOW)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["closable"], ["term_service"])
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.projects = Path(self.tmp.name)
@@ -13167,6 +13192,29 @@ class InboxWatchServiceTests(unittest.TestCase):
 
 
 class InboxReadTests(unittest.TestCase):
+    def test_two_lead_terminals_can_watch_from_the_same_configured_offset(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as root:
+            inbox = Path(root) / "inbox.jsonl"
+            cursor = Path(root) / "lead-watch.offset"
+            write_jsonl(inbox, [{"id": "d1", "ts": datetime.now().astimezone().isoformat(),
+                                 "kind": "done", "host": "h", "worktree": "lane", "text": "完了"}])
+            cursor.write_text("0\n")
+            with cursor.with_suffix(".offset.lock").open("a") as previous:
+                fcntl.flock(previous, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(inbox_read, "LEAD_WATCH_CURSOR", cursor), patch.dict(os.environ, {
+                    "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                    "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                    "TRIAGE_ASK_CLAIMS": str(Path(root) / "claims.jsonl"),
+                }):
+                    for handle in ("term_first", "term_second"):
+                        with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
+                                redirect_stdout(io.StringIO()) as out:
+                            self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                        self.assertIn("完了", out.getvalue())
+            self.assertEqual(cursor.read_text(), "0\n")
+
     def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

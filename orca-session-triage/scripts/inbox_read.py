@@ -1500,21 +1500,23 @@ def save_watch_state(cursor: Path, reminded: set[str], announced: set[tuple[str,
     temporary.replace(watch_state(cursor))
 
 
-def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> None:
+def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, seed: Path | None = None) -> None:
     """Print each new ask, board answer and done, and each info this tab waits on, whatever its source, then each ask unanswered
     `remind_after` minutes, once per ask; the lines that come within `batch_seconds` go out as one line, or within
     `hold_seconds` while none of them is a new ask or board answer.
     The cursor and the reminded asks are saved only once that line is out, so a watch stopped earlier misses
     nothing; with `exit_on_event` the watch then ends."""
-    if not cursor.exists():
+    if not (cursor.exists() or seed and seed.exists()):
         raise ValueError(f"watch reads only after an initialized cursor: run initialize with "
-                         f"TRIAGE_READ_OFFSET={cursor} first")
+                         f"TRIAGE_READ_OFFSET={seed or cursor} first")
     # The tab starts the watch again each time it ends; a second one would print every line twice.
     with cursor.with_name(cursor.name + ".lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError(f"another watch reads {cursor}: stop it before starting this one") from None
+        if seed is not None and not cursor.exists():
+            save(cursor, int(seed.read_text().strip()))
         me = os.environ.get("ORCA_TERMINAL_HANDLE")
         if not me:
             print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
@@ -1717,11 +1719,16 @@ def main(argv: list[str] | None = None) -> int:
             (read_ids if args.ids else read_text if args.text is not None else read)(inbox, cursor, options)
             return 0
         if args.action == "watch":
+            lead_cursor = None
+            handle = os.environ.get("ORCA_TERMINAL_HANDLE", "")
+            if cursor.expanduser() == LEAD_WATCH_CURSOR.expanduser() and re.fullmatch(r"term_[\w-]+", handle):
+                lead_cursor = cursor.expanduser()
+                cursor = lead_cursor.with_name(f"{lead_cursor.name}.{handle}")
             watch(inbox, cursor, answers_path(), WatchOptions(
                 once=args.once, exit_on_event=args.exit_on_event, interval=args.interval,
                 batch_seconds=args.batch_seconds, remind_after=args.remind_after,
                 hold_seconds=args.hold_seconds if args.hold_seconds is not None
-                else WAKING_HOLD_SECONDS if args.exit_on_event else 0))
+                else WAKING_HOLD_SECONDS if args.exit_on_event else 0), seed=lead_cursor)
             return 0
         if args.action == "lane-answers":
             import lane_input

@@ -69,11 +69,10 @@ completion notice names (the notice carries no output). A Monitor stops after
 30 minutes at most, `persistent` included; in a local session a background
 command has no deadline and wakes the tab when it exits. With `--exit-on-event`
 the watch lets a done, a waited info, a reminder or 伺い中 wait up to 10 minutes for the
-next notice, so one wake covers several; a new ask or board answer switches to the short batch interval. One watch reads the
-cursor at a time: a second one is refused while the first runs. The cursor is
-the lead's own, which `initialize` starts once (watch
-refuses a missing one, and refuses to run without `TRIAGE_READ_OFFSET`, so it
-never skips `info` on the scheduled run's cursor).
+next notice, so one wake covers several; a new ask or board answer switches to the short batch interval.
+Initialize `lead-watch.offset` once. Each Orca terminal starts from that position and saves its own offset
+and reminders. One watch per terminal can run at a time. The shared inbox and claim records still apply
+to both terminals, so check the claim before presenting or answering an ask.
 When the lead's watch stops with unread asks, the hourly run may claim them.
 `claim --take-over` can also take an unread ask claimed by the lead for at
 least 15 minutes. Recent lead sends to an ask's source still block its claim
