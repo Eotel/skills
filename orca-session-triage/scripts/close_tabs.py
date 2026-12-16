@@ -286,6 +286,8 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
     if handle == caller.handle or scheduled_pane and scheduled_pane == caller.pane:
         return False, f"{handle}: KEPT -> 実行中のタブ"
     try:
+        if not row.get("environment") and handle in scan_sessions.service_coordinator_handles():
+            return False, f"{handle}: KEPT -> Run の状態で管理するコーディネーター端末"
         if (row.get("environment"), handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
             return False, f"{handle}: KEPT -> 保留中のタブ"
         if handle in (row.get("draft_tabs") or []):

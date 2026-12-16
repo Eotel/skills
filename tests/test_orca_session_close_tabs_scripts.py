@@ -186,6 +186,29 @@ class CloseTabsTests(unittest.TestCase):
         self.assertFalse(ok, message)
         self.assertEqual(tabs.closed, [])
 
+    def test_registered_coordinator_stays_open_after_the_shell_changes_its_title(self) -> None:
+        scan = close_tabs.scan_sessions
+        terms = [{"handle": handle, "title": "zsh", "worktreeId": "web", "connected": True, "lastOutputAt": 1000,
+                  "preview": "$"}
+                 for handle in ("term_agent", "term_shell")]
+        worktrees = [{"path": str(self.worktree), "worktreeId": "web", "isMainWorktree": True, "agents": []}]
+        saved_before_registration = scan.build_inventory(worktrees, terms, self.dir, {}, "要判断", now=4000)
+        saved_before_registration[0]["scanned_at"] = SCANNED_AT.isoformat()
+        self.assertIn("term_agent", saved_before_registration[0]["closable"])
+        state = self.dir / "orchestration-lanes.json"
+        state.write_text(json.dumps({"version": 1, "service_coordinators": {
+            "run_active": {"checkout": str(self.worktree), "handle": "term_agent"},
+        }}))
+        with patch.dict(os.environ, {"TRIAGE_ORCH_STATE": str(state)}):
+            rows = scan.build_inventory(worktrees, terms, self.dir, {}, "要判断", now=4000)
+            self.assertEqual(rows[0]["closable"], ["term_shell"])
+            tabs = FakeTabs()
+            ok, message = close_tabs.close_one(saved_before_registration, "term_agent", tabs, self.projects, self.inbox,
+                                               close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok, message)
+        self.assertIn("コーディネーター", message)
+        self.assertEqual(tabs.closed, [])
+
     def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:
         scan = close_tabs.scan_sessions
         prompt = "› Ask Codex to do anything"

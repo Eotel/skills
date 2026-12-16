@@ -1030,14 +1030,36 @@ def disconnected_terminal(term: dict) -> bool:
             and term.get("verdict") in (None, "exited"))
 
 
-def service_coordinator(term: dict) -> bool:
-    return (term.get("title") or "").partition(": ")[0] == "Harness service coordinator"
+def service_coordinator_handles() -> set[str]:
+    legacy = Path.home() / ".cache/orca-briefs/orchestration-lanes.json"
+    persistent = Path.home() / ".local/state/eotel-harness/briefs/orchestration-lanes.json"
+    path = Path(os.environ.get("TRIAGE_ORCH_STATE") or legacy).expanduser()
+    if path in (legacy, persistent):
+        path = persistent if persistent.exists() else legacy
+        if path == persistent and legacy.exists() and not legacy.samefile(persistent):
+            raise ValueError("Run の対応表が永続領域とキャッシュに分かれています")
+    try:
+        state = json.loads(path.read_text())
+    except FileNotFoundError:
+        return set()
+    coordinators = state.get("service_coordinators", {}) if isinstance(state, dict) and state.get("version") == 1 else None
+    if not isinstance(coordinators, dict) or any(
+            not isinstance(item, dict) or not isinstance(item.get("handle"), str) or not item["handle"]
+            for item in coordinators.values()):
+        raise ValueError(f"Run の対応表の形式が不正です: {path}")
+    return {item["handle"] for item in coordinators.values()}
+
+
+def service_coordinator(term: dict, coordinator_handles: Collection[str] = ()) -> bool:
+    return ((term.get("title") or "").partition(": ")[0] == "Harness service coordinator"
+            or not term.get("_environment") and term.get("handle") in coordinator_handles)
 
 
 def closable_terminals(agents_closable: bool, terms: list[dict], now: float, idle_minutes: float,
-                       screens: Screens, app_started: float | None = None) -> list[str]:
+                       screens: Screens, app_started: float | None = None, *,
+                       coordinator_handles: Collection[str] = ()) -> list[str]:
     """Handles to close in a kept worktree: idle shells, plus agents once nothing is pending."""
-    return [t["handle"] for t in terms if t.get("handle") and not service_coordinator(t)
+    return [t["handle"] for t in terms if t.get("handle") and not service_coordinator(t, coordinator_handles)
             and (agents_closable if t.get("agentIdentity") else disconnected_terminal(t) or shell_is_idle(
                 t, now, idle_minutes, screens.get((t.get("_environment"), t["handle"])), app_started))]
 
@@ -1885,6 +1907,7 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
         interruption_times = {}
     now = time.time() if now is None else now
     worktrees, terminals = one_per_path(worktrees, terminals)
+    coordinator_handles = service_coordinator_handles()
     by_worktree = {}
     for term in terminals:
         # An orphaned shell with no agent, title, screen, or output time cannot
@@ -1905,7 +1928,8 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
         main = bool(w.get("isMainWorktree"))
         terms = by_worktree.get((w.get("_environment"), w.get("worktreeId")), [])
         idle_checkout = (main and not w.get("agents") and not any(t.get("agentIdentity") for t in terms)
-                         and bool(closable_terminals(False, terms, now, shell_idle_minutes, screens, app_started)))
+                         and bool(closable_terminals(False, terms, now, shell_idle_minutes, screens, app_started,
+                                                     coordinator_handles=coordinator_handles)))
         if main and not w.get("agents") and not include_inactive_main and not idle_checkout:
             continue
         ordered_agents = sorted(w.get("agents") or [], key=lambda agent: (
@@ -2114,7 +2138,7 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
         if drafts:
             row["draft_tabs"] = drafts
         row["closable"] = [handle for handle in closable_terminals(agents_done(row), terms, now, shell_idle_minutes, screens,
-                                                                   app_started)
+                                                                   app_started, coordinator_handles=coordinator_handles)
                            if handle not in drafts and handle not in updates]
         row["meaningful_tabs"] = [t.get("handle") or NO_HANDLE + (t.get("title") or "")
                                   for t in terms if t.get("handle") not in row["closable"]]
