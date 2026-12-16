@@ -1535,10 +1535,10 @@ def save_watch_checkpoint(path: Path, state: dict) -> None:
     temporary.replace(path)
 
 
-def inherit_lead_watch(cursor: Path, seed: Path) -> int:
-    start = confirmed_through = int(seed.read_text().strip())
-    reminded: set[str] = set()
-    announced: set[tuple[str, str, str]] = set()
+def inherit_lead_watch(cursor: Path, seed: Path, reminded: set[str], announced: set[tuple[str, str, str]]) -> int:
+    if not cursor.exists():
+        save(cursor, int(seed.read_text().strip()))
+    confirmed_through = 0
     for prior in watch_cursors(seed):
         try:
             state = json.loads(confirmed_watch_state(prior).read_text(encoding="utf-8"))
@@ -1547,9 +1547,6 @@ def inherit_lead_watch(cursor: Path, seed: Path) -> int:
         confirmed_through = max(confirmed_through, state["position"])
         reminded.update(state["reminded"])
         announced.update(tuple(key) for key in state["announced"])
-    if not cursor.exists():
-        save_watch_checkpoint(watch_state(cursor), {"reminded": sorted(reminded), "announced": sorted(announced)})
-        save(cursor, start)
     return confirmed_through
 
 
@@ -1579,12 +1576,12 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
             save_watch_checkpoint(confirmed_watch_state(cursor), state)
             print(f"acknowledged watch notifications through {position}")
             return
-        confirmed_through = inherit_lead_watch(cursor, seed) if seed is not None else 0
+        reminded, announced, last_exit = load_watch_state(cursor)
+        confirmed_through = inherit_lead_watch(cursor, seed, reminded, announced) if seed is not None else 0
         me = os.environ.get("ORCA_TERMINAL_HANDLE")
         if not me:
             print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
                   file=sys.stderr)
-        reminded, announced, last_exit = load_watch_state(cursor)
         position = saved = int(cursor.read_text().strip())
         batch: list[str] = []
         urgent = False

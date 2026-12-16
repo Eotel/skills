@@ -13264,6 +13264,7 @@ class InboxReadTests(unittest.TestCase):
             ])
             write_jsonl(claims, [{"id": "claimed", "by": "lead", "ts": old}])
             cursor.write_text("0\n")
+            cursor.with_name(f"{cursor.name}.term_idle").write_text("0\n")
             with cursor.with_suffix(".offset.lock").open("a") as previous:
                 fcntl.flock(previous, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with patch.object(inbox_read, "LEAD_WATCH_CURSOR", cursor), patch.dict(os.environ, {
@@ -13285,7 +13286,7 @@ class InboxReadTests(unittest.TestCase):
                         log.write(json.dumps({"id": "d2", "ts": datetime.now().astimezone().isoformat(),
                                               "kind": "ask", "worktree": "lane", "text": "新着の質問"},
                                              ensure_ascii=False) + "\n")
-                    for handle in ("term_first", "term_second", "term_third"):
+                    for handle in ("term_first", "term_second", "term_third", "term_idle"):
                         with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
                                 redirect_stdout(io.StringIO()) as out:
                             self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
@@ -13295,6 +13296,21 @@ class InboxReadTests(unittest.TestCase):
                         self.assertEqual("交代先のタブだけが待つ返信" in out.getvalue(), handle == "term_third")
                         self.assertNotIn("対応中の質問", out.getvalue())
             self.assertEqual(cursor.read_text(), "0\n")
+
+    def test_initialized_lead_watch_resumes_without_the_shared_seed_file(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            inbox = path / "inbox.jsonl"
+            seed = path / "lead-watch.offset"
+            seed.with_name(f"{seed.name}.term_existing").write_text("0\n")
+            write_jsonl(inbox, [{"kind": "ask", "id": "after-restart", "ts": datetime.now().astimezone().isoformat(),
+                                 "worktree": "lane", "text": "引き継ぎ後の新着"}])
+            with patch.object(inbox_read, "LEAD_WATCH_CURSOR", seed), patch.dict(os.environ, {
+                "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(seed), "ORCA_TERMINAL_HANDLE": "term_existing",
+                "TRIAGE_ASK_ANSWERS": str(path / "answers.jsonl"), "TRIAGE_ASK_CLAIMS": str(path / "claims.jsonl"),
+            }), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+            self.assertIn("引き継ぎ後の新着", out.getvalue())
 
     def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:
         with tempfile.TemporaryDirectory() as root:
