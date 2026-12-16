@@ -1031,16 +1031,22 @@ def disconnected_terminal(term: dict) -> bool:
 
 
 def coordinator_close_blocker(orca: str, environment: str | None, handle: str) -> str | None:
+    where = ("--environment", environment) if environment else ()
     try:
         run = hourly_runtime.orca_result(orca, "orchestration", "run-current", "--from", handle, "--full",
-                                         "--environment", environment or "local", timeout=ORCA_TIMEOUT)["run"]
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                                         *where, timeout=ORCA_TIMEOUT)["run"]
+        if run is None:
+            return None
+        if (not isinstance(run, dict) or not isinstance(run.get("objective"), str)
+                or run.get("coordinator_handle") != handle):
+            return "端末が担当する Run を照合できない"
+        if run["objective"] == "Harness service lanes" or any(
+                item.get("coordinator_handle") == handle and item.get("objective") == "Harness service lanes"
+                for item in orca_runs(orca, environment=environment, full=True)):
+            return "Run の状態で管理するコーディネーター端末"
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
         return "端末が担当する Run を照合できない"
-    if run is None:
-        return None
-    if not isinstance(run, dict) or not isinstance(run.get("objective"), str) or run.get("coordinator_handle") != handle:
-        return "端末が担当する Run を照合できない"
-    return "Run の状態で管理するコーディネーター端末" if run["objective"] == "Harness service lanes" else None
+    return None
 
 
 def service_coordinator(term: dict) -> bool:
@@ -3921,17 +3927,21 @@ def read_screens(orca: str, terms: list[dict]) -> Screens:
             for term, screen in zip(terms, read_back) if isinstance(screen, dict)}
 
 
-def orca_runs(orca: str) -> list[dict]:
+def orca_runs(orca: str, *, environment: str | None = None, full: bool = False) -> list[dict]:
     """Every orchestration Run; run-list returns at most 100 a page."""
     runs, cursor, seen = [], None, set()
     while True:
-        argv = [orca, "orchestration", "run-list", "--limit", "100", *(["--cursor", cursor] if cursor else []), "--json"]
-        out = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=ORCA_TIMEOUT).stdout
-        page = json.loads(out)["result"]
+        page = hourly_runtime.orca_result(orca, "orchestration", "run-list", "--limit", "100",
+                                         *(["--cursor", cursor] if cursor else []), *(["--full"] if full else []),
+                                         *(["--environment", environment] if environment else []), timeout=ORCA_TIMEOUT)
         runs.extend(page["runs"])
         seen.add(cursor)
         cursor = page.get("nextCursor")
-        if not cursor or cursor in seen:
+        if not cursor:
+            return runs
+        if cursor in seen:
+            if full:
+                raise ValueError("Orca が Run 一覧のオフセットを繰り返しました")
             return runs
 
 

@@ -189,8 +189,10 @@ class CloseTabsTests(unittest.TestCase):
     def test_coordinator_stays_open_after_the_shell_changes_its_title(self) -> None:
         scan = close_tabs.scan_sessions
         tabs = close_tabs.OrcaTabs("fixture-orca")
+        different_run = {"objective": "another task", "coordinator_handle": "term_agent"}
+        service_run = {"objective": "Harness service lanes", "coordinator_handle": "term_agent"}
         responses = {
-            "term_agent": {"run": {"objective": "Harness service lanes", "coordinator_handle": "term_agent"}},
+            "term_agent": {"run": different_run},
             "term_shell": {"run": None},
             "term_unknown": {},
         }
@@ -206,8 +208,15 @@ class CloseTabsTests(unittest.TestCase):
 
                 def run_current(orca: str, *args: str, timeout: float) -> dict:
                     self.assertEqual(orca, tabs.orca)
+                    where = ("--environment", environment) if environment else ()
+                    if args[:2] == ("orchestration", "run-list"):
+                        if "--cursor" in args:
+                            self.assertEqual(args[2:], ("--limit", "100", "--cursor", "older", "--full", *where))
+                            return {"runs": [service_run]}
+                        self.assertEqual(args[2:], ("--limit", "100", "--full", *where))
+                        return {"runs": [different_run], "nextCursor": "older"}
                     self.assertEqual(args[:3], ("orchestration", "run-current", "--from"))
-                    self.assertEqual(args[4:], ("--full", "--environment", environment or "local"))
+                    self.assertEqual(args[4:], ("--full", *where))
                     return responses[args[3]]
 
                 with (patch.object(scan.hourly_runtime, "orca_result", side_effect=run_current),
