@@ -13205,17 +13205,32 @@ class InboxWatchServiceTests(unittest.TestCase):
 class InboxReadTests(unittest.TestCase):
     def test_distinct_panes_of_the_same_lead_cannot_both_claim_one_ask(self) -> None:
         with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "triage-lead"
             inbox = Path(root) / "inbox.jsonl"
             claims = Path(root) / "claims.jsonl"
-            write_jsonl(inbox, [{"id": "12345678-task", "ts": datetime.now().astimezone().isoformat(),
-                                 "kind": "ask", "text": "確認"}])
-            args = ["claim", "12345678-task", "--by", "orca/triage-lead"]
+            entry = {"id": "12345678-task", "ts": datetime.now().astimezone().isoformat(),
+                     "kind": "ask", "text": "確認", "worktree": "lane",
+                     "questions": [{"question": "確認", "header": "確認", "options": []}]}
+            write_jsonl(inbox, [entry])
+            args = ["claim", "12345678-task", "--by", str(directory)]
             with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_CLAIMS": str(claims),
                                          "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl")}):
                 with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:a"}), redirect_stdout(io.StringIO()):
                     self.assertEqual(inbox_read.main(args), 0)
                 with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:b"}), redirect_stdout(io.StringIO()):
                     self.assertEqual(inbox_read.main(args), 1)
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(inbox_read.main(["questions", "--by", str(directory), "--id", entry["id"]]), 0)
+                    self.assertEqual(json.loads(output.getvalue())["questions"], [])
+                    question = hourly_state.Asking("", "", "", "確認", "", ask=f"{entry['id']}:1")
+                    with patch.object(hourly_state, "worktree", return_value=directory):
+                        with self.assertRaisesRegex(ValueError, "重ねて伺わない"):
+                            hourly_state.Inbox(None).check_claims([question], Path(root) / "state.json", "orca")
+                    hook = {"session_id": "session", "tool_use_id": "call", "cwd": str(directory)}
+                    with patch.object(inbox_read, "later_runs", return_value=[]):
+                        result = stopcheck.claim_call(hook, Path(root), {0: [f"{entry['id']}:1"]}, [entry], "orca")
+                    self.assertIsNotNone(result)
+                    self.assertIn("重ねて伺わない", json.dumps(result, ensure_ascii=False))
             self.assertEqual(len(claims.read_text().splitlines()), 1)
 
     def test_lead_watch_status_includes_terminal_specific_lock_and_exit(self) -> None:
@@ -13237,29 +13252,41 @@ class InboxReadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             inbox = Path(root) / "inbox.jsonl"
             cursor = Path(root) / "lead-watch.offset"
-            write_jsonl(inbox, [{"id": "d1", "ts": datetime.now().astimezone().isoformat(),
-                                 "kind": "done", "host": "h", "worktree": "lane", "text": "完了"}])
+            claims = Path(root) / "claims.jsonl"
+            old = (datetime.now().astimezone() - timedelta(hours=1)).isoformat()
+            write_jsonl(inbox, [
+                {"id": ident, "ts": old, "kind": "ask", "host": "h", "worktree": ident, "text": label}
+                for ident, label in [("claimed", "対応中の質問"), ("reminder", "未回答の質問")]
+            ])
+            write_jsonl(claims, [{"id": "claimed", "by": "lead", "ts": old}])
             cursor.write_text("0\n")
             with cursor.with_suffix(".offset.lock").open("a") as previous:
                 fcntl.flock(previous, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with patch.object(inbox_read, "LEAD_WATCH_CURSOR", cursor), patch.dict(os.environ, {
                     "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
                     "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
-                    "TRIAGE_ASK_CLAIMS": str(Path(root) / "claims.jsonl"),
+                    "TRIAGE_ASK_CLAIMS": str(claims),
                 }):
                     for handle in ("term_first", "term_second"):
                         with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
                                 redirect_stdout(io.StringIO()) as out:
                             self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
-                        self.assertEqual("完了" in out.getvalue(), handle == "term_first")
+                        self.assertIn("対応中の質問", out.getvalue())
+                        self.assertIn("伺い中", out.getvalue())
+                        self.assertIn("unanswered", out.getvalue())
+                    with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_second"}), redirect_stdout(io.StringIO()):
+                        self.assertEqual(inbox_read.main(["watch", "--acknowledge"]), 0)
                     with inbox.open("a", encoding="utf-8") as log:
                         log.write(json.dumps({"id": "d2", "ts": datetime.now().astimezone().isoformat(),
-                                              "kind": "done", "worktree": "lane", "text": "新しい通知"}) + "\n")
-                    for handle in ("term_first", "term_second"):
+                                              "kind": "ask", "worktree": "lane", "text": "新着の質問"},
+                                             ensure_ascii=False) + "\n")
+                    for handle in ("term_first", "term_second", "term_third"):
                         with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
                                 redirect_stdout(io.StringIO()) as out:
                             self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
-                        self.assertIn("新しい通知", out.getvalue())
+                        self.assertIn("新着の質問", out.getvalue())
+                        self.assertNotIn("伺い中", out.getvalue())
+                        self.assertNotIn("unanswered", out.getvalue())
             self.assertEqual(cursor.read_text(), "0\n")
 
     def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:

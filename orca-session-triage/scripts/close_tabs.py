@@ -306,10 +306,14 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
         disconnected = False
         if isinstance(host, OrcaTabs) and not scheduled_pane and any(
                 tab.get("handle") == handle and tab.get("disconnected") for tab in row.get("terminals") or []):
-            current = host.run(environment, "terminal", "show", "--terminal", handle)["terminal"]
-            disconnected = current.get("handle") == handle and scan_sessions.disconnected_terminal(current)
+            inventory = host.run(environment, "terminal", "list", "--worktree", f"path:{row['path']}",
+                                 "--limit", "10000")
+            matching = [term for term in inventory.get("terminals", []) if term.get("handle") == handle]
+            disconnected = (inventory.get("truncated") is False and len(matching) == 1
+                            and matching[0].get("verdict") == "exited"
+                            and matching[0].get("connected") is False and matching[0].get("writable") is False)
             if not disconnected:
-                return False, f"{handle}: KEPT -> 走査後に端末の接続状態が変わった"
+                return False, f"{handle}: KEPT -> 端末の終了を確認できない"
         agents = [tab.get("agent") for source in ("terminals", "done_cards") for tab in row.get(source) or []
                   if tab.get("handle") == handle and tab.get("agent")]
         shell = not agents and any(tab.get("handle") == handle for tab in row.get("terminals") or [])

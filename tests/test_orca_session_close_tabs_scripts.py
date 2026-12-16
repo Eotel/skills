@@ -133,14 +133,16 @@ class CloseTabsTests(unittest.TestCase):
         rows[0]["terminals"][0].update(agent="codex", disconnected=True)
         tabs = close_tabs.OrcaTabs("unused")
         metadata = {"handle": "term_agent", "connected": False, "writable": False,
-                    "orphaned": False, "ptyId": None, "incarnationId": None}
+                    "orphaned": False, "ptyId": None, "incarnationId": None, "verdict": "exited"}
         with (patch.object(tabs, "agent_changes", return_value=[]),
-              patch.object(tabs, "run", return_value={"terminal": metadata}),
+              patch.object(tabs, "run", return_value={"terminals": [metadata], "truncated": False}) as inventory,
               patch.object(tabs, "close") as closed,
               patch.object(close_tabs.scan_sessions, "read_screens", return_value={}) as frames):
             ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
                                                close_tabs.Caller(None, None, None), self.dir / "state.json")
         self.assertTrue(ok, message)
+        inventory.assert_called_once_with(None, "terminal", "list", "--worktree", f"path:{self.worktree}",
+                                          "--limit", "10000")
         frames.assert_not_called()
         closed.assert_called_once_with(None, "term_agent")
 
@@ -160,14 +162,20 @@ class CloseTabsTests(unittest.TestCase):
         rows[0]["terminals"][0]["disconnected"] = True
         tabs = close_tabs.OrcaTabs("unused")
         metadata = {"handle": "term_agent", "connected": False, "writable": False,
-                    "orphaned": False, "ptyId": None, "incarnationId": None, "verdict": "unverifiable"}
-        with (patch.object(tabs, "agent_changes", return_value=[]),
-              patch.object(tabs, "run", return_value={"terminal": metadata}),
-              patch.object(tabs, "close") as closed):
-            ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
-                                               close_tabs.Caller(None, None, None), self.dir / "state.json")
-        self.assertFalse(ok, message)
-        closed.assert_not_called()
+                    "orphaned": False, "ptyId": None, "incarnationId": None}
+        for facts, truncated in [({}, False), ({"verdict": "unverifiable"}, False),
+                                 ({"verdict": "live", "connected": True}, False),
+                                 ({"verdict": "exited", "handle": "different"}, False),
+                                 ({"verdict": "exited"}, True)]:
+            with (self.subTest(facts=facts, truncated=truncated), patch.object(tabs, "agent_changes", return_value=[]),
+                  patch.object(tabs, "run", return_value={"terminals": [{**metadata, **facts}], "truncated": truncated}),
+                  patch.object(tabs, "close") as closed,
+                  patch.object(close_tabs.scan_sessions, "read_screens") as frames):
+                ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                                   close_tabs.Caller(None, None, None), self.dir / "state.json")
+                self.assertFalse(ok, message)
+                closed.assert_not_called()
+                frames.assert_not_called()
 
     def test_a_service_coordinator_is_left_to_its_run(self) -> None:
         rows = json.loads(self.scan.read_text())

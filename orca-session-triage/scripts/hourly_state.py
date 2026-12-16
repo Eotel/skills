@@ -1809,7 +1809,7 @@ class Inbox:
             claims = inbox_read.read_claims(inbox_read.claims_path())
             inbox_read.check_claim_lead(ids, entries, by, state_file=state_file, orca=orca,
                                         claims=claims, open_keys=open_keys, mixed_call=not all(groups) or ids != wanted)
-            taken = inbox_read.claim_conflicts(claims, ids, by, open_keys)
+            taken = inbox_read.claim_conflicts(claims, ids, by, open_keys, pane=inbox_read.claimant_pane())
             if taken:
                 raise ValueError("。".join(f"ask {claim.id} は {inbox_read.claim_label(claim)}" for claim in taken)
                                  + "。重ねて伺わないでください")

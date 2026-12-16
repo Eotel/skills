@@ -1037,6 +1037,10 @@ def open_claim_keys(asks: Iterable[OpenAsk]) -> frozenset[str]:
         ask.report["id"], *(f"{ask.report['id']}:{number}" for number in ask.open_questions)))
 
 
+def claimant_pane() -> str | None:
+    return os.environ.get("ORCA_PANE_KEY") or os.environ.get("ORCA_TERMINAL_HANDLE")
+
+
 def claim_conflicts(claims: dict[str, Claim], ids: Iterable[str], by: str, open_keys: frozenset[str],
                     *, pane: str | None = None) -> list[Claim]:
     import ask_state
@@ -1294,7 +1298,8 @@ def ask_user_question(question: dict) -> dict:
 
 def question_batch(questions: list[PendingQuestion], after: str | None = None,
                    order: list[str] | None = None, claims: dict[str, Claim] | None = None,
-                   provider: str = "claude", *, by: str | None = None, ask_id: str | None = None) -> dict:
+                   provider: str = "claude", *, by: str | None = None, ask_id: str | None = None,
+                   pane: str | None = None) -> dict:
     """The next questions after the id `after` in `order` (every structured question, answered or not, so
     a batch answered since it was printed still pages on), with where each came from and what is left.
     A question another worktree claimed is left out and listed under `claimed`."""
@@ -1305,7 +1310,7 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
     claims = claims or {}
     taken = {question.id: claim for question in questions
              if (claim := question_claim(claims, question.report["id"], int(question.id.rsplit(":", 1)[1])))}
-    own = {key for key, claim in taken.items() if by and (
+    own = {key for key, claim in taken.items() if by and (not pane or not claim.pane or pane == claim.pane) and (
         ask_state.same_workspace(claim.by, by) or ask_state.same_workspace(by, claim.by))}
     taken = {key: claim for key, claim in taken.items() if key not in own}
     claimed = [{"id": question_id, **claim.view()} for question_id, claim in taken.items()]
@@ -1471,6 +1476,10 @@ def watch_state(cursor: Path) -> Path:
     return cursor.with_name(cursor.name + ".watch.json")
 
 
+def confirmed_watch_state(cursor: Path) -> Path:
+    return cursor.with_name(cursor.name + ".confirmed.json")
+
+
 def watch_cursors(cursor: Path) -> list[Path]:
     cursor = cursor.expanduser()
     return [cursor, *(lock.with_name(lock.stem) for lock in cursor.parent.glob(f"{cursor.name}.term_*.lock"))]
@@ -1504,16 +1513,38 @@ def load_watch_state(cursor: Path) -> tuple[set[str], set[tuple[str, str, str]],
 
 
 def save_watch_state(cursor: Path, reminded: set[str], announced: set[tuple[str, str, str]],
-                     open_ids: set[str], last_exit_at: str | None) -> None:
-    temporary = watch_state(cursor).with_name(watch_state(cursor).name + ".tmp")
-    temporary.write_text(json.dumps({"reminded": sorted(reminded & open_ids),
-                                     "announced": sorted(key for key in announced if key[0] in open_ids),
-                                     "last_exit_at": last_exit_at},
-                                    ensure_ascii=False), encoding="utf-8")
-    temporary.replace(watch_state(cursor))
+                     open_ids: set[str], last_exit_at: str | None, *, position: int | None = None) -> None:
+    save_watch_checkpoint(watch_state(cursor), {
+        "reminded": sorted(reminded & open_ids),
+        "announced": sorted(key for key in announced if key[0] in open_ids),
+        "last_exit_at": last_exit_at, "position": position,
+    })
 
 
-def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, seed: Path | None = None) -> None:
+def save_watch_checkpoint(path: Path, state: dict) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def initialize_lead_watch(cursor: Path, seed: Path) -> None:
+    position = int(seed.read_text().strip())
+    reminded: set[str] = set()
+    announced: set[tuple[str, str, str]] = set()
+    for prior in watch_cursors(seed):
+        try:
+            state = json.loads(confirmed_watch_state(prior).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        position = max(position, state["position"])
+        reminded.update(state["reminded"])
+        announced.update(tuple(key) for key in state["announced"])
+    save_watch_checkpoint(watch_state(cursor), {"reminded": sorted(reminded), "announced": sorted(announced)})
+    save(cursor, position)
+
+
+def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, seed: Path | None = None,
+          acknowledge: bool = False) -> None:
     """Print each new ask, board answer and done, and each info this tab waits on, whatever its source, then each ask unanswered
     `remind_after` minutes, once per ask; the lines that come within `batch_seconds` go out as one line, or within
     `hold_seconds` while none of them is a new ask or board answer.
@@ -1522,15 +1553,24 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
     if not (cursor.exists() or seed and seed.exists()):
         raise ValueError(f"watch reads only after an initialized cursor: run initialize with "
                          f"TRIAGE_READ_OFFSET={seed or cursor} first")
+    if acknowledge and seed is None:
+        raise ValueError("--acknowledge requires the lead watch cursor and an Orca terminal")
     # The tab starts the watch again each time it ends; a second one would print every line twice.
     with cursor.with_name(cursor.name + ".lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError(f"another watch reads {cursor}: stop it before starting this one") from None
+        if acknowledge:
+            state_file = watch_state(cursor)
+            state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+            if (position := state.get("position")) is None:
+                raise ValueError("this terminal has no watch notification to acknowledge")
+            save_watch_checkpoint(confirmed_watch_state(cursor), state)
+            print(f"acknowledged watch notifications through {position}")
+            return
         if seed is not None and not cursor.exists():
-            positions = [int(prior.read_text().strip()) for prior in watch_cursors(seed) if prior.exists()]
-            save(cursor, max(positions))
+            initialize_lead_watch(cursor, seed)
         me = os.environ.get("ORCA_TERMINAL_HANDLE")
         if not me:
             print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
@@ -1568,11 +1608,12 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
             if options.once or not batch or time.monotonic() - batch_started >= gather:
                 if batch:
                     print(batch_line(batch), flush=True)
+                    if options.exit_on_event:
+                        last_exit = now.isoformat(timespec="seconds")
+                    save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks}, last_exit,
+                                     position=position)
                 if batch or position != saved:
                     save(cursor, position)
-                    if batch and options.exit_on_event:
-                        last_exit = now.isoformat(timespec="seconds")
-                    save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks}, last_exit)
                     saved = position
                 if options.once or batch and options.exit_on_event:
                     return
@@ -1641,6 +1682,8 @@ def main(argv: list[str] | None = None) -> int:
                                help="minutes before an unanswered ask is named (default: %(default)s)")
     ending = watch_command.add_mutually_exclusive_group()
     ending.add_argument("--once", action="store_true", help="read once and exit")
+    ending.add_argument("--acknowledge", action="store_true",
+                        help="confirm this lead terminal's last watch notification after reading its output")
     ending.add_argument("--exit-on-event", action="store_true",
                         help="exit after the first line: run it as a background command, which has no deadline "
                              "in a local session and wakes the tab when it exits, and start it again then")
@@ -1742,7 +1785,8 @@ def main(argv: list[str] | None = None) -> int:
                 once=args.once, exit_on_event=args.exit_on_event, interval=args.interval,
                 batch_seconds=args.batch_seconds, remind_after=args.remind_after,
                 hold_seconds=args.hold_seconds if args.hold_seconds is not None
-                else WAKING_HOLD_SECONDS if args.exit_on_event else 0), seed=lead_cursor)
+                else WAKING_HOLD_SECONDS if args.exit_on_event else 0), seed=lead_cursor,
+                  acknowledge=args.acknowledge)
             return 0
         if args.action == "lane-answers":
             import lane_input
@@ -1776,7 +1820,7 @@ def main(argv: list[str] | None = None) -> int:
                 ids = list(dict.fromkeys(key.partition(":")[0] if key.partition(":")[0] in paired else key
                                          for key in ids))
                 by = args.by.strip()
-                pane = os.environ.get("ORCA_PANE_KEY") or os.environ.get("ORCA_TERMINAL_HANDLE")
+                pane = claimant_pane()
                 permissions = claim_permissions(ids, entries, by, args.since, now=now, claims=claims,
                                                 open_keys=open_keys, take_over=args.take_over)
                 claimed = 0
@@ -1849,7 +1893,7 @@ def main(argv: list[str] | None = None) -> int:
                 order = [question.id for question in pending_questions(
                     open_asks(entries, frozenset(), include_superseded=True))] if args.after else None
                 print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims, args.provider,
-                                                by=args.by, ask_id=selected),
+                                                by=args.by, ask_id=selected, pane=claimant_pane()),
                                  ensure_ascii=False, indent=2))
             elif args.json or args.out:
                 claims = checked_claims(claims, now, args.orca, args.claude_projects)
