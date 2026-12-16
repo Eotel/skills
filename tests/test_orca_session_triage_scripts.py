@@ -3340,10 +3340,13 @@ class ScanCommandTests(unittest.TestCase):
             row("asking", "waiting", ["term_idle"], ("term_idle", None)),
             row("daily", "finished", ["term_auto"], ("term_auto", None), automation_blocker="自動実行『日報』の作業場"),
             row("drifted", "finished", ["term_drift"], ("term_drift", None)),
+            row("paired", "finished", ["term_coordinator", "term_remote_shell"], ("term_coordinator", None),
+                ("term_remote_shell", None), environment="macbook-pro-16"),
         ]))
         fixer = {"pr": "https://github.com/acme/app/pull/9", "worktree": "/w/app/drifted", "commands": ["asana_sync.py"]}
         (self.dir / "topic-check.stdout").write_text(f"{close_tabs.rm_check.TOPIC_FIXER_JSON}{json.dumps(fixer)}\n")
-        screens = {"term_shell": ["~/w/app/merged", "❯"], "term_busy": ["~/w/app/merged", "❯ just test"]}
+        screens = {"term_shell": ["~/w/app/merged", "❯"], "term_busy": ["~/w/app/merged", "❯ just test"],
+                   "term_remote_shell": ["~/w/app/paired", "❯"]}
         write_jsonl(decisions, [{"id": "1", "decision": "remove:/w/app/kept", "answer": "残す（配備の確認まで）",
                                  "decided_at": "2026-12-01T04:00:00Z"}])
         closed: list[str] = []
@@ -3351,6 +3354,12 @@ class ScanCommandTests(unittest.TestCase):
         def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if argv[1:3] == ["worktree", "ps"]:
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"worktrees": []}}), "")
+            if argv[1:3] == ["orchestration", "run-current"]:
+                handle = argv[argv.index("--from") + 1]
+                if handle in {"term_coordinator", "term_remote_shell"}:
+                    self.assertEqual(argv[argv.index("--environment") + 1], "macbook-pro-16")
+                run = {"id": "run_service", "objective": "Harness service lanes"} if handle == "term_coordinator" else None
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"run": run}}), "")
             handle = argv[argv.index("--terminal") + 1]
             if argv[1:3] == ["terminal", "read"]:
                 screen = {"terminal": {"source": "screen", "tail": screens[handle]}}
@@ -3363,11 +3372,12 @@ class ScanCommandTests(unittest.TestCase):
             code = scan.main(["--from", str(saved), "--close-finished", "--decisions-file", str(decisions),
                               "--claude-projects", str(self.dir / "projects")])
 
-        self.assertEqual((code, closed), (0, ["term_shell"]))
+        self.assertEqual((code, closed), (0, ["term_shell", "term_remote_shell"]))
         lines = out.getvalue().splitlines()
         self.assertIn("merged: term_shell: CLOSED", lines)
         self.assertIn("merged: term_busy: KEPT -> シェルがプロンプトで止まっていない（走査の後の入力か実行）", lines)
         self.assertIn("merged: term_draft: KEPT -> 未送信の入力", lines)
+        self.assertIn("macbook-pro-16::paired: term_coordinator: KEPT -> Run の状態で管理するコーディネーター端末", lines)
         self.assertTrue(any(line.startswith("kept: term_kept: KEPT -> 指揮の回答: 残す") for line in lines), lines)
         self.assertIn("daily: term_auto: KEPT -> 自動実行『日報』の作業場", lines)
         self.assertIn("drifted: term_drift: KEPT -> topic check で修正担当に指定されています"

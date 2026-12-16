@@ -317,6 +317,9 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
         agents = [tab.get("agent") for source in ("terminals", "done_cards") for tab in row.get(source) or []
                   if tab.get("handle") == handle and tab.get("agent")]
         shell = not agents and any(tab.get("handle") == handle for tab in row.get("terminals") or [])
+        if isinstance(host, OrcaTabs) and shell:
+            if blocker := scan_sessions.coordinator_close_blocker(host.orca, environment, handle):
+                return False, f"{handle}: KEPT -> {blocker}"
         if isinstance(host, OrcaTabs) and (agents or shell) and not disconnected:
             key = environment, handle
             frames = scan_sessions.read_screens(host.orca, [{"_environment": environment, "handle": handle}])
