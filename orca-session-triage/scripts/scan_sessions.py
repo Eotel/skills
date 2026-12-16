@@ -1173,6 +1173,8 @@ def composer_empty(screen: dict, agent: str | None = None) -> bool | None:
         content = [line for line in trailing if line and not RULE.fullmatch(line)]
         if content and CODEX_SHORTCUT_FOOTER.fullmatch(content[-1]):
             content.pop()
+        if lines[prompt] == "› Ask Codex to do anything" and content and CODEX_MODEL_FOOTER.fullmatch(content[0]):
+            return True
         if content and CODEX_MODEL_FOOTER.fullmatch(content[-1]):
             content.pop()
         return lines[prompt] in ("›", "› Ask Codex to do anything") and not content

@@ -96,9 +96,15 @@ class CloseTabsTests(unittest.TestCase):
             ({"source": "screen", "tail": ["› Ask Codex to do anything", "  GPT-6.1-Sol xhigh · ~/orca/workspaces/app/fix"]}, True),
             ({"source": "screen", "tail": ["› Ask Codex to do anything", "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix",
                                           "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, True),
+            ({"source": "screen", "tail": ["› Ask Codex to do anything",
+                                          "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix-contract-",
+                                          "1201 · 91% context left",
+                                          "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, True),
             ({"source": "screen", "tail": ["›", "  typed on the next line",
                                           "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix",
                                           "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, False),
+            ({"source": "screen", "tail": ["› Ask Codex to do anything", "  unsent second line",
+                                          "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix"]}, False),
         ]
         for screen, expected in frames:
             with (self.subTest(screen=screen), patch.object(tabs, "agent_changes", return_value=[]),
