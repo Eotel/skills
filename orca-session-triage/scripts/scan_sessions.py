@@ -1026,7 +1026,8 @@ def agents_done(row: dict) -> bool:
 def disconnected_terminal(term: dict) -> bool:
     return (term.get("connected") is False and term.get("writable") is False
             and term.get("orphaned") is False and "ptyId" in term and term["ptyId"] is None
-            and "incarnationId" in term and term["incarnationId"] is None)
+            and "incarnationId" in term and term["incarnationId"] is None
+            and term.get("verdict") in (None, "exited"))
 
 
 def closable_terminals(agents_closable: bool, terms: list[dict], now: float, idle_minutes: float,

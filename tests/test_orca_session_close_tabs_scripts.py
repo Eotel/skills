@@ -155,6 +155,20 @@ class CloseTabsTests(unittest.TestCase):
         self.assertFalse(ok, message)
         self.assertEqual(tabs.closed, [])
 
+    def test_disconnected_pane_with_unverifiable_pty_stays_open(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0]["disconnected"] = True
+        tabs = close_tabs.OrcaTabs("unused")
+        metadata = {"handle": "term_agent", "connected": False, "writable": False,
+                    "orphaned": False, "ptyId": None, "incarnationId": None, "verdict": "unverifiable"}
+        with (patch.object(tabs, "agent_changes", return_value=[]),
+              patch.object(tabs, "run", return_value={"terminal": metadata}),
+              patch.object(tabs, "close") as closed):
+            ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                               close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok, message)
+        closed.assert_not_called()
+
     def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:
         scan = close_tabs.scan_sessions
         prompt = "› Ask Codex to do anything"

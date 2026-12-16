@@ -128,6 +128,7 @@ class Claim:
     lead_takeover: str | None = None
     session: str | None = None
     call: str | None = None
+    pane: str | None = None
 
     def view(self) -> dict:
         return {"by": self.by, "at": self.at,
@@ -258,7 +259,7 @@ def parsed_claims(text: str) -> dict[str, Claim]:
             lead = record.get("lead_takeover")
             found[record["id"]] = Claim(record["id"], record["by"], record["ts"],
                                         lead_takeover=lead if isinstance(lead, str) else None,
-                                        session=record.get("session"), call=record.get("call"))
+                                        session=record.get("session"), call=record.get("call"), pane=record.get("pane"))
     return found
 
 
@@ -1036,11 +1037,13 @@ def open_claim_keys(asks: Iterable[OpenAsk]) -> frozenset[str]:
         ask.report["id"], *(f"{ask.report['id']}:{number}" for number in ask.open_questions)))
 
 
-def claim_conflicts(claims: dict[str, Claim], ids: Iterable[str], by: str, open_keys: frozenset[str]) -> list[Claim]:
+def claim_conflicts(claims: dict[str, Claim], ids: Iterable[str], by: str, open_keys: frozenset[str],
+                    *, pane: str | None = None) -> list[Claim]:
     import ask_state
 
     return list({claim.id: claim for claimed in ids for claim in overlapping_claims(claims, claimed, open_keys)
-                 if not ask_state.same_workspace(claim.by, by)}.values())
+                 if not ask_state.same_workspace(claim.by, by)
+                 or (pane and claim.pane and pane != claim.pane)}.values())
 
 
 @dataclass(frozen=True)
@@ -1133,7 +1136,7 @@ def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: st
 def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str],
                   take_over: bool = False, *, expected: tuple[Claim, ...] | None = None,
                   live_inbox: Path | None = None, session: str | None = None, call: str | None = None,
-                  checked_at: datetime | None = None) -> list[Claim]:
+                  checked_at: datetime | None = None, pane: str | None = None) -> list[Claim]:
     """Append one claim line per id under a lock, unless another worktree already claims an open ask or
     question they cover: then return those claims and write nothing, so two tabs never both go on to ask."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1160,7 +1163,7 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
         if stream is not None:
             fcntl.flock(stream, fcntl.LOCK_EX)
         held = read_claims(path)
-        taken = claim_conflicts(held, ids, by, open_keys)
+        taken = claim_conflicts(held, ids, by, open_keys, pane=pane)
         if session is not None:
             taken = list(dict.fromkeys([*taken, *(claim for ident in ids for claim in overlapping_claims(held, ident, open_keys)
                                                    if claim.session is not None
@@ -1178,6 +1181,8 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
             previous = held.get(claimed) or held.get(claimed.partition(":")[0])
             lead = expected[0].by if expected else previous.lead_takeover if previous and previous.by == by else None
             record: dict[str, str | None] = {"id": claimed, "by": by, "ts": stamp}
+            if claimant_pane := pane or (previous.pane if previous and previous.by == by and not take_over else None):
+                record["pane"] = claimant_pane
             if lead:
                 record["lead_takeover"] = lead
             if session is not None:
@@ -1766,6 +1771,7 @@ def main(argv: list[str] | None = None) -> int:
                 ids = list(dict.fromkeys(key.partition(":")[0] if key.partition(":")[0] in paired else key
                                          for key in ids))
                 by = args.by.strip()
+                pane = os.environ.get("ORCA_PANE_KEY") or os.environ.get("ORCA_TERMINAL_HANDLE")
                 permissions = claim_permissions(ids, entries, by, args.since, now=now, claims=claims,
                                                 open_keys=open_keys, take_over=args.take_over)
                 claimed = 0
@@ -1777,7 +1783,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     try:
                         taken = record_claims(claims_path(), [ident], by, open_keys, args.take_over,
-                                              checked_at=now, expected=permission.previous, live_inbox=inbox if any(
+                                              checked_at=now, expected=permission.previous, pane=pane, live_inbox=inbox if any(
                                                   entry.get("id") == ident.partition(":")[0]
                                                   and backlog_confirmation(entry) for entry in entries) else None)
                     except ValueError as error:

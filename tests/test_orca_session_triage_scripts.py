@@ -13195,6 +13195,21 @@ class InboxWatchServiceTests(unittest.TestCase):
 
 
 class InboxReadTests(unittest.TestCase):
+    def test_distinct_panes_of_the_same_lead_cannot_both_claim_one_ask(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox = Path(root) / "inbox.jsonl"
+            claims = Path(root) / "claims.jsonl"
+            write_jsonl(inbox, [{"id": "12345678-task", "ts": datetime.now().astimezone().isoformat(),
+                                 "kind": "ask", "text": "確認"}])
+            args = ["claim", "12345678-task", "--by", "orca/triage-lead"]
+            with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_CLAIMS": str(claims),
+                                         "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl")}):
+                with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:a"}), redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(args), 0)
+                with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:b"}), redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(args), 1)
+            self.assertEqual(len(claims.read_text().splitlines()), 1)
+
     def test_lead_watch_status_includes_terminal_specific_lock_and_exit(self) -> None:
         import fcntl
 
