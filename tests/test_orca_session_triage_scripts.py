@@ -734,9 +734,12 @@ class CodexRolloutTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def rollout(self, name: str, cwd: str, rows: list[dict]) -> Path:
+    def rollout(self, name: str, cwd: str, rows: list[dict], *, interactive: bool = False) -> Path:
         path = self.root / "2026" / "10" / "01" / name
-        write_jsonl(path, [codex_row("2026-10-01T00:00:00Z", "session_meta", {"cwd": cwd})] + rows)
+        metadata = {"cwd": cwd}
+        if interactive:
+            metadata.update(source="cli", originator="codex-tui")
+        write_jsonl(path, [codex_row("2026-10-01T00:00:00Z", "session_meta", metadata)] + rows)
         return path
 
     def test_live_codex_tab_recovers_its_latest_old_rollout(self) -> None:
@@ -747,7 +750,7 @@ class CodexRolloutTests(unittest.TestCase):
             rollout = self.rollout(f"rollout-{name}.jsonl", path, [
                 codex_user("2026-10-01T01:00:00Z", "go"),
                 codex_assistant("2026-10-01T01:00:01Z", name),
-            ])
+            ], interactive=True)
             modified = NOW - age * 86400
             os.utime(rollout, (modified, modified))
         rows = scan.read_codex([self.root], NOW - 86400, worktree_paths={cwd, recent_cwd},
@@ -13192,6 +13195,19 @@ class InboxWatchServiceTests(unittest.TestCase):
 
 
 class InboxReadTests(unittest.TestCase):
+    def test_lead_watch_status_includes_terminal_specific_lock_and_exit(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as root:
+            lead = Path(root) / "lead-watch.offset"
+            terminal = lead.with_name(f"{lead.name}.term_first")
+            stamp = datetime.now(timezone.utc).isoformat()
+            inbox_read.save_watch_state(terminal, set(), set(), set(), stamp)
+            with terminal.with_name(terminal.name + ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(inbox_read.watch_status(lead), {"active": True, "last_exit_at": stamp})
+            self.assertEqual(inbox_read.watch_status(lead), {"active": False, "last_exit_at": stamp})
+
     def test_two_lead_terminals_can_watch_from_the_same_configured_offset(self) -> None:
         import fcntl
 

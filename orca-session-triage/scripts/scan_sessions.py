@@ -3680,7 +3680,7 @@ def read_codex(session_roots: Sequence[str | Path], since: float | None = None, 
                live_codex_paths: set[str] | None = None) -> dict[str, list[dict]]:
     """Group Codex rollout summaries by the cwd each session ran in.
 
-    Keep the newest older rollout for a live Codex workspace with no recent one.
+    Keep the newest older interactive rollout for a live Codex workspace with no recent one.
     """
     if worktree_paths is not None and not worktree_paths:
         return {}
@@ -3705,7 +3705,7 @@ def read_codex(session_roots: Sequence[str | Path], since: float | None = None, 
         if not missing:
             break
         cwd, summary = summarize_rollout(path, worktree_paths=missing)
-        if cwd is not None and cwd in missing:
+        if cwd is not None and cwd in missing and summary.get("interactive_tui"):
             by_cwd[cwd] = [summary]
             missing.remove(cwd)
     return by_cwd
@@ -3942,8 +3942,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--codex-sessions", action="append",
                         help="Codex session root or glob; repeatable (default: Orca codex accounts and ~/.codex/sessions)")
     parser.add_argument("--since-hours", type=float, default=24,
-                        help="skip Codex rollouts not modified within this many hours; an older quiet "
-                             "Codex then reads as unstarted (default: 24)")
+                        help="read Codex rollouts modified within this many hours (default: 24), "
+                             "plus the latest interactive rollout for a live Codex tab without a recent one")
     parser.add_argument("--decision-marker", default="要判断",
                         help="worktree comment prefix that marks a pending human decision (default: 要判断)")
     parser.add_argument("--shell-idle-minutes", type=float, default=30,

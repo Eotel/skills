@@ -1468,17 +1468,21 @@ def watch_state(cursor: Path) -> Path:
 
 def watch_status(cursor: Path) -> dict[str, bool | str | None]:
     cursor = cursor.expanduser()
-    try:
-        with cursor.with_name(cursor.name + ".lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except FileNotFoundError:
-        active = False
-    except BlockingIOError:
-        active = True
-    else:
-        active = False
-    _, _, last_exit = load_watch_state(cursor)
-    return {"active": active, "last_exit_at": last_exit}
+    locks = [cursor.with_name(cursor.name + ".lock"), *cursor.parent.glob(f"{cursor.name}.term_*.lock")]
+    active = False
+    exits = []
+    for path in locks:
+        try:
+            with path.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            pass
+        except BlockingIOError:
+            active = True
+        _, _, last_exit = load_watch_state(path.with_name(path.stem))
+        if last_exit:
+            exits.append(last_exit)
+    return {"active": active, "last_exit_at": max(exits, key=datetime.fromisoformat, default=None)}
 
 
 def load_watch_state(cursor: Path) -> tuple[set[str], set[tuple[str, str, str]], str | None]:
