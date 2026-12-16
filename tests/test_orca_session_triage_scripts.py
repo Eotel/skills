@@ -734,10 +734,35 @@ class CodexRolloutTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def rollout(self, name: str, cwd: str, rows: list[dict]) -> Path:
+    def rollout(self, name: str, cwd: str, rows: list[dict], *, interactive: bool = False) -> Path:
         path = self.root / "2026" / "10" / "01" / name
-        write_jsonl(path, [codex_row("2026-10-01T00:00:00Z", "session_meta", {"cwd": cwd})] + rows)
+        metadata = {"cwd": cwd}
+        if interactive:
+            metadata.update(source="cli", originator="codex-tui")
+        write_jsonl(path, [codex_row("2026-10-01T00:00:00Z", "session_meta", metadata)] + rows)
         return path
+
+    def test_live_codex_tab_recovers_its_latest_old_rollout(self) -> None:
+        cwd = "/w/app/completed"
+        recent_cwd = "/w/app/recent"
+        for name, path, age in [("old", cwd, 7), ("oldest", cwd, 8),
+                                ("recent", recent_cwd, 0), ("recent-old", recent_cwd, 6)]:
+            rollout = self.rollout(f"rollout-{name}.jsonl", path, [
+                codex_user("2026-10-01T01:00:00Z", "go"),
+                codex_assistant("2026-10-01T01:00:01Z", name),
+            ], interactive=True)
+            modified = NOW - age * 86400
+            os.utime(rollout, (modified, modified))
+        automated = self.rollout("rollout-exec.jsonl", cwd, [
+            codex_user("2026-10-04T01:00:00Z", "run a check"),
+            codex_assistant("2026-10-04T01:00:01Z", "Automated check complete"),
+        ])
+        os.utime(automated, (NOW, NOW))
+        rows = scan.read_codex([self.root], NOW - 86400, worktree_paths={cwd, recent_cwd},
+                               live_codex_paths={cwd, recent_cwd})
+        self.assertEqual([Path(row["rollout"]).name for row in rows[cwd]], ["rollout-old.jsonl"])
+        self.assertEqual([Path(row["rollout"]).name for row in rows[recent_cwd]], ["rollout-recent.jsonl"])
+
 
     def test_groups_rollouts_by_cwd_and_keeps_unanswered_requests(self) -> None:
         self.rollout("rollout-a.jsonl", "/w/app/one", [
@@ -868,6 +893,16 @@ def judging(table: dict[str, dict]) -> Callable[[str], dict]:
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_idle_shell_in_registered_main_checkout_is_a_close_candidate(self) -> None:
+        path = "/var/folders/example/tmp.bench/repos/checkout"
+        rows = scan.build_inventory([worktree(path, main=True)],
+                                    [terminal(path, None, "term_shell", "maintenance",
+                                              preview="checkout\n❯", quiet_minutes=90),
+                                     terminal(path, None, "term_service", "Harness service coordinator: fixture",
+                                              preview="checkout\n❯", quiet_minutes=90)],
+                                    self.projects, {}, "", now=NOW)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["closable"], ["term_shell"])
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.projects = Path(self.tmp.name)
@@ -2810,9 +2845,9 @@ class NextStepFactTests(unittest.TestCase):
         self.assertEqual(result["/w/no-session-open"], ("finished", ["no local work beyond open PR head"]))
 
     def test_open_pr_cleanup_uses_published_head_not_upstream(self) -> None:
-        names = ("clean", "human-replied", "dirty", "unpushed", "other-head", "unknown-unpushed")
+        names = ("clean", "human-replied", "dirty", "unpushed", "other-head", "unknown-unpushed", "main")
         rows = [{"path": "/w/" + name, "class": "stalled", "reasons": [scan.NO_SESSION_REASON],
-                 "linked_pr": None, "claude": None, "codex": []} for name in names]
+                 "linked_pr": None, "claude": None, "codex": [], "main": name == "main"} for name in names]
 
         def git_lookup(path: str) -> dict:
             name = path.rsplit("/", 1)[-1]
@@ -2830,7 +2865,8 @@ class NextStepFactTests(unittest.TestCase):
         self.assertEqual({name: (row["class"], row.get("open_pr_cleanup", False)) for name, row in result.items()},
                          {"clean": ("finished", True), "human-replied": ("finished", True),
                           "dirty": ("stalled", False), "unpushed": ("finished", True),
-                          "other-head": ("stalled", False), "unknown-unpushed": ("finished", True)})
+                          "other-head": ("stalled", False), "unknown-unpushed": ("finished", True),
+                          "main": ("stalled", False)})
 
     def test_open_pr_cleanup_keeps_a_checkout_another_lane_committed_or_reviewed_in_lately(self) -> None:
         now = datetime.now(timezone.utc)
@@ -13167,6 +13203,140 @@ class InboxWatchServiceTests(unittest.TestCase):
 
 
 class InboxReadTests(unittest.TestCase):
+    def test_distinct_panes_of_the_same_lead_cannot_both_claim_one_ask(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "triage-lead"
+            inbox = Path(root) / "inbox.jsonl"
+            claims = Path(root) / "claims.jsonl"
+            entry = {"id": "12345678-task", "ts": datetime.now().astimezone().isoformat(),
+                     "kind": "ask", "text": "確認", "worktree": "lane",
+                     "questions": [{"question": "確認", "header": "確認", "options": []}]}
+            write_jsonl(inbox, [entry])
+            args = ["claim", "12345678-task", "--by", str(directory)]
+            with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_CLAIMS": str(claims),
+                                         "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl")}):
+                with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:a"}), redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(args), 0)
+                with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:b"}), redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(args), 1)
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(inbox_read.main(["questions", "--by", str(directory), "--id", entry["id"]]), 0)
+                    self.assertEqual(json.loads(output.getvalue())["questions"], [])
+                    question = hourly_state.Asking("", "", "", "確認", "", ask=f"{entry['id']}:1")
+                    with patch.object(hourly_state, "worktree", return_value=directory):
+                        with self.assertRaisesRegex(ValueError, "重ねて伺わない"):
+                            hourly_state.Inbox(None).check_claims([question], Path(root) / "state.json", "orca")
+                    hook = {"session_id": "session", "tool_use_id": "call", "cwd": str(directory)}
+                    with patch.object(inbox_read, "later_runs", return_value=[]):
+                        result = stopcheck.claim_call(hook, Path(root), {0: [f"{entry['id']}:1"]}, [entry], "orca")
+                    self.assertIsNotNone(result)
+                    self.assertIn("重ねて伺わない", json.dumps(result, ensure_ascii=False))
+            self.assertEqual(len(claims.read_text().splitlines()), 1)
+
+    def test_lead_watch_status_includes_terminal_specific_lock_and_exit(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as root:
+            lead = Path(root) / "lead-watch.offset"
+            terminal = lead.with_name(f"{lead.name}.term_first")
+            stamp = datetime.now(timezone.utc).isoformat()
+            inbox_read.save_watch_state(terminal, set(), set(), set(), stamp)
+            with terminal.with_name(terminal.name + ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(inbox_read.watch_status(lead), {"active": True, "last_exit_at": stamp})
+            self.assertEqual(inbox_read.watch_status(lead), {"active": False, "last_exit_at": stamp})
+
+    def test_two_lead_terminals_can_watch_from_the_same_configured_offset(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as root:
+            inbox = Path(root) / "inbox.jsonl"
+            cursor = Path(root) / "lead-watch.offset"
+            claims = Path(root) / "claims.jsonl"
+            events = Path(root) / "events.jsonl"
+            old = (datetime.now().astimezone() - timedelta(hours=1)).isoformat()
+            now = datetime.now().astimezone().isoformat()
+            write_jsonl(events, [{"type": "send", "from": "term_third", "to": "worker", "ts": old}])
+            write_jsonl(inbox, [
+                {"kind": "info", "ts": now, "handle": "worker", "worktree": "worker", "text": "交代先のタブだけが待つ返信"},
+                {"id": "claimed", "ts": old, "kind": "ask", "worktree": "claimed", "text": "対応中の質問"},
+                {"id": "reminder", "ts": old, "kind": "ask", "worktree": "reminder", "text": "未回答の質問"},
+            ])
+            write_jsonl(claims, [{"id": "claimed", "by": "lead", "ts": old}])
+            cursor.write_text("0\n")
+            cursor.with_name(f"{cursor.name}.term_idle").write_text("0\n")
+            with cursor.with_suffix(".offset.lock").open("a") as previous:
+                fcntl.flock(previous, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(inbox_read, "LEAD_WATCH_CURSOR", cursor), patch.dict(os.environ, {
+                    "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                    "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                    "TRIAGE_ASK_CLAIMS": str(claims),
+                    "ORCA_BOARD_EVENTS": str(events), "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"),
+                }):
+                    for handle in ("term_first", "term_second"):
+                        with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
+                                redirect_stdout(io.StringIO()) as out:
+                            self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                        self.assertIn("対応中の質問", out.getvalue())
+                        self.assertIn("伺い中", out.getvalue())
+                        self.assertIn("unanswered", out.getvalue())
+                    with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_second"}), redirect_stdout(io.StringIO()):
+                        self.assertEqual(inbox_read.main(["watch", "--acknowledge"]), 0)
+                    with inbox.open("a", encoding="utf-8") as log:
+                        log.write(json.dumps({"id": "d2", "ts": datetime.now().astimezone().isoformat(),
+                                              "kind": "ask", "worktree": "lane", "text": "新着の質問"},
+                                             ensure_ascii=False) + "\n")
+                    for handle in ("term_first", "term_second", "term_third", "term_idle"):
+                        with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
+                                redirect_stdout(io.StringIO()) as out:
+                            self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                        self.assertIn("新着の質問", out.getvalue())
+                        self.assertNotIn("伺い中", out.getvalue())
+                        self.assertNotIn("unanswered", out.getvalue())
+                        self.assertEqual("交代先のタブだけが待つ返信" in out.getvalue(), handle == "term_third")
+                        self.assertNotIn("対応中の質問", out.getvalue())
+            self.assertEqual(cursor.read_text(), "0\n")
+
+    def test_initialized_lead_watch_resumes_without_the_shared_seed_file(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            inbox = path / "inbox.jsonl"
+            seed = path / "lead-watch.offset"
+            seed.with_name(f"{seed.name}.term_existing").write_text("0\n")
+            write_jsonl(inbox, [{"kind": "ask", "id": "after-restart", "ts": datetime.now().astimezone().isoformat(),
+                                 "worktree": "lane", "text": "引き継ぎ後の新着"}])
+            with patch.object(inbox_read, "LEAD_WATCH_CURSOR", seed), patch.dict(os.environ, {
+                "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(seed), "ORCA_TERMINAL_HANDLE": "term_existing",
+                "TRIAGE_ASK_ANSWERS": str(path / "answers.jsonl"), "TRIAGE_ASK_CLAIMS": str(path / "claims.jsonl"),
+            }), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+            self.assertIn("引き継ぎ後の新着", out.getvalue())
+
+    def test_lead_watch_respects_shared_ack_and_notifies_its_unread_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            inbox, seed, events = path / "inbox.jsonl", path / "lead-watch.offset", path / "events.jsonl"
+            seed.write_text("0\n")
+            seed.with_name(f"{seed.name}.term_existing").write_text("0\n")
+            prior = (datetime.now().astimezone() - timedelta(minutes=1)).isoformat()
+            now = datetime.now().astimezone().isoformat()
+            write_jsonl(events, [{"type": "send", "from": "term_existing", "to": "worker", "ts": prior}])
+            write_jsonl(inbox, [
+                {"kind": "info", "ts": now, "handle": "worker", "worktree": "worker", "text": "ペイン固有の未読返信"},
+                {"kind": "ask", "id": "shared-ask", "ts": now, "worktree": "lane", "text": "共有オフセットで確認済み"},
+            ])
+            with patch.object(inbox_read, "LEAD_WATCH_CURSOR", seed), patch.dict(os.environ, {
+                "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(seed), "ORCA_TERMINAL_HANDLE": "term_existing",
+                "TRIAGE_ASK_ANSWERS": str(path / "answers.jsonl"), "TRIAGE_ASK_CLAIMS": str(path / "claims.jsonl"),
+                "ORCA_BOARD_EVENTS": str(events), "TRIAGE_HOLDS": str(path / "holds.sqlite"),
+            }):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(["ack", str(inbox.stat().st_size)]), 0)
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                self.assertNotIn("共有オフセットで確認済み", out.getvalue())
+                self.assertIn("ペイン固有の未読返信", out.getvalue())
+
     def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

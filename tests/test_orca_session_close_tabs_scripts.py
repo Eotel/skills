@@ -96,9 +96,15 @@ class CloseTabsTests(unittest.TestCase):
             ({"source": "screen", "tail": ["› Ask Codex to do anything", "  GPT-6.1-Sol xhigh · ~/orca/workspaces/app/fix"]}, True),
             ({"source": "screen", "tail": ["› Ask Codex to do anything", "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix",
                                           "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, True),
+            ({"source": "screen", "tail": ["› Ask Codex to do anything",
+                                          "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix-contract-",
+                                          "1201 · 91% context left",
+                                          "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, True),
             ({"source": "screen", "tail": ["›", "  typed on the next line",
                                           "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix",
                                           "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, False),
+            ({"source": "screen", "tail": ["› Ask Codex to do anything", "  unsent second line",
+                                          "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix"]}, False),
         ]
         for screen, expected in frames:
             with (self.subTest(screen=screen), patch.object(tabs, "agent_changes", return_value=[]),
@@ -121,6 +127,73 @@ class CloseTabsTests(unittest.TestCase):
         self.assertEqual(tabs.closed, [])
         self.assertIn("term_agent: KEPT -> 走査の後に動いた（", out)
         self.assertIn((SCANNED_AT + timedelta(minutes=11, seconds=58)).astimezone().strftime("%H:%M:%S"), out)
+
+    def test_disconnected_terminal_without_a_process_closes_without_a_frame(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0].update(agent="codex", disconnected=True)
+        tabs = close_tabs.OrcaTabs("unused")
+        metadata = {"handle": "term_agent", "connected": False, "writable": False,
+                    "orphaned": False, "ptyId": None, "incarnationId": None, "verdict": "exited"}
+        with (patch.object(tabs, "agent_changes", return_value=[]),
+              patch.object(tabs, "run", return_value={"terminals": [metadata], "truncated": False}) as inventory,
+              patch.object(tabs, "close") as closed,
+              patch.object(close_tabs.scan_sessions, "read_screens", return_value={}) as frames):
+            ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                               close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertTrue(ok, message)
+        inventory.assert_called_once_with(None, "terminal", "list", "--worktree", f"path:{self.worktree}",
+                                          "--limit", "10000")
+        frames.assert_not_called()
+        closed.assert_called_once_with(None, "term_agent")
+
+    def test_current_working_agent_stays_even_if_it_started_before_the_scan(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0]["pane"] = "tab:leaf"
+        tabs = FakeTabs({(None, str(self.worktree)): [
+            close_tabs.AgentChange("tab:leaf", SCANNED_AT - timedelta(minutes=1), "working"),
+        ]})
+        ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                           close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok, message)
+        self.assertEqual(tabs.closed, [])
+
+    def test_disconnected_pane_with_unverifiable_pty_stays_open(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0]["disconnected"] = True
+        tabs = close_tabs.OrcaTabs("unused")
+        metadata = {"handle": "term_agent", "connected": False, "writable": False,
+                    "orphaned": False, "ptyId": None, "incarnationId": None}
+        for facts, truncated in [({}, False), ({"verdict": "unverifiable"}, False),
+                                 ({"verdict": "live", "connected": True}, False),
+                                 ({"verdict": "exited", "handle": "different"}, False),
+                                 ({"verdict": "exited"}, True)]:
+            with (self.subTest(facts=facts, truncated=truncated), patch.object(tabs, "agent_changes", return_value=[]),
+                  patch.object(tabs, "run", return_value={"terminals": [{**metadata, **facts}], "truncated": truncated}),
+                  patch.object(tabs, "close") as closed,
+                  patch.object(close_tabs.scan_sessions, "read_screens") as frames):
+                ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                                   close_tabs.Caller(None, None, None), self.dir / "state.json")
+                self.assertFalse(ok, message)
+                closed.assert_not_called()
+                frames.assert_not_called()
+
+    def test_a_service_coordinator_is_left_to_its_run(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0].update(agent=None, title="Harness service coordinator: fixture")
+        tabs = FakeTabs()
+        ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                           close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok, message)
+        self.assertEqual(tabs.closed, [])
+
+    def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:
+        scan = close_tabs.scan_sessions
+        prompt = "› Ask Codex to do anything"
+        lines = [*prompt, *"GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix"]
+        frame = {"source": "screen", "tail": lines, "tailRows": [
+            {"wrapped": index not in (0, len(prompt)), "trailingSpaces": 0} for index in range(len(lines))]}
+        self.assertTrue(scan.composer_empty(frame, "codex"))
+        self.assertTrue(scan.has_draft({**frame, "draft": "send later"}))
 
     def test_a_transcript_rewritten_after_the_scan_with_no_new_entry_closes(self) -> None:
         # Claude Code appends untimed bookkeeping (bridge-session, cost-state) to an idle session's transcript.

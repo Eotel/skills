@@ -736,7 +736,8 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
                     return deny(blocked)
         taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,
                                          session=hook_input["session_id"] if paired else None,
-                                         call=hook_input["tool_use_id"] if paired else None)
+                                         call=hook_input["tool_use_id"] if paired else None,
+                                         pane=inbox_read.claimant_pane())
     except ValueError as error:
         return deny([str(error)])
     if taken:

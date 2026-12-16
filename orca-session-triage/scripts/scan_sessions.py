@@ -1023,11 +1023,22 @@ def agents_done(row: dict) -> bool:
     return row["class"] in ("finished", "stalled") and not still_working and not to_wake
 
 
+def disconnected_terminal(term: dict) -> bool:
+    return (term.get("connected") is False and term.get("writable") is False
+            and term.get("orphaned") is False and "ptyId" in term and term["ptyId"] is None
+            and "incarnationId" in term and term["incarnationId"] is None
+            and term.get("verdict") in (None, "exited"))
+
+
+def service_coordinator(term: dict) -> bool:
+    return (term.get("title") or "").partition(": ")[0] == "Harness service coordinator"
+
+
 def closable_terminals(agents_closable: bool, terms: list[dict], now: float, idle_minutes: float,
                        screens: Screens, app_started: float | None = None) -> list[str]:
     """Handles to close in a kept worktree: idle shells, plus agents once nothing is pending."""
-    return [t["handle"] for t in terms if t.get("handle")
-            and (agents_closable if t.get("agentIdentity") else shell_is_idle(
+    return [t["handle"] for t in terms if t.get("handle") and not service_coordinator(t)
+            and (agents_closable if t.get("agentIdentity") else disconnected_terminal(t) or shell_is_idle(
                 t, now, idle_minutes, screens.get((t.get("_environment"), t["handle"])), app_started))]
 
 
@@ -1074,6 +1085,21 @@ CODEX_INTERRUPTED = re.compile(r"■ Conversation interrupted(?:$|[ .—-])")
 def screen_lines(screen: dict) -> list[str]:
     tail = screen.get("tail") or []
     return tail if isinstance(tail, list) else tail.splitlines()
+
+
+def unwrapped_screen_lines(screen: dict) -> list[str]:
+    lines = screen_lines(screen)
+    rows = screen.get("tailRows")
+    if not isinstance(rows, list) or len(rows) != len(lines):
+        return lines
+    unwrapped: list[str] = []
+    for line, row in zip(lines, rows):
+        if unwrapped and row.get("wrapped"):
+            unwrapped[-1] += line
+        else:
+            unwrapped.append(line)
+        unwrapped[-1] += " " * row.get("trailingSpaces", 0)
+    return unwrapped
 
 
 def codex_update_visible(lines: list[str]) -> bool:
@@ -1139,7 +1165,7 @@ def draft_excerpt(screen: dict) -> str:
 
 def composer_empty(screen: dict, agent: str | None = None) -> bool | None:
     """Whether the visible input is empty. None means the composer was not visible."""
-    shown = screen_lines(screen)
+    shown = unwrapped_screen_lines(screen)
     lines = [line.strip() for line in shown]
     if agent == "codex":
         prompts = [index for index, line in enumerate(lines) if line == "›" or line.startswith(CODEX_PROMPT)]
@@ -1152,6 +1178,8 @@ def composer_empty(screen: dict, agent: str | None = None) -> bool | None:
         content = [line for line in trailing if line and not RULE.fullmatch(line)]
         if content and CODEX_SHORTCUT_FOOTER.fullmatch(content[-1]):
             content.pop()
+        if lines[prompt] == "› Ask Codex to do anything" and content and CODEX_MODEL_FOOTER.fullmatch(content[0]):
+            return True
         if content and CODEX_MODEL_FOOTER.fullmatch(content[-1]):
             content.pop()
         return lines[prompt] in ("›", "› Ask Codex to do anything") and not content
@@ -1850,7 +1878,7 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
     running under it elsewhere (see running_claude_transcripts). `processes` maps a local worktree to the
     processes working in it (see worktree_processes and with_processes). `app_started` is when this Mac's Orca app
     started (see orca_app_started): a local shell without an output time has been quiet since then.
-    A repository's main checkout is read only while it hosts an agent (`main`).
+    A main checkout without an agent is included when it has an idle shell.
     """
     screens = screens or {}
     if interruption_times is None:
@@ -1875,9 +1903,11 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
     for w in worktrees:
         remote = bool(w.get("_environment"))
         main = bool(w.get("isMainWorktree"))
-        if main and not w.get("agents") and not include_inactive_main:
-            continue
         terms = by_worktree.get((w.get("_environment"), w.get("worktreeId")), [])
+        idle_checkout = (main and not w.get("agents") and not any(t.get("agentIdentity") for t in terms)
+                         and bool(closable_terminals(False, terms, now, shell_idle_minutes, screens, app_started)))
+        if main and not w.get("agents") and not include_inactive_main and not idle_checkout:
+            continue
         ordered_agents = sorted(w.get("agents") or [], key=lambda agent: (
             agent.get("state") in ("working", "waiting"), agent.get("updatedAt") or 0))
         agents_by_pane = {agent["paneKey"]: agent for agent in ordered_agents
@@ -2000,7 +2030,9 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
             "terminals": [{"handle": t.get("handle"),
                            "agent": "codex" if t.get("handle") in approval_tabs or t.get("handle") in updates
                            else t.get("agentIdentity"),
-                           "title": t.get("title")} for t in terms],
+                           "title": t.get("title"),
+                           **({"pane": pane} if (pane := hourly_runtime.pane_key(t)) else {}),
+                           **({"disconnected": True} if disconnected_terminal(t) else {})} for t in terms],
             "codex_screen_error": screen_error[0],
             "codex_screen_error_tab": screen_error[1],
             **({"codex_updates": updates} if updates else {}),
@@ -2562,7 +2594,7 @@ def merged_with_nothing_left(row: dict, pr: dict) -> bool:
 
 def open_pr_with_no_local_work(row: dict, pr: dict, git: dict) -> bool:
     """An exact PR head match proves this HEAD was pushed to the PR."""
-    return (not row.get("agents")
+    return (not row.get("main") and not row.get("agents")
             and not any(term.get("agent") for term in row.get("terminals", []))
             and pr.get("state") == "OPEN" and pr.get("head_matches") is True
             and git.get("dirty") == 0)
@@ -3425,6 +3457,8 @@ def removal_answer_approves(decision: Mapping) -> bool:
 
 
 def removal_blocker(row: dict) -> str | None:
+    if row.get("main"):
+        return "メインチェックアウト"
     if blockers := row.get("cleanup_blockers"):
         return "。".join(blockers)
     if blocker := row.get("automation_blocker"):
@@ -3651,21 +3685,44 @@ def with_verdicts(rows: list[dict], verdicts: dict[str, dict], *,
 
 
 def read_codex(session_roots: Sequence[str | Path], since: float | None = None, *,
-               worktree_paths: set[str] | None = None) -> dict[str, list[dict]]:
+               worktree_paths: set[str] | None = None,
+               live_codex_paths: set[str] | None = None) -> dict[str, list[dict]]:
     """Group Codex rollout summaries by the cwd each session ran in.
 
-    Skip rollouts last modified before `since` (epoch seconds) or outside `worktree_paths`.
+    Keep the newest older interactive rollout for a live Codex workspace with no recent one.
     """
     if worktree_paths is not None and not worktree_paths:
         return {}
     by_cwd = {}
+    older: list[tuple[float, Path]] = []
     for root in session_roots:
         for path in sorted(Path(root).glob("**/rollout-*.jsonl")):
-            if since is not None and path.stat().st_mtime < since:
-                continue
+            if since is not None:
+                try:
+                    modified = path.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                if modified < since:
+                    if live_codex_paths:
+                        older.append((modified, path))
+                    continue
             cwd, summary = summarize_rollout(path, worktree_paths=worktree_paths)
             if cwd:
                 by_cwd.setdefault(cwd, []).append(summary)
+    missing = set()
+    for cwd in live_codex_paths or set():
+        interactive = [session for session in by_cwd.get(cwd, []) if session.get("interactive_tui")]
+        if interactive:
+            by_cwd[cwd] = interactive
+        else:
+            missing.add(cwd)
+    for _, path in sorted(older, reverse=True):
+        if not missing:
+            break
+        cwd, summary = summarize_rollout(path, worktree_paths=missing)
+        if cwd is not None and cwd in missing and summary.get("interactive_tui"):
+            by_cwd[cwd] = [summary]
+            missing.remove(cwd)
     return by_cwd
 
 
@@ -3809,7 +3866,7 @@ def screen_targets(worktrees: list[dict], terminals: list[dict], codex_cwds: Col
                      if any(a.get("agentType") == "codex" and a.get("state") == "working" for a in w.get("agents") or [])}
     codex_panes = {(w.get("_environment"), w.get("worktreeId"), a["paneKey"]) for w in worktrees
                    for a in w.get("agents") or [] if a.get("agentType") == "codex" and a.get("paneKey")}
-    return [t for t in terminals if t.get("handle") and (
+    return [t for t in terminals if t.get("handle") and not disconnected_terminal(t) and (
         (key := (t.get("_environment"), t.get("worktreeId"))) in idle or key in bare or key in working_codex
         or (key in untracked and (t.get("agentIdentity") or key in rollout_tabs))
         or (key in quiet_codex and (t.get("agentIdentity") == "codex" or (*key, hourly_runtime.pane_key(t)) in codex_panes))
@@ -3900,8 +3957,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--codex-sessions", action="append",
                         help="Codex session root or glob; repeatable (default: Orca codex accounts and ~/.codex/sessions)")
     parser.add_argument("--since-hours", type=float, default=24,
-                        help="skip Codex rollouts not modified within this many hours; an older quiet "
-                             "Codex then reads as unstarted (default: 24)")
+                        help="read Codex rollouts modified within this many hours (default: 24), "
+                             "plus the latest interactive rollout for a live Codex tab without a recent one")
     parser.add_argument("--decision-marker", default="要判断",
                         help="worktree comment prefix that marks a pending human decision (default: 要判断)")
     parser.add_argument("--shell-idle-minutes", type=float, default=30,
@@ -4693,8 +4750,12 @@ def main(argv: list[str] | None = None) -> int:
         ids = {(w.get("_environment"), w.get("worktreeId")) for w in worktrees}
         terminals = [t for t in terminals if (t.get("_environment"), t.get("worktreeId")) in ids]
     since = time.time() - args.since_hours * 3600 if args.since_hours else None
+    local = {w.get("worktreeId"): w["path"] for w in worktrees if not w.get("_environment")}
+    live_codex_ids = {t.get("worktreeId") for t in terminals if not t.get("_environment") and t.get("connected")
+                     and t.get("agentIdentity") == "codex"}
     codex = read_codex(expand_roots(args.codex_sessions or DEFAULT_CODEX_SESSIONS), since,
-                       worktree_paths={w["path"] for w in worktrees if not w.get("_environment")})
+                       worktree_paths=set(local.values()),
+                       live_codex_paths={path for worktree_id, path in local.items() if worktree_id in live_codex_ids})
     key = jev_key(os.environ, args.jev_key_file)
     if key is None:
         print(f"TYPESAFE_API_KEY is unset and {args.jev_key_file} is missing or unreadable: "
@@ -4706,7 +4767,6 @@ def main(argv: list[str] | None = None) -> int:
     claude_root = str(Path(args.claude_projects).expanduser())
     processes = {} if args.ps_json else worktree_processes(
         [w["path"] for w in worktrees if not w.get("_environment")], Path(PROCESS_CPU).expanduser(), time.time())
-    local = {w.get("worktreeId"): w["path"] for w in worktrees if not w.get("_environment")}
     live_sessions: dict[str, list[dict]] = {}
     live = {} if args.ps_json else running_claude_transcripts(
         list(local.values()), claude_session_dirs(), claude_root, process_table(), process_cwds,
@@ -4949,7 +5009,8 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
     refused = False
     for row in rows:
-        if ((row.get("verdict") or {}).get("class") or row["class"]) != "finished":
+        shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and row.get("closable")
+        if ((row.get("verdict") or {}).get("class") or row["class"]) != "finished" and not shell_checkout:
             continue
         name = row_name(row)
         closable = row.get("closable") or []
