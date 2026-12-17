@@ -21,6 +21,7 @@ import sys
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -50,6 +51,13 @@ _FENCE_RE = re.compile(
 _HEADING_RE = re.compile(
     r"^ {0,3}(?P<marks>#{1,6})[ \t]+(?P<title>.+?)(?:[ \t]+#+)?[ \t]*$", re.MULTILINE
 )
+_ISSUE = r"(?:(?:https://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/)|(?:(?P<repo>[\w.-]+/[\w.-]+)?#))(?P<number>[1-9]\d*)\b"
+_CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s*:?\s+(?P<issue>" + _ISSUE + ")", re.I)
+_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+_IMAGE = re.compile(r"!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))")
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_HEADER = _PNG_SIGNATURE + b"\0\0\0\x0dIHDR"
+_PNG_END = b"\0\0\0\0IEND\xaeB`\x82"
 
 
 class Undecided(Exception):
@@ -370,6 +378,54 @@ def body_mentions_name(body: str, name: str) -> bool:
     ) is not None
 
 
+def issue_key(match: re.Match[str], target: str) -> str:
+    return f"{(match['repo'] or match['url_repo'] or target).lower()}#{match['number']}"
+
+
+def closing_problems(body: str, target: str, closes: list[str], keeps: list[str]) -> list[str]:
+    expected, continuing = set(), set()
+    for argument, keys in ((closes, expected), (keeps, continuing)):
+        for value in argument:
+            match = re.fullmatch(_ISSUE, value)
+            if match is None:
+                raise Undecided(f"invalid issue reference: {value}")
+            keys.add(issue_key(match, target))
+    if expected & continuing:
+        raise Undecided("an issue cannot appear in both --closes and --keeps")
+    actual = {issue_key(match, target) for match in _CLOSING.finditer(_INLINE_CODE.sub(" ", body))}
+    return [
+        *(f"missing closing keyword for {issue}" for issue in sorted(expected - actual)),
+        *(f"remove closing keyword for {issue}" for issue in sorted(continuing & actual)),
+    ]
+
+
+def screen_problems(body: str, attachments: list[Path], minimum: int) -> list[str]:
+    references = {Path(left or right).resolve() for left, right in _IMAGE.findall(body)
+                  if Path(left or right).is_absolute()}
+    checked = set()
+    problems = []
+    for path in {attachment.resolve() for attachment in attachments}:
+        if path not in references:
+            problems.append(f"screenshot attachment is not referenced in the body: {path}")
+            continue
+        try:
+            with path.open("rb") as image:
+                header = image.read(24)
+                image.seek(-len(_PNG_END), 2)
+                if (path.suffix.lower() == ".png" and len(header) == 24
+                        and header.startswith(_PNG_HEADER)
+                        and int.from_bytes(header[16:20]) and int.from_bytes(header[20:24])
+                        and image.read() == _PNG_END):
+                    checked.add(path)
+                    continue
+        except OSError:
+            pass
+        problems.append(f"screenshot is not a readable PNG: {path}")
+    if len(checked) < minimum:
+        problems.append(f"expected at least {minimum} referenced PNG attachments, found {len(checked)}")
+    return problems
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -404,7 +460,16 @@ def main(argv: list[str] | None = None) -> int:
         choices=get_args(BuiltinKind),
         help="use this built-in template instead of picking one",
     )
+    check_parser.add_argument("--session", help="require this exact session name as the last nonblank body line")
+    check_parser.add_argument("--closes", action="append", default=[], help="issue the PR resolves (repeatable)")
+    check_parser.add_argument("--keeps", action="append", default=[], help="continuing issue the PR must not close (repeatable)")
+    check_parser.add_argument("--screens", choices=("changed", "new"),
+                              help="require four PNG attachments for a changed screen, two for a new one")
+    check_parser.add_argument("--attach", type=Path, action="append", default=[], help="PNG passed to gh --attach (repeatable)")
+    check_parser.add_argument("--receipt", type=Path, help="create a JSON receipt for this head and body on success")
     args = parser.parse_args(argv)
+    if getattr(args, "receipt", None) is not None and args.base is None:
+        parser.error("--receipt requires --base")
     try:
         target = None
         titles: list[str] = []
@@ -436,9 +501,17 @@ def main(argv: list[str] | None = None) -> int:
         body = (
             sys.stdin.read()
             if args.body == "-"
-            else Path(args.body).read_text(encoding="utf-8")
+            else Path(args.body).read_bytes().decode("utf-8")
         )
         problems = check(body, template)
+        if args.session is not None and (not args.session.strip()
+                                         or body.rstrip().splitlines()[-1:] != [args.session]):
+            problems.append(f"missing session attribution on final line: {args.session}")
+        if args.closes or args.keeps:
+            target = target_repository(args.repo_dir)
+            problems.extend(closing_problems(_visible(body), target, args.closes, args.keeps))
+        if args.screens or args.attach:
+            problems.extend(screen_problems(_visible(body), args.attach, {"changed": 4, "new": 2}.get(args.screens, 0)))
         if args.base is not None:
             visible = _COMMENT_RE.sub("", body)
             problems += [
@@ -446,7 +519,12 @@ def main(argv: list[str] | None = None) -> int:
                 for name in sorted(added_manifest_names(args.repo_dir, args.base))
                 if not body_mentions_name(visible, name)
             ]
-    except Undecided as error:
+        if not problems and args.receipt is not None:
+            head = _run(("git", "rev-parse", "--verify", "HEAD"), args.repo_dir).strip()
+            with args.receipt.open("x", encoding="utf-8") as receipt:
+                json.dump({"head": head, "body_sha256": sha256(body.encode()).hexdigest()}, receipt)
+                receipt.write("\n")
+    except (Undecided, OSError, UnicodeError) as error:
         print(f"cannot check PR: {error}", file=sys.stderr)
         return 2
     print("\n".join(problems) or f"ok: the body follows {template.path}")

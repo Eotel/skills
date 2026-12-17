@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+from base64 import b64decode
+from hashlib import sha256
 import io
 import json
 import os
@@ -87,6 +89,47 @@ class PrTemplateTests(unittest.TestCase):
         subprocess.run(
             ["git", "remote", "add", "origin", url], cwd=self.repo, check=True
         )
+
+    def test_preflight_rejects_wrong_attribution_and_closing_a_continuing_issue(self) -> None:
+        self.clone_of("https://github.com/Eotel/harness.git")
+        base = self.commit_files({"tool.py": "print(1)\n"})
+        head = self.commit_files({"tool.py": "print(2)\n"})
+        receipt = self.body.with_suffix(".json")
+        args = ["check", str(self.body), "--repo-dir", str(self.repo), "--base", base,
+                "--session", "actual-session", "--closes", "#8", "--keeps", "#9",
+                "--receipt", str(receipt)]
+        self.body.write_text(REVIEW_FIRST_BODY + "\n\nMention `Closes #8` in the guide.\n\nCloses #9\n\nother-session\n")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(pr_template.main(args), 1)
+        for fragment in ("actual-session", "#8", "#9"):
+            self.assertIn(fragment, output.getvalue())
+        self.assertFalse(receipt.exists())
+
+        self.body.write_text(REVIEW_FIRST_BODY + "\n\nCloses #8\n\nRefs #9\n\nactual-session\n")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_template.main(args), 0)
+        self.assertEqual(json.loads(receipt.read_text()), {
+            "head": head, "body_sha256": sha256(self.body.read_bytes()).hexdigest(),
+        })
+
+    def test_preflight_requires_referenced_pngs_for_a_screen_change(self) -> None:
+        after = self.body.parent / "after.png"
+        after.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.body.write_text(REVIEW_FIRST_BODY + f"\n\n![after]({after})\n")
+        args = ["check", str(self.body), "--kind", "review-first", "--screens", "new", "--attach", str(after)]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_template.main(args), 1)
+        crop = self.body.parent / "after crop.png"
+        with self.body.open("a") as body:
+            body.write(f"![crop](<{crop}>)\n")
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
+        crop.write_bytes(png)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_template.main([*args, "--attach", str(crop)]), 1)
+        after.write_bytes(png)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_template.main([*args, "--attach", str(crop)]), 0)
 
     def commit_files(self, files: dict[str, str]) -> str:
         for name, content in files.items():

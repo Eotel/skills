@@ -20,6 +20,9 @@ turn.
    policy. Use `real-browser-verify` for changed UI behavior. When the diff
    touches code that runs only inside a desktop app shell, also operate that app
    behind the user's windows with its desktop script.
+   Follow [pre-PR verification](references/pre-pr-verification.md) for behavior
+   changes. Pass the command, commit, and observed result for one or two boundary
+   cases to the diff reviewers. Start any selected model trial before implementation.
 3. **Review the diff.** Run `code-review`, then `simplify`, on the same
    [pre-commit review inputs](references/pre-commit-review.md). Address valid
    `code-review` findings before running `simplify`. Where `simplify` is not
@@ -30,8 +33,10 @@ turn.
    durable decisions, put its verification results in the PR description, stage
    explicit paths, create conventional commits from this agent's changes, and
    preserve unrelated worktree state. From here on, the PR is the resume point.
-5. **Open the PR.** Push, assign Eotel, include `Closes #N` for resolved issues,
-   and describe the verification evidence.
+5. **Open the PR.** Use the `pr` skill to check the final body and attachment
+   arguments before creating the PR. Push, assign Eotel, include `Closes #N`
+   for resolved issues, and describe the verification evidence. Record results
+   for selected Harness PRs as described in [pre-PR verification](references/pre-pr-verification.md).
 6. **Clear remote gates.** Wait for required checks to go green with the
    waiting tools in [review completion](references/review-completion.md), not
    with `gh pr checks --watch`, `gh run watch`, or a loop of gh calls. Diagnose
