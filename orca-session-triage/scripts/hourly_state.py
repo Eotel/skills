@@ -801,20 +801,21 @@ def session_record() -> Path:
 
 
 def run_line(result: str) -> tuple[str, str | None]:
-    """「HH:MM の定時: RESULT」 at the local time this session started, and, when its record cannot be read, why the
-    time is now's instead."""
-    text = " ".join(result.split())
+    """「HH:MM の定時: RESULT」 at the local session start time, with any normalization or fallback notice."""
+    text, removed = re.subn(r"^(?:[0-9]{2}:[0-9]{2} の(?:定時|回) *[:：] *)+", "", " ".join(result.split()))
     if not text:
         raise ValueError("--result is empty")
+    notices = ["--result の定時の接頭辞を除きました。"] if removed else []
     if current := role_run():
         if isinstance(started_at := current.get("startedAt"), (int, float)):
-            return f"{datetime.fromtimestamp(started_at / 1000):%H:%M} の定時: {text}", None
+            return f"{datetime.fromtimestamp(started_at / 1000):%H:%M} の定時: {text}", "\n".join(notices) or None
     record = session_record()
     try:
-        started, why = datetime.fromtimestamp(json.loads(record.read_text(encoding="utf-8"))["startedAt"] / 1000), None
+        started = datetime.fromtimestamp(json.loads(record.read_text(encoding="utf-8"))["startedAt"] / 1000)
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
-        started, why = datetime.now(), f"回の始まりを {record} から読めず、今の時刻で書いた: {error!r}"
-    return f"{started:%H:%M} の定時: {text}", why
+        started = datetime.now()
+        notices.append(f"回の開始時刻を {record} から取得できないため、現在時刻を使用しました: {error!r}")
+    return f"{started:%H:%M} の定時: {text}", "\n".join(notices) or None
 
 
 def role_run() -> dict | None:

@@ -93,6 +93,29 @@ class FakeProbe:
 
 
 class CompletedCodexWorkTests(unittest.TestCase):
+    def test_missing_report_shows_merged_pr_and_answered_ask_when_tab_is_absent(self) -> None:
+        started, ended = "2026-11-16T10:04:00+09:00", "2026-11-16T10:19:00+09:00"
+        lane = row("lane", codex=[{"interactive_tui": True, "turn_started_at": started,
+                                  "completed_turn": {"turn_id": "fix", "started_at": started, "completed_at": ended}}],
+                   linked_pr={"url": "https://github.com/example/app/pull/7", "state": "MERGED", "merged_at": started},
+                   git={"branch": "fix", "github": "example/app", "tracked_dirty": 1})
+        ask = stall.Report("abcdefgh-1234", "ask", at(started), "確認をお願いします", "", questions=1, repo="app")
+        answer = stall.Answer(at("2026-11-16T10:10:00+09:00"), "send", "確認済み")
+        records = stall.Records(reports_by_worktree={"lane": (ask,)}, answers_by_ask={f"{ask.id}:1": (answer,)})
+        [signal] = stall.judge(lane, None, records, NOW, FakeProbe(), live=False)
+        self.assertEqual(signal.signal, "work_report_missing")
+        for fragment in ("MERGED 11/16 10:04", "abcdefgh", "回答済み 11/16 10:10", "確認済み", "エージェントのタブなし"):
+            self.assertIn(fragment, signal.reason)
+        withdrawn = stall.Answer(at("2026-11-16T10:12:00+09:00"), stall.WITHDRAWN)
+        for ask, answers, label in (
+            (ask, {ask.id: (withdrawn,)}, "取り下げ済み"),
+            (ask, {ask.id: (withdrawn, replace(answer, at=at("2026-11-16T10:14:00+09:00")))}, "取り下げ済み"),
+            (replace(ask, questions=2), {f"{ask.id}:1": (answer,), f"{ask.id}:2": (withdrawn,)}, "回答1件・取り下げ1件"),
+        ):
+            changed = replace(records, reports_by_worktree={"lane": (ask,)}, answers_by_ask=answers)
+            [signal] = stall.judge(lane, None, changed, NOW, FakeProbe(), live=False)
+            self.assertIn(label, signal.reason)
+
     def test_latest_ordinary_turn_requires_a_same_lane_completion_receipt(self) -> None:
         started, ended = "2026-11-16T10:04:00+09:00", "2026-11-16T10:19:00+09:00"
         with tempfile.TemporaryDirectory() as tmp:

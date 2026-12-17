@@ -9355,6 +9355,22 @@ class HandoffProposalTests(unittest.TestCase):
                 self.assertEqual("この回の送信" in error, allowed)
                 self.assertEqual("NEXT_OFFSET=" in output, allowed)
 
+    def test_send_exempts_only_hourly_answer_recorded_by_this_session(self) -> None:
+        ask_id = "f439c015-aaaa-bbbb-cccc-000000000001"
+        write_jsonl(self.inbox, [{"id": ask_id, "ts": "2026-11-14T00:00:00Z", "kind": "ask",
+                                  "worktree": "lane", "text": "Publish?"}])
+        self.body.write_text("ask f439c015 は回答済み")
+        for how in (inbox_read.HOURLY_ANSWER, inbox_read.HOURLY_CORRECTION):
+            inbox_read.record_answers(self.root / "answers.jsonl", [ask_id], how, "Publish",
+                                      sender={"worktree": "/w/triage", "session": "run-1"})
+        for session, expected in (("run-1", 0), ("run-2", 1)):
+            with self.subTest(session=session), \
+                    patch.dict(os.environ, {"ORCA_WORKTREE_ID": "repo::/w/triage", "CODEX_THREAD_ID": session}), \
+                    patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+                code, _, error = self.send()
+                self.assertEqual(code, expected, error)
+                self.assertEqual("この回の記録" in error, expected == 0)
+
     def test_lead_state_reads_agents_questions_and_screen_from_the_appointed_worktree(self) -> None:
         self.state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
                                           "lead": {"worktree": "/w/lead"}}))
@@ -10332,7 +10348,8 @@ class HourlyStateTests(unittest.TestCase):
                                  "--question-file", merge)
             _, second = self.call("asked", "--row", "/w/b", "--decision", "publish", "--final-message-file", message,
                                   "--question-file", publish)
-            self.assertEqual(self.call("comment", "--result", "2 問を伺った")[0], 0)
+            code, _ = self.call("comment", "--result", "13:59 の回： 2 問を伺った")
+            self.assertEqual(code, 0)
             # The lead records the answer from its own workspace.
             with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "repo::/w/lead", "ORCA_WORKTREE_PATH": "/w/lead"}):
                 self.call("answered", "--id", first["id"], "--answer-file", answer)
@@ -14963,6 +14980,10 @@ class StopCheckTests(unittest.TestCase):
                 with self.subTest(report=report):
                     reason = stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca)
                     self.assertIn("DEMO-2", reason or "")
+            reason = stopcheck.customer_reply_reason({**hook, "last_assistant_message": "DEMO-2"}, orca)
+            self.assertIn("全2件", reason or "")
+            self.assertIn("DEMO-1、DEMO-2", reason or "")
+            self.assertIn("今回の不足", reason or "")
             blocked = stopcheck.decide(hook, self.root, orca=orca)
             self.assertEqual(blocked["decision"], "block")
             self.assertIn("DEMO-1", blocked["reason"])

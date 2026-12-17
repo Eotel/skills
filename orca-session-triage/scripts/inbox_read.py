@@ -1733,7 +1733,7 @@ def main(argv: list[str] | None = None) -> int:
                                              "it asks: open-asks marks them 伺い中, watch stops reminding of "
                                              "them, and questions omits them unless --by matches. Each claimed "
                                              "Backlog review pair also prints one AskUserQuestion JSON line")
-    claim.add_argument("ids", help="comma-separated ask ids, or <ask id>:<question number>")
+    claim.add_argument("ids", nargs="+", help="ask IDs separated by spaces or commas; use <ask id>:<question number> for one question")
     claim.add_argument("--by", required=True, help="the worktree asking them")
     claim.add_argument("--take-over", action="store_true",
                        help="claim them even though another worktree claims one; only when it is not asking")
@@ -1745,7 +1745,8 @@ def main(argv: list[str] | None = None) -> int:
                           "`next_after` for the following batch")
     page = questions.add_mutually_exclusive_group()
     page.add_argument("--after", metavar="ID", help="start after this question id (a batch's next_after)")
-    page.add_argument("--id", metavar="ASK_ID", help="only this ask's unanswered questions, without pagination")
+    page.add_argument("--id", action="append", metavar="ASK_ID[,ASK_ID]",
+                      help="only the named asks' unanswered questions, without pagination; repeat or separate IDs with commas")
     questions.add_argument("--by", metavar="WORKTREE", help="include this worktree's own claims")
     from triage_providers import PROVIDERS
     questions.add_argument("--provider", choices=PROVIDERS, default="claude",
@@ -1828,7 +1829,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "claim":
                 if not args.by.strip():
                     raise ValueError("--by names the worktree asking")
-                ids = checked_answer_ids(args.ids, entries)
+                ids = checked_answer_ids(",".join(args.ids), entries)
                 paired = {item["id"]: item for item in entries if item.get("id") and backlog_confirmation_pair(item)}
                 ids = list(dict.fromkeys(key.partition(":")[0] if key.partition(":")[0] in paired else key
                                          for key in ids))
@@ -1898,16 +1899,18 @@ def main(argv: list[str] | None = None) -> int:
                           file=sys.stderr)
                     return 1
             elif args.action == "questions":
-                selected = None
-                if args.id is not None:
-                    if "," in args.id or ":" in args.id:
-                        raise ValueError("--id requires one ask ID without a question number")
-                    selected = checked_answer_ids(args.id, entries)[0]
+                selected: list[str | None] = [None]
+                if args.id:
+                    if any(":" in value for value in args.id):
+                        raise ValueError("--id requires ask IDs without question numbers")
+                    selected = list(checked_answer_ids(",".join(args.id), entries))
                 order = [question.id for question in pending_questions(
                     open_asks(entries, frozenset(), include_superseded=True))] if args.after else None
-                print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims, args.provider,
-                                                by=args.by, ask_id=selected, pane=claimant_pane()),
-                                 ensure_ascii=False, indent=2))
+                pending, pane = pending_questions(asks), claimant_pane()
+                for ask_id in selected:
+                    print(json.dumps(question_batch(pending, args.after, order, claims, args.provider,
+                                                    by=args.by, ask_id=ask_id, pane=pane),
+                                     ensure_ascii=False, indent=2 if len(selected) == 1 else None))
             elif args.json or args.out:
                 claims = checked_claims(claims, now, args.orca, args.claude_projects)
                 asks = close_held_notices(asks, answers_path())
