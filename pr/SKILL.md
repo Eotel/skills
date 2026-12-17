@@ -46,6 +46,12 @@ Run `scripts/pr_template.py check <body-file> --repo-dir <checkout> --base <PR b
 It fails on missing, misordered, or empty template headings, or added dependency, feature,
 or extra names absent from the body.
 
+For the final draft, pass the exact session name with `--session` when the destination
+requires attribution and the name is confirmed. Pass each resolved issue as `--closes`
+and each continuing issue as `--keeps`. For a UI change use `--screens changed` or
+`--screens new` and the same PNG paths as the `gh --attach` arguments. A successful
+check can create a head and body digest with `--receipt` for the Harness PR quality trial.
+
 ## Done
 
 - `check` passes on the body that is posted.
