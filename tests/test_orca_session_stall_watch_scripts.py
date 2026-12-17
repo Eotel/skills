@@ -109,6 +109,7 @@ class CompletedCodexWorkTests(unittest.TestCase):
         withdrawn = stall.Answer(at("2026-11-16T10:12:00+09:00"), stall.WITHDRAWN)
         for ask, answers, label in (
             (ask, {ask.id: (withdrawn,)}, "取り下げ済み"),
+            (ask, {ask.id: (withdrawn, replace(answer, at=at("2026-11-16T10:14:00+09:00")))}, "取り下げ済み"),
             (replace(ask, questions=2), {f"{ask.id}:1": (answer,), f"{ask.id}:2": (withdrawn,)}, "回答1件・取り下げ1件"),
         ):
             changed = replace(records, reports_by_worktree={"lane": (ask,)}, answers_by_ask=answers)

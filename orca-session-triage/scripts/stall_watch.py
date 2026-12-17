@@ -384,8 +384,8 @@ def covering_answers(ask: Report, records: Records) -> list[Answer]:
 
 def ask_answer_note(ask: Report, records: Records) -> str:
     keys = ask_keys(ask, records)
-    parts = [max(records.answers_by_ask[key], key=lambda answer: answer.at) for key in keys if key in records.answers_by_ask]
-    withdrawn = sum(answer.how == WITHDRAWN for answer in parts)
+    parts = [records.answers_by_ask[key] for key in keys if key in records.answers_by_ask]
+    withdrawn = sum(any(answer.how == WITHDRAWN for answer in history) for history in parts)
     if withdrawn and withdrawn == len(keys):
         return "取り下げ済み"
     if withdrawn:
@@ -393,7 +393,7 @@ def ask_answer_note(ask: Report, records: Records) -> str:
         return f"回答{len(parts) - withdrawn}件・取り下げ{withdrawn}件{pending}"
     if not parts or len(parts) < len(keys):
         return "未回答"
-    latest = max(parts, key=lambda answer: answer.at)
+    latest = max((answer for history in parts for answer in history), key=lambda answer: answer.at)
     return f"回答済み {short(latest.at)} {latest.how} {' '.join(latest.note.split())[:40]}".strip()
 
 

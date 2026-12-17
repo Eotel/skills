@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter, deque
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
 import re
 import sys
+from typing import BinaryIO
 
 import codex_inputs
 
@@ -92,6 +94,44 @@ def row_time(row: dict) -> datetime | None:
     return moment.astimezone(JST) if moment.tzinfo is not None else None
 
 
+def pending_claude_lines(stream: BinaryIO) -> list[int]:
+    queue: deque[tuple[str, int]] = deque()
+    delivered: set[int] = set()
+    dispatched: Counter[str] = Counter()
+    for number, raw in enumerate(stream, 1):
+        if not raw.endswith(b"\n"):
+            break
+        row = json.loads(raw)
+        if row.get("type") == "queue-operation":
+            operation = row.get("operation")
+            content = " ".join(str(row.get("content") or "").split())
+            if operation == "enqueue":
+                queue.append((content, number))
+            elif operation == "popAll":
+                queue.clear()
+                dispatched.clear()
+            elif operation in ("dequeue", "remove"):
+                item = (queue[0] if queue else None) if operation == "dequeue" else next(
+                    (entry for entry in queue if entry[0] == content), None)
+                if item:
+                    queue.remove(item)
+                    if item[1] in delivered:
+                        delivered.remove(item[1])
+                    elif operation == "dequeue" or row.get("reason") == "absorbed_mid_turn":
+                        dispatched[item[0]] += 1
+        elif row.get("type") in ("user", "attachment"):
+            content = " ".join(human_text(row, "claude").split())
+            if not content:
+                continue
+            if dispatched[content]:
+                dispatched[content] -= 1
+                if not dispatched[content]:
+                    del dispatched[content]
+            elif item := next((entry for entry in queue if entry[0] == content and entry[1] not in delivered), None):
+                delivered.add(item[1])
+    return [number for _, number in queue if number not in delivered]
+
+
 def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
                   terms: tuple[str, ...] = (), lines: frozenset[int] = frozenset(),
                   limit: int = 24, day: date | None = None, human: bool = False) -> dict:
@@ -103,6 +143,7 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
         offset, number = 0, 0
         seen: set[str] = set()
         previous_input: list | None = None
+        pending: list[int] | None = None
         if cursor is not None:
             offset, number = cursor["offset"], cursor["line"]
             if cursor["identity"] != identity or not 0 <= offset <= stat.st_size:
@@ -112,6 +153,12 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
                 raise ValueError("source changed before the checkpoint; start with a fresh cursor")
             seen.update(cursor["seen"])
             previous_input = cursor.get("previous_input")
+        if human and provider == "claude":
+            if cursor is not None and cursor.get("queue_snapshot_size") == stat.st_size:
+                pending = cursor["pending_queue"]
+            else:
+                stream.seek(0)
+                pending = pending_claude_lines(stream)
         stream.seek(offset)
         while len(rows) < limit and (line := stream.readline()).endswith(b"\n"):
             offset = stream.tell()
@@ -121,6 +168,8 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
                     break
                 continue
             row = json.loads(line)
+            if pending is not None and row.get("type") == "queue-operation" and number not in pending:
+                continue
             at = row_time(row) if human or day else None
             if day and (at is None or at.date() != day):
                 continue
@@ -132,8 +181,8 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
                 kind = row["type"]
                 digest = hashlib.sha256(content.encode()).hexdigest()
                 when = at.timestamp() if at else None
-                paired = ({"event_msg", "response_item"} if provider == "codex" else {"attachment", "queue-operation"})
-                if (not lines and previous_input and digest == previous_input[0] and {kind, previous_input[1]} == paired
+                if (provider == "codex" and not lines and previous_input and digest == previous_input[0]
+                        and {kind, previous_input[1]} == {"event_msg", "response_item"}
                         and when is not None and previous_input[2] is not None
                         and abs(when - previous_input[2]) <= 3):
                     previous_input = None
@@ -154,9 +203,12 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
             rows.append({"line": number, "at": row.get("timestamp"), "excerpt": excerpt})
         stream.seek(max(0, offset - 256))
         tail = hashlib.sha256(stream.read(min(256, offset))).hexdigest()
-    return {"rows": rows, "remaining": offset < stat.st_size,
-            "next": {"identity": identity, "offset": offset, "line": number,
-                     "tail": tail, "seen": sorted(seen), **({"previous_input": previous_input} if human else {})}}
+    checkpoint = {"identity": identity, "offset": offset, "line": number, "tail": tail, "seen": sorted(seen)}
+    if pending is not None:
+        checkpoint.update(queue_snapshot_size=stat.st_size, pending_queue=pending)
+    elif human:
+        checkpoint.update(previous_input=previous_input)
+    return {"rows": rows, "remaining": offset < stat.st_size, "next": checkpoint}
 
 
 def main(argv: list[str] | None = None) -> int:

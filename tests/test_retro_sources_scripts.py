@@ -257,6 +257,22 @@ class EvidenceDateTests(unittest.TestCase):
             second = retro_evidence.evidence_page(path, "codex", first["next"], terms=("DEMO-22",), human=True)
             self.assertEqual([row["line"] for row in second["rows"]], [3])
 
+    def test_claude_shows_delivered_inputs_once_and_preserves_pending_occurrences(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            queued = {"type": "queue-operation", "operation": "enqueue", "content": "最初の指示"}
+            user = {"type": "user", "message": {"content": "最初の指示"}}
+            rows = [queued, queued, {"type": "queue-operation", "operation": "dequeue"}, user,
+                    {**queued, "content": "二番目の指示"},
+                    {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                                                            "prompt": "二番目の指示"}}]
+            path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:0{i}:00Z"}) + "\n"
+                                    for i, row in enumerate(rows)))
+            first = retro_evidence.evidence_page(path, "claude", human=True, limit=1)
+            self.assertEqual([row["line"] for row in first["rows"]], [2])
+            next_page = retro_evidence.evidence_page(path, "claude", first["next"], human=True)
+            self.assertEqual([row["line"] for row in next_page["rows"]], [4, 6])
+
     def test_date_keeps_only_records_written_on_that_jst_date(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.jsonl"
