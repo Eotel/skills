@@ -55,9 +55,11 @@ _ISSUE = r"(?:(?:https://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/)|(?:(
 _CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s*:?\s+(?P<issue>" + _ISSUE + ")", re.I)
 _INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _IMAGE = re.compile(r"!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))")
+_URL = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_HEADER = _PNG_SIGNATURE + b"\0\0\0\x0dIHDR"
 _PNG_END = b"\0\0\0\0IEND\xaeB`\x82"
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
 class Undecided(Exception):
@@ -396,20 +398,32 @@ def closing_problems(body: str, target: str, closes: list[str], keeps: list[str]
     return [
         *(f"missing closing keyword for {issue}" for issue in sorted(expected - actual)),
         *(f"remove closing keyword for {issue}" for issue in sorted(continuing & actual)),
+        *(f"closing keyword for undeclared issue {issue}" for issue in sorted(actual - expected - continuing)),
     ]
 
 
-def screen_problems(body: str, attachments: list[Path], minimum: int) -> list[str]:
-    references = {Path(left or right).resolve() for left, right in _IMAGE.findall(body)
-                  if Path(left or right).is_absolute()}
+def local_path(value: str, body_dir: Path) -> Path:
+    path = Path(value)
+    in_body_dir = body_dir / path
+    return (in_body_dir if in_body_dir.exists() else path).resolve()
+
+
+def screen_problems(body: str, body_dir: Path, attachments: list[str], minimum: int) -> list[str]:
+    references = {local_path(value, body_dir) for left, right in _IMAGE.findall(body)
+                  if not _URL.match(value := left or right) and Path(value).suffix.lower() == ".png"}
+    paths = {local_path(argument.partition("#")[0], body_dir) for argument in attachments}
     checked = set()
-    problems = []
-    for path in {attachment.resolve() for attachment in attachments}:
+    problems = [f"screenshot in the body is missing --attach: {path}" for path in sorted(references - paths)]
+    for path in sorted(paths):
         if path not in references:
             problems.append(f"screenshot attachment is not referenced in the body: {path}")
             continue
         try:
             with path.open("rb") as image:
+                if image.seek(0, 2) > _MAX_IMAGE_BYTES:
+                    problems.append(f"screenshot exceeds 10 MiB: {path}")
+                    continue
+                image.seek(0)
                 header = image.read(24)
                 image.seek(-len(_PNG_END), 2)
                 if (path.suffix.lower() == ".png" and len(header) == 24
@@ -465,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument("--keeps", action="append", default=[], help="continuing issue the PR must not close (repeatable)")
     check_parser.add_argument("--screens", choices=("changed", "new"),
                               help="require four PNG attachments for a changed screen, two for a new one")
-    check_parser.add_argument("--attach", type=Path, action="append", default=[], help="PNG passed to gh --attach (repeatable)")
+    check_parser.add_argument("--attach", action="append", default=[], help="PNG passed to gh --attach (repeatable)")
     check_parser.add_argument("--receipt", type=Path, help="create a JSON receipt for this head and body on success")
     args = parser.parse_args(argv)
     if getattr(args, "receipt", None) is not None and args.base is None:
@@ -511,7 +525,9 @@ def main(argv: list[str] | None = None) -> int:
             target = target_repository(args.repo_dir)
             problems.extend(closing_problems(_visible(body), target, args.closes, args.keeps))
         if args.screens or args.attach:
-            problems.extend(screen_problems(_visible(body), args.attach, {"changed": 4, "new": 2}.get(args.screens, 0)))
+            body_dir = Path.cwd() if args.body == "-" else Path(args.body).resolve().parent
+            minimum = {"changed": 4, "new": 2}.get(args.screens, 0)
+            problems.extend(screen_problems(_visible(body), body_dir, args.attach, minimum))
         if args.base is not None:
             visible = _COMMENT_RE.sub("", body)
             problems += [

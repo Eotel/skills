@@ -15,14 +15,15 @@ turn.
 1. **Implement.** Follow an approved exec plan when present. Use TDD when the
    requested behavior or defect benefits from a regression test; do not create a
    test that only mirrors a low-impact mechanical edit.
+   Choose boundary cases and run any selected model check before implementation
+   using [pre-PR verification](references/pre-pr-verification.md).
 2. **Verify.** Run focused checks capable of detecting the requested failure.
    Broaden for integration, shared-boundary refactors, or repository release
    policy. Use `real-browser-verify` for changed UI behavior. When the diff
    touches code that runs only inside a desktop app shell, also operate that app
    behind the user's windows with its desktop script.
-   Follow [pre-PR verification](references/pre-pr-verification.md) for behavior
-   changes. Pass the command, commit, and observed result for one or two boundary
-   cases to the diff reviewers. Start any selected model trial before implementation.
+   Pass the command, commit, and observed result for one or two boundary
+   cases to the diff reviewers.
 3. **Review the diff.** Run `code-review`, then `simplify`, on the same
    [pre-commit review inputs](references/pre-commit-review.md). Address valid
    `code-review` findings before running `simplify`. Where `simplify` is not

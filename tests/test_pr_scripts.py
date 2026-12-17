@@ -106,7 +106,14 @@ class PrTemplateTests(unittest.TestCase):
             self.assertIn(fragment, output.getvalue())
         self.assertFalse(receipt.exists())
 
-        self.body.write_text(REVIEW_FIRST_BODY + "\n\nCloses #8\n\nRefs #9\n\nactual-session\n")
+        complete = REVIEW_FIRST_BODY + "\n\nCloses #8\n\nRefs #9\n\nactual-session\n"
+        self.body.write_text(complete.replace("Closes #8", "Closes #8, closes #19"))
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(pr_template.main(args), 1)
+        self.assertIn("#19", output.getvalue())
+        self.assertFalse(receipt.exists())
+
+        self.body.write_text(complete)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(pr_template.main(args), 0)
         self.assertEqual(json.loads(receipt.read_text()), {
@@ -128,8 +135,20 @@ class PrTemplateTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(pr_template.main([*args, "--attach", str(crop)]), 1)
         after.write_bytes(png)
+        original_body = self.body.read_text()
+        self.body.write_text(original_body + "![second screen](second.png)\n")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(pr_template.main([*args, "--attach", str(crop)]), 1)
+        self.assertIn("second.png", output.getvalue())
+        self.body.write_text(original_body)
+        with after.open("r+b") as oversized:
+            oversized.seek(10 * 1024 * 1024)
+            oversized.write(png[-12:])
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(pr_template.main([*args, "--attach", str(crop)]), 0)
+            self.assertEqual(pr_template.main([*args, "--attach", str(crop)]), 1)
+        after.write_bytes(png)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_template.main([*args, "--attach", f"{crop}#Crop text"]), 0)
 
     def commit_files(self, files: dict[str, str]) -> str:
         for name, content in files.items():
