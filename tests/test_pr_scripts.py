@@ -150,6 +150,21 @@ class PrTemplateTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(pr_template.main([*args, "--attach", f"{crop}#Crop text"]), 0)
 
+        self.body.write_text(original_body + "\n![extra][more]\n\n[more]: after#2.png\n")
+        named = self.body.parent / "after#2.png"
+        named.write_bytes(png)
+        attach = [*args, "--attach", str(crop)]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(pr_template.main(attach), 1)
+        self.assertIn("after#2.png", output.getvalue())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_template.main([*attach, "--attach", named.name]), 1)
+            self.assertEqual(pr_template.main([*attach, "--attach", f"{named}#Alt #2", "--attach", str(crop)]), 1)
+        with self.body.open("a") as body:
+            body.write("\nExample: `![example](example.png)`\n")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_template.main([*attach, "--attach", f"{named}#Alt #2"]), 0)
+
     def commit_files(self, files: dict[str, str]) -> str:
         for name, content in files.items():
             path = self.repo / name
