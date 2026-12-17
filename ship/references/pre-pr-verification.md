@@ -21,10 +21,10 @@ Turn each relevant counterexample into a regression test at the implementation
 boundary and include both results in the PR's verification section.
 
 After committing, check the same body file and PNG paths that will be passed to
-`gh pr create`. Use the destination's default branch as the base. If the work
-contract calls for a trial receipt, pass a new file path to the `pr` skill
-checker with `--receipt`. After creation, combine the receipt with the PR number
-and record the added work as specified in the contract.
+`gh pr create`. Use the destination's default branch as the base. For an
+enrolled PR, pass a new file path to the `pr` skill checker with `--receipt`.
+After creation, combine the receipt with the PR number and record the added
+work using the trial procedure specified for the task.
 Repeat the check and create a fresh receipt when the head or body changes.
 After editing on GitHub, read the published body back and update the trial record.
 Run the normal independent review for code PRs.
