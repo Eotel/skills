@@ -29,6 +29,11 @@ those, and every agent on the three Macs shares GitHub's 5,000 requests an hour.
    Confirm 「merge 可」 for the current head with `review-pr <owner/repo> <N> --status`.
    On the same Mac, pass the reviewed SHA to `merge-pr` with `--independent-review`.
 
+   For a documentation-only PR, review the diff yourself and pass its reviewed
+   head SHA to `merge-pr` with `--independent-review`. The merge check evaluates
+   the diff against the current base before deciding whether a review receipt is
+   required.
+
 The PR is ready to merge when required CI is green, configured automated
 reviews have finished on the current head, and no required feedback remains
 unresolved. Merge only with explicit authorization, through
