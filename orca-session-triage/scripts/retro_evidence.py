@@ -11,9 +11,12 @@ from pathlib import Path
 import re
 import sys
 
+import codex_inputs
+
 JST = timezone(timedelta(hours=9))
 
 SIGNALS = re.compile(r"failed|error|denied|not found|missing|失敗|拒否|修正|再試行|重複|完了|不足|止ま", re.I)
+CLAUDE_META = ("<command-", "<system-reminder", "<task-notification")
 
 
 def text_blocks(content: object) -> str:
@@ -47,17 +50,40 @@ def visible_text(row: dict, provider: str) -> str:
     return ""
 
 
-def on_day(row: dict, day: date) -> bool:
+def human_text(row: dict, provider: str) -> str:
+    if row.get("isSidechain") or row.get("isMeta"):
+        return ""
+    if provider == "claude":
+        if row.get("type") == "attachment":
+            attachment = row.get("attachment") or {}
+            origin = attachment.get("origin") or {}
+            if (attachment.get("type") == "queued_command" and origin.get("kind") == "human"
+                    and isinstance(prompt := attachment.get("prompt"), str)):
+                return prompt
+        if row.get("type") == "user" and not row.get("isCompactSummary"):
+            content = (row.get("message") or {}).get("content")
+            if isinstance(content, str):
+                return "" if content.lstrip().startswith(CLAUDE_META) else content
+            if isinstance(content, list):
+                return "\n".join(part["text"] for part in content if isinstance(part, dict)
+                                 and part.get("type") == "text" and isinstance(part.get("text"), str)
+                                 and not part["text"].lstrip().startswith(CLAUDE_META))
+    elif row.get("type") == "response_item":
+        return "\n".join(codex_inputs.native_user_input(row.get("payload") or {}))
+    return ""
+
+
+def row_time(row: dict) -> datetime | None:
     try:
         moment = datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00"))
     except ValueError:
-        return False
-    return moment.tzinfo is not None and moment.astimezone(JST).date() == day
+        return None
+    return moment.astimezone(JST) if moment.tzinfo is not None else None
 
 
 def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
                   terms: tuple[str, ...] = (), lines: frozenset[int] = frozenset(),
-                  limit: int = 24, day: date | None = None) -> dict:
+                  limit: int = 24, day: date | None = None, human: bool = False) -> dict:
     rows = []
     pattern = re.compile("|".join(map(re.escape, terms)), re.I) if terms else SIGNALS
     with path.open("rb") as stream:
@@ -82,11 +108,16 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
                     break
                 continue
             row = json.loads(line)
-            if day and not on_day(row, day):
+            at = row_time(row) if human or day else None
+            if day and (at is None or at.date() != day):
                 continue
-            content = re.sub(r"\s+", " ", visible_text(row, provider)).strip()
+            content = re.sub(r"\s+", " ", (human_text if human else visible_text)(row, provider)).strip()
             match = pattern.search(content)
-            if not content or (match is None and not lines):
+            if not content or (match is None and not lines and (terms or not human)):
+                continue
+            if human:
+                rows.append({"line": number, "at": at.isoformat() if at else None,
+                             "excerpt": content[:600]})
                 continue
             start = max(0, match.start() - 140) if match else 0
             excerpt = content[start:start + 500]
@@ -110,11 +141,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--match", action="append", default=[])
     parser.add_argument("--line", type=int, action="append", default=[])
     parser.add_argument("--date", type=date.fromisoformat, help="only records written on this JST date")
+    parser.add_argument("--human", action="store_true", help="list human input, including queued messages, with JST timestamps")
     args = parser.parse_args(argv)
     try:
         cursor = json.loads(args.cursor.read_text(encoding="utf-8")) if args.cursor else None
         print(json.dumps(evidence_page(args.path, args.provider, cursor, terms=tuple(args.match),
-                                       lines=frozenset(args.line), day=args.date),
+                                       lines=frozenset(args.line), day=args.date, human=args.human),
                          ensure_ascii=False))
     except (OSError, KeyError, ValueError, TypeError) as exc:
         print(f"retro-evidence: {exc}", file=sys.stderr)

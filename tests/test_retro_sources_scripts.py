@@ -215,6 +215,29 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
 
 
 class EvidenceDateTests(unittest.TestCase):
+    def test_human_evidence_includes_queued_input_but_not_automated_entries(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            rows = [
+                {"type": "user", "message": {"content": [{"type": "text", "text": "確認しました"}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "content": "tool output"}]}},
+                {"type": "user", "isMeta": True, "message": {"content": "meta input"}},
+                {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                                                        "prompt": "先にこっちを見て"}},
+                {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "automation"},
+                                                        "prompt": "scheduled input"}},
+            ]
+            path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:00:0{i}Z"}) + "\n"
+                                    for i, row in enumerate(rows)))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = retro_evidence.main([str(path), "--provider", "claude", "--human", "--date", DAY.isoformat()])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output.getvalue())["rows"], [
+                {"line": 1, "at": "2026-12-02T09:00:00+09:00", "excerpt": "確認しました"},
+                {"line": 4, "at": "2026-12-02T09:00:03+09:00", "excerpt": "先にこっちを見て"},
+            ])
+
     def test_date_keeps_only_records_written_on_that_jst_date(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.jsonl"

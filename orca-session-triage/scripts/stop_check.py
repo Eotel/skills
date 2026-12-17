@@ -1059,20 +1059,25 @@ def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
                                            and block.get("type") == "text" and isinstance(block.get("text"), str))
                         if report.strip():
                             break
-    missing = set(keys) - reported_keys(report, keys)
+    required = set(keys)
+    reported = reported_keys(report, keys)
+    missing = required - reported
     if not missing:
         return None
     try:
         decisions = lead_decisions.latest(lead_decisions.records(lead_decisions.DEFAULT_LOG.expanduser()))
     except (OSError, ValueError):
         decisions = {}
-    for key in sorted(missing):
+    for key in sorted(required):
         decision = decisions.get(f"customer-reply-exclude:backlog:{key}")
         if (decision and re.match(r"^除外[:：]\s*\S", decision.answer.strip())
                 and (at := scan_sessions.parse_time(decision.decided_at)) and at.timestamp() >= started_ms / 1000):
-            missing.remove(key)
+            required.remove(key)
+    missing = required - reported
     if missing:
-        return "最終報告の「顧客への未返信」に課題キーがありません。報告に追記してください。 " + "、".join(sorted(missing))
+        return ("最終報告を1つの発言として書き直してください。"
+                f"「顧客への未返信」に必要な全{len(required)}件: {'、'.join(sorted(required))}。"
+                f"今回の不足: {'、'.join(sorted(missing))}。")
     return None
 
 

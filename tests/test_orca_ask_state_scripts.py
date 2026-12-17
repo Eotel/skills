@@ -65,6 +65,20 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)[0]
 
+    def test_questions_and_claim_accept_multiple_ask_ids(self) -> None:
+        other = "b8765432-1234-4567-8888-123456789abc"
+        first = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [first, {**first, "id": other}])
+        for flags in (["--id", f"{other[:8]},{self.ASK[:8]}"],
+                      ["--id", other[:8], "--id", self.ASK[:8]]):
+            result = self.run_tool("inbox_read.py", "questions", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([json.loads(line)["items"][0]["id"] for line in result.stdout.splitlines()],
+                             [f"{other}:1", f"{self.ASK}:1"])
+        claimed = self.run_tool("inbox_read.py", "claim", self.ASK[:8], other[:8], "--by", "/w/hourly")
+        self.assertEqual(claimed.returncode, 0, claimed.stderr)
+        self.assertEqual(self.claimed(), [(self.ASK, "/w/hourly"), (other, "/w/hourly")])
+
     def test_both_question_recording_commands_refuse_an_ask_claimed_elsewhere(self) -> None:
         self.write_lines(self.claims, [{"id": f"{self.ASK}:1", "by": "/w/lead", "ts": self.AT}])
         item = {"row": "/w/worker", "decision": self.KEY, "final_message": "公開しますか？",

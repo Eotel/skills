@@ -219,12 +219,15 @@ def overtaken(body: str, before: list[dict], after: list[dict], sender: inbox_re
         if ask in named and (read_at is None or at is None or at > read_at):
             lane_answer = record.get("how") == inbox_read.LANE_ANSWER
             report = re.search(r"報告 ([0-9a-f-]{36})", str(record.get("note") or "")) if lane_answer else None
-            own = (record["id"] in own_deliveries or ask in own_deliveries) if lane_answer else (
-                bool(inbox_read.same_answer_session(record.get("sender"), source)
-                     and record.get("how") in answer_evidence.DELIVERED))
+            own_hourly = (record.get("how") == inbox_read.HOURLY_ANSWER
+                          and inbox_read.same_answer_session(record.get("sender"), source))
+            own_delivery = ((record["id"] in own_deliveries or ask in own_deliveries) if lane_answer else
+                            (record.get("how") in answer_evidence.DELIVERED
+                             and inbox_read.same_answer_session(record.get("sender"), source)))
+            label = "（この回の記録）" if own_hourly else "（この回の送信）" if own_delivery else ""
             found.append(Reason(str(record["id"]), f"- answered {record['id']} at {scan_sessions.jst_timestamp(record.get('ts')) or '-'} "
-                                f"({record.get('how') or '-'})" + ("（この回の送信）" if own else "")
-                                + f"  {excerpt(record.get('note'))}", own, report[1] if report else None))
+                                f"({record.get('how') or '-'}){label}  {excerpt(record.get('note'))}",
+                                own_hourly or own_delivery, report[1] if report else None))
     return found
 
 

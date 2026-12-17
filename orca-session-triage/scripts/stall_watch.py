@@ -682,16 +682,22 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
     local = socket.gethostname().casefold().removesuffix(".local")
     tabs = handles(row)
     done = []
+    last_ask = None
     for report in lane_reports(row, records):
-        if (report.at < started.replace(microsecond=0) or report.repo.rsplit("/", 1)[-1].casefold() != repo
+        if (report.repo.rsplit("/", 1)[-1].casefold() != repo
                 or (report.host and report.host.casefold().removesuffix(".local") != local and report.handle not in tabs)):
+            continue
+        if report.kind == "ask" and report.id and (last_ask is None or report.at >= last_ask.at):
+            last_ask = report
+        if report.at < started.replace(microsecond=0):
             continue
         if report.kind == "ask" and report.questions and not covering_answers(report, records):
             return []
         if report.kind == "done":
             done.append(report)
 
-    pr = (row.get("pr") or row.get("linked_pr") or {}).get("url")
+    recorded_pr = row.get("pr") or row.get("linked_pr") or {}
+    pr = recorded_pr.get("url")
     request = latest.get("last_user") or ""
     if done and (pr or not PR_REQUEST.search(request) or PR_EXCLUDED.search(request)):
         return []
@@ -707,11 +713,23 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
         return []
     problem = ("完了報告はありますが、依頼された PR を確認できません" if done else
                "この作業に対応する完了報告・確認待ちの記録がありません")
-    pr_note = f"。記録済みの PR {pr}" if pr else ""
+    notes = []
+    if pr:
+        state = recorded_pr.get("state")
+        if merged := parse(recorded_pr.get("merged_at")):
+            state = f"{state or 'MERGED'} {short(merged)}"
+        notes.append(f"記録済みの PR {pr}" + (f"（{state}）" if state else ""))
+    if last_ask:
+        latest_answer = max(covering_answers(last_ask, records), key=lambda answer: answer.at, default=None)
+        answer_note = (f"回答済み {short(latest_answer.at)} {latest_answer.how} "
+                       f"{' '.join(latest_answer.note.split())[:40]}" if latest_answer else "未回答")
+        notes.append(f"最後の ask {last_ask.id[:8]} {short(last_ask.at)}（{answer_note.strip()}）")
+    notes.append("エージェントのタブあり" if any(tab.get("agent") for tab in row.get("terminals") or [])
+                 else "エージェントのタブなし")
     return [base_signal(
         row, Activity(ended, "rollout"), records, "work_report_missing", str(turn["turn_id"]),
         f"Codex が {short(ended)} に通常終了し、作業差分または当該ターンのコミットがあります。"
-        + problem + pr_note
+        + problem + "。" + "。".join(notes)
         + recovery(row, records, now, "元の担当が差分と PR の要否を照合し、進められる作業を続行する。"
                    "完了時は依頼された成果物と検証結果を報告し、人の判断が必要なら根拠と選択肢を示す"),
     )]
