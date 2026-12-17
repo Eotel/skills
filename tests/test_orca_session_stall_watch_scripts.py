@@ -106,6 +106,14 @@ class CompletedCodexWorkTests(unittest.TestCase):
         self.assertEqual(signal.signal, "work_report_missing")
         for fragment in ("MERGED 11/16 10:04", "abcdefgh", "回答済み 11/16 10:10", "確認済み", "エージェントのタブなし"):
             self.assertIn(fragment, signal.reason)
+        withdrawn = stall.Answer(at("2026-11-16T10:12:00+09:00"), stall.WITHDRAWN)
+        for ask, answers, label in (
+            (ask, {ask.id: (withdrawn,)}, "取り下げ済み"),
+            (replace(ask, questions=2), {f"{ask.id}:1": (answer,), f"{ask.id}:2": (withdrawn,)}, "回答1件・取り下げ1件"),
+        ):
+            changed = replace(records, reports_by_worktree={"lane": (ask,)}, answers_by_ask=answers)
+            [signal] = stall.judge(lane, None, changed, NOW, FakeProbe(), live=False)
+            self.assertIn(label, signal.reason)
 
     def test_latest_ordinary_turn_requires_a_same_lane_completion_receipt(self) -> None:
         started, ended = "2026-11-16T10:04:00+09:00", "2026-11-16T10:19:00+09:00"

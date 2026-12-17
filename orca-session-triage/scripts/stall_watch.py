@@ -370,12 +370,31 @@ def watcher_signals(row: Mapping, act: Activity, records: Records, now: datetime
     return found
 
 
+def ask_keys(ask: Report, records: Records) -> list[str]:
+    return ([ask.id] if ask.id in records.answers_by_ask
+            else [f"{ask.id}:{number}" for number in range(1, ask.questions + 1)])
+
+
 def covering_answers(ask: Report, records: Records) -> list[Answer]:
     """The answers that settle the ask: its own, or one for every structured question (inbox_read.open_asks's rule)."""
-    keys = ([ask.id] if ask.id in records.answers_by_ask
-            else [f"{ask.id}:{number}" for number in range(1, ask.questions + 1)])
+    keys = ask_keys(ask, records)
     return ([answer for key in keys for answer in records.answers_by_ask[key]]
             if keys and all(key in records.answers_by_ask for key in keys) else [])
+
+
+def ask_answer_note(ask: Report, records: Records) -> str:
+    keys = ask_keys(ask, records)
+    parts = [max(records.answers_by_ask[key], key=lambda answer: answer.at) for key in keys if key in records.answers_by_ask]
+    withdrawn = sum(answer.how == WITHDRAWN for answer in parts)
+    if withdrawn and withdrawn == len(keys):
+        return "取り下げ済み"
+    if withdrawn:
+        pending = f"・未回答{len(keys) - len(parts)}件" if len(parts) < len(keys) else ""
+        return f"回答{len(parts) - withdrawn}件・取り下げ{withdrawn}件{pending}"
+    if not parts or len(parts) < len(keys):
+        return "未回答"
+    latest = max(parts, key=lambda answer: answer.at)
+    return f"回答済み {short(latest.at)} {latest.how} {' '.join(latest.note.split())[:40]}".strip()
 
 
 def answer_signals(row: Mapping, act: Activity, records: Records, now: datetime) -> list[Signal]:
@@ -720,10 +739,7 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
             state = f"{state or 'MERGED'} {short(merged)}"
         notes.append(f"記録済みの PR {pr}" + (f"（{state}）" if state else ""))
     if last_ask:
-        latest_answer = max(covering_answers(last_ask, records), key=lambda answer: answer.at, default=None)
-        answer_note = (f"回答済み {short(latest_answer.at)} {latest_answer.how} "
-                       f"{' '.join(latest_answer.note.split())[:40]}" if latest_answer else "未回答")
-        notes.append(f"最後の ask {last_ask.id[:8]} {short(last_ask.at)}（{answer_note.strip()}）")
+        notes.append(f"最後の ask {last_ask.id[:8]} {short(last_ask.at)}（{ask_answer_note(last_ask, records)}）")
     notes.append("エージェントのタブあり" if any(tab.get("agent") for tab in row.get("terminals") or [])
                  else "エージェントのタブなし")
     return [base_signal(

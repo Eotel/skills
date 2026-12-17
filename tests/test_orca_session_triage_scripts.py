@@ -9360,8 +9360,9 @@ class HandoffProposalTests(unittest.TestCase):
         write_jsonl(self.inbox, [{"id": ask_id, "ts": "2026-11-14T00:00:00Z", "kind": "ask",
                                   "worktree": "lane", "text": "Publish?"}])
         self.body.write_text("ask f439c015 は回答済み")
-        inbox_read.record_answers(self.root / "answers.jsonl", [ask_id], inbox_read.HOURLY_ANSWER, "Publish",
-                                  sender={"worktree": "/w/triage", "session": "run-1"})
+        for how in (inbox_read.HOURLY_ANSWER, inbox_read.HOURLY_CORRECTION):
+            inbox_read.record_answers(self.root / "answers.jsonl", [ask_id], how, "Publish",
+                                      sender={"worktree": "/w/triage", "session": "run-1"})
         for session, expected in (("run-1", 0), ("run-2", 1)):
             with self.subTest(session=session), \
                     patch.dict(os.environ, {"ORCA_WORKTREE_ID": "repo::/w/triage", "CODEX_THREAD_ID": session}), \

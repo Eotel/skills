@@ -16,7 +16,7 @@ import codex_inputs
 JST = timezone(timedelta(hours=9))
 
 SIGNALS = re.compile(r"failed|error|denied|not found|missing|失敗|拒否|修正|再試行|重複|完了|不足|止ま", re.I)
-CLAUDE_META = ("<command-", "<system-reminder", "<task-notification")
+CLAUDE_META = ("<command-", "<system-reminder", "<task-notification", "<local-command-", "<environment_context")
 
 
 def text_blocks(content: object) -> str:
@@ -54,6 +54,11 @@ def human_text(row: dict, provider: str) -> str:
     if row.get("isSidechain") or row.get("isMeta"):
         return ""
     if provider == "claude":
+        if row.get("type") == "queue-operation" and row.get("operation") == "enqueue":
+            origin = (row.get("origin") or {}).get("kind")
+            content = row.get("content")
+            if origin in (None, "human") and isinstance(content, str) and not content.lstrip().startswith(CLAUDE_META):
+                return content
         if row.get("type") == "attachment":
             attachment = row.get("attachment") or {}
             origin = attachment.get("origin") or {}
@@ -70,6 +75,12 @@ def human_text(row: dict, provider: str) -> str:
                                  and not part["text"].lstrip().startswith(CLAUDE_META))
     elif row.get("type") == "response_item":
         return "\n".join(codex_inputs.native_user_input(row.get("payload") or {}))
+    elif row.get("type") == "event_msg":
+        payload = row.get("payload") or {}
+        message = payload.get("message")
+        if (payload.get("type") == "user_message" and isinstance(message, str)
+                and not message.lstrip().startswith(("# AGENTS.md instructions", codex_inputs.REPLY_OPEN, *CLAUDE_META))):
+            return message
     return ""
 
 
@@ -91,6 +102,7 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
         identity = [stat.st_dev, stat.st_ino]
         offset, number = 0, 0
         seen: set[str] = set()
+        previous_input: list | None = None
         if cursor is not None:
             offset, number = cursor["offset"], cursor["line"]
             if cursor["identity"] != identity or not 0 <= offset <= stat.st_size:
@@ -99,6 +111,7 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
             if hashlib.sha256(stream.read(min(256, offset))).hexdigest() != cursor["tail"]:
                 raise ValueError("source changed before the checkpoint; start with a fresh cursor")
             seen.update(cursor["seen"])
+            previous_input = cursor.get("previous_input")
         stream.seek(offset)
         while len(rows) < limit and (line := stream.readline()).endswith(b"\n"):
             offset = stream.tell()
@@ -116,8 +129,21 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
             if not content or (match is None and not lines and (terms or not human)):
                 continue
             if human:
-                rows.append({"line": number, "at": at.isoformat() if at else None,
-                             "excerpt": content[:600]})
+                kind = row["type"]
+                digest = hashlib.sha256(content.encode()).hexdigest()
+                when = at.timestamp() if at else None
+                paired = ({"event_msg", "response_item"} if provider == "codex" else {"attachment", "queue-operation"})
+                if (not lines and previous_input and digest == previous_input[0] and {kind, previous_input[1]} == paired
+                        and when is not None and previous_input[2] is not None
+                        and abs(when - previous_input[2]) <= 3):
+                    previous_input = None
+                    continue
+                previous_input = [digest, kind, when]
+                start = max(0, match.start() - 140) if terms and match else 0
+                item = {"line": number, "at": at.isoformat() if at else None, "excerpt": content[start:start + 600]}
+                if kind == "queue-operation" and not row.get("origin"):
+                    item["origin"] = "unconfirmed"
+                rows.append(item)
                 continue
             start = max(0, match.start() - 140) if match else 0
             excerpt = content[start:start + 500]
@@ -130,7 +156,7 @@ def evidence_page(path: Path, provider: str, cursor: dict | None = None, *,
         tail = hashlib.sha256(stream.read(min(256, offset))).hexdigest()
     return {"rows": rows, "remaining": offset < stat.st_size,
             "next": {"identity": identity, "offset": offset, "line": number,
-                     "tail": tail, "seen": sorted(seen)}}
+                     "tail": tail, "seen": sorted(seen), **({"previous_input": previous_input} if human else {})}}
 
 
 def main(argv: list[str] | None = None) -> int:

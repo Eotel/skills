@@ -219,7 +219,7 @@ def overtaken(body: str, before: list[dict], after: list[dict], sender: inbox_re
         if ask in named and (read_at is None or at is None or at > read_at):
             lane_answer = record.get("how") == inbox_read.LANE_ANSWER
             report = re.search(r"報告 ([0-9a-f-]{36})", str(record.get("note") or "")) if lane_answer else None
-            own_hourly = (record.get("how") == inbox_read.HOURLY_ANSWER
+            own_hourly = (record.get("how") in (inbox_read.HOURLY_ANSWER, inbox_read.HOURLY_CORRECTION)
                           and inbox_read.same_answer_session(record.get("sender"), source))
             own_delivery = ((record["id"] in own_deliveries or ask in own_deliveries) if lane_answer else
                             (record.get("how") in answer_evidence.DELIVERED

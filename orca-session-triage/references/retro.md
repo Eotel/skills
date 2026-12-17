@@ -63,7 +63,8 @@ with the dates that can be read.
 2. Read each unreviewed source with `scripts/retro_evidence.py PATH
    --provider PROVIDER --date DATE`, as **Historical evidence** describes.
    For lead sessions, read every page again with `--human` to include user
-   feedback that does not match the evidence keywords.
+   feedback that does not match the evidence keywords. An enqueue record with
+   `origin: unconfirmed` has no recorded input source.
    A run that continues past midnight is read again on each later date for
    that date's records. When a failure's correction, or a correction's
    failure, lies on the neighbouring date, read that part with `--line` or

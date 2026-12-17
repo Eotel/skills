@@ -226,6 +226,8 @@ class EvidenceDateTests(unittest.TestCase):
                                                         "prompt": "先にこっちを見て"}},
                 {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "automation"},
                                                         "prompt": "scheduled input"}},
+                {"type": "queue-operation", "operation": "enqueue", "content": "未送信の入力"},
+                {"type": "user", "message": {"content": "<local-command-stdout>Compacted</local-command-stdout>"}},
             ]
             path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:00:0{i}Z"}) + "\n"
                                     for i, row in enumerate(rows)))
@@ -236,7 +238,24 @@ class EvidenceDateTests(unittest.TestCase):
             self.assertEqual(json.loads(output.getvalue())["rows"], [
                 {"line": 1, "at": "2026-12-02T09:00:00+09:00", "excerpt": "確認しました"},
                 {"line": 4, "at": "2026-12-02T09:00:03+09:00", "excerpt": "先にこっちを見て"},
+                {"line": 6, "at": "2026-12-02T09:00:05+09:00", "excerpt": "未送信の入力", "origin": "unconfirmed"},
             ])
+
+    def test_codex_user_event_and_native_input_are_one_hit_across_pages(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rollout.jsonl"
+            message = "事実 " * 230 + "DEMO-22 を確認"
+            event = {"type": "event_msg", "payload": {"type": "user_message", "message": message}}
+            native = {"type": "response_item", "payload": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": message}],
+                "internal_chat_message_metadata_passthrough": {"content_item_metadata": [{"provenance": {"type": "user"}}]}}}
+            path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:00:{second:02}Z"}) + "\n"
+                                    for second, row in [(0, event), (1, native), (15, event)]))
+            first = retro_evidence.evidence_page(path, "codex", terms=("DEMO-22",), limit=1, human=True)
+            self.assertEqual([row["line"] for row in first["rows"]], [1])
+            self.assertIn("DEMO-22", first["rows"][0]["excerpt"])
+            second = retro_evidence.evidence_page(path, "codex", first["next"], terms=("DEMO-22",), human=True)
+            self.assertEqual([row["line"] for row in second["rows"]], [3])
 
     def test_date_keeps_only_records_written_on_that_jst_date(self) -> None:
         with TemporaryDirectory() as tmp:
