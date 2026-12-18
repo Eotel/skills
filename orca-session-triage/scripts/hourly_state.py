@@ -578,6 +578,8 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
                 kept.remove(candidate)
                 item.update(ask=candidate.get("ask"), asking=candidate.get("asking", []),
                             final_at=candidate.get("final_at"), related_issues=candidate.get("related_issues", []))
+                if not item["row"]:
+                    item.update(row=candidate["row"], name=candidate["name"])
                 break
         kept.append(item)
     return kept

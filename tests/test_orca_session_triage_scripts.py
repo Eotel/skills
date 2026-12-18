@@ -9867,6 +9867,18 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.assertIn("未提示 2 件、提示済み・未回答 3 件", output)
 
+    def test_stale_asks_keeps_the_row_and_name_of_a_row_presented_under_its_id_without_an_owner(self) -> None:
+        at = "2026-12-16T07:51:20.172Z"
+        saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting",
+                                                      "claude": {"final_at": at, "final_text": "受入端末を決めてください"}}]))
+        self.source("inbox.jsonl", "")
+        self.call("presented", "--key", "row:/w/lane", "--since", at,
+                  "--text-file", self.source("item.txt", "受入端末を決めてください"))
+        code, rows = self.call("stale-asks", "--from", saved)
+        self.assertEqual(code, 0)
+        self.assertEqual([(row["state"], row["row"], row["name"]) for row in rows],
+                         [("提示済み・未回答", "/w/lane", "lane")])
+
     def test_presented_refuses_another_key_for_an_ask_already_presented_and_names_that_key(self) -> None:
         at = "2026-12-16T07:51:20Z"
         presented, other = "a1234567-1234-4567-8888-123456789abc", "b7654321-1234-4567-8888-123456789abc"
