@@ -107,11 +107,13 @@ brief is concrete, stop before any send or start, including `send` and
   to rewrite the question. If tab ownership remains ambiguous or the session
   cannot be reopened, report a blocked next step with the reason; keep the
   unclear question out of the user's decision list.
-- Send each answer as one line:
-  `orca terminal send --terminal <handle> --text "<answer>" --enter --wait-submit 15 --json`.
-  It landed when `result.send.prompt.stages` contains `turn_started`. A busy
-  Codex shows the input queued until its next tool call; report that instead of
-  resending.
+- Send each answer with
+  `~/.local/share/eotel-harness/current/bin/send <handle> "<answer>"`. Add
+  `--ask <id>` for an inbox ask's answer, and give `--file <path>` in place of
+  the text for several lines. send checks the input box for unsent text before
+  sending, matches the delivery afterwards, and prints `sent:`, `queued:`, or
+  `FAILED:`. A busy Codex shows `queued:` until its next tool call; report that
+  instead of resending.
 - A pending AskUserQuestion in Claude Code is a selector ("Enter to select ·
   ↑/↓ to navigate"), not a prompt. Move the cursor with
   `orca terminal send --terminal <handle> --text $'\e[B' --json` (↓; `\e[A` is
