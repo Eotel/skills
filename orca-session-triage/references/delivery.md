@@ -111,9 +111,11 @@ brief is concrete, stop before any send or start, including `send` and
   `~/.local/share/eotel-harness/current/bin/send <handle> "<answer>"`. Add
   `--ask <id>` for an inbox ask's answer, and give `--file <path>` in place of
   the text for several lines. send checks the input box for unsent text before
-  sending, matches the delivery afterwards, and prints `sent:`, `queued:`, or
-  `FAILED:`. A busy Codex shows `queued:` until its next tool call; report that
-  instead of resending.
+  sending, matches the delivery afterwards, and prints `sent:`, `queued:`,
+  `LIMITED:`, or `FAILED:`. A busy Codex shows `queued:` until its next tool
+  call; report that instead of resending. `LIMITED:` (exit 3) means the text
+  landed but the agent stopped at its usage limit and works again only after
+  the reset; report the reset instead of resending.
 - A pending AskUserQuestion in Claude Code is a selector ("Enter to select ·
   ↑/↓ to navigate"), not a prompt. Move the cursor with
   `orca terminal send --terminal <handle> --text $'\e[B' --json` (↓; `\e[A` is
