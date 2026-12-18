@@ -9949,6 +9949,38 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(f"ask {ask_id} は deploy:reports で提示済みです", error)
 
+    def test_presented_still_refuses_a_new_row_wait_after_the_earlier_one_is_listed_again(self) -> None:
+        earlier, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z"
+
+        def scan(name: str, at: str) -> str:
+            return self.source(name, json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting",
+                                                  "claude": {"final_at": at, "final_text": "選んでください"}}]))
+
+        first, saved = scan("first.json", earlier), scan("scan.json", later)
+        self.source("inbox.jsonl", "")
+        key = ("presented", "--key", "row:/w/lane", "--owner", "/w/lane")
+        self.call(*key, "--from", first, "--since", earlier, "--text-file", self.source("old.txt", "検証端末を選んでください"))
+        self.call(*key, "--from", saved, "--since", earlier, "--text-file", str(self.root / "old.txt"))
+        code, _, error = self.run_main(*key, "--from", saved, "--since", later,
+                                       "--text-file", self.source("new.txt", "配備先を選んでください"))
+        self.assertEqual(code, 1)
+        self.assertIn("presented-close --key row:/w/lane", error)
+
+    def test_presented_matches_an_earlier_key_by_the_ask_it_named_when_presented(self) -> None:
+        at = "2026-12-16T07:51:20Z"
+        first, second = "a1234567-1234-4567-8888-123456789abc", "b7654321-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": text}
+            for ask_id, text in ((first, "配備しますか？"), (second, "配備先はどこですか？"))])
+        handed = self.root / "handed-off.jsonl"
+        write_jsonl(handed, [{"decision": "deploy:reports", "ask_id": first, "handed_off_at": at}])
+        item = ("--owner", "/w/lane", "--since", at, "--text-file", self.source("item.txt", "配備しますか？"))
+        self.call("presented", "--key", "deploy:reports", *item)
+        write_jsonl(handed, [{"decision": "deploy:reports", "ask_id": first, "handed_off_at": at},
+                             {"decision": "deploy:reports", "ask_id": second, "handed_off_at": "2026-12-16T08:00:00Z"}])
+        code, _, error = self.run_main("presented", "--key", f"ask:lane::{second}", *item)
+        self.assertEqual(code, 0, error)
+
     def test_presented_reports_an_answered_ask_instead_of_its_earlier_key(self) -> None:
         at = "2026-12-16T07:51:20Z"
         ask_id = "a1234567-1234-4567-8888-123456789abc"

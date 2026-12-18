@@ -1964,19 +1964,29 @@ class PresentedAsks:
                                           {key: binding.ask_id for key, binding in bindings.items()})
         return cls({entry["id"]: entry for entry in entries}, entries, bindings, answered)
 
-    def of(self, key: str, questions: list[dict]) -> tuple[str, frozenset[int]] | None:
+    def of(self, key: str, questions: list[dict]) -> str | None:
         bound = self.bindings.get(key)
-        return lead_decisions.answer_key_ref(key, self.asks) or ask_state.handoff_target(
-            key, bound.ask_id if bound else None, self.entries, questions)
+        return ask_label(lead_decisions.answer_key_ref(key, self.asks) or ask_state.handoff_target(
+            key, bound.ask_id if bound else None, self.entries, questions))
+
+    def presented(self, key: str, record: dict) -> str | None:
+        return record.get("ask_ref") or ask_label(
+            lead_decisions.answer_key_ref(key, self.asks) or ask_state.reference(key, self.entries))
+
+
+def ask_label(ref: tuple[str, frozenset[int]] | None) -> str | None:
+    if ref is None:
+        return None
+    ask_id, numbers = ref
+    return ask_id + (":" + "+".join(map(str, sorted(numbers))) if numbers else "")
 
 
 def record_presentation(data: dict, item: Presentation,
                         decisions: Mapping[str, lead_decisions.Decision], asks: PresentedAsks) -> dict:
-    questions = list(data["questions"].values())
-    if wait := asks.of(item.key, questions):
-        ask = wait[0] + (":" + "+".join(map(str, sorted(wait[1]))) if wait[1] else "")
+    ask = asks.of(item.key, list(data["questions"].values()))
+    if ask:
         for key, presented in data["presented"].items():
-            if key == item.key or asks.of(key, questions) != wait:
+            if key == item.key or asks.presented(key, presented) != ask:
                 continue
             answered_at, listed = asks.answered.get(key), scan_sessions.parse_time(presented["presented_at"])
             if answered_at and listed and answered_at >= listed:
@@ -1996,8 +2006,11 @@ def record_presentation(data: dict, item: Presentation,
     record = {"text": item.text, "link": item.link, "owner": item.owner,
               "since": kept["since"] if kept else item.since,
               "presented_at": kept["presented_at"] if kept else stamp(), "closed_at": None, "closure_evidence": None}
-    if basis := item.since_basis if not kept or same_since else kept.get("since_basis"):
+    basis = kept.get("since_basis") if kept and not same_since else item.since_basis or (kept or {}).get("since_basis")
+    if basis:
         record["since_basis"] = basis
+    if ask_ref := ask or (kept or {}).get("ask_ref"):
+        record["ask_ref"] = ask_ref
     data["presented"][item.key] = record
     return {"id": item.key, **record}
 
