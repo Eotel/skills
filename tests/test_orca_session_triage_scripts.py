@@ -9839,6 +9839,61 @@ class HourlyStateTests(unittest.TestCase):
         release = next(row for row in rows if row["row"] == "/w/release")
         self.assertEqual((release["state"], release["evidence"][0]["answer"]), ("settled", "検証環境"))
 
+    def test_stale_asks_and_waiting_list_show_a_row_presented_under_its_id_once_and_other_waits_apart(self) -> None:
+        earlier, at, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z", "2026-12-16T08:09:34.684Z"
+        saved = self.source("scan.json", json.dumps([
+            {"path": "/w/presented", "repo": "app", "class": "waiting",
+             "claude": {"final_at": at, "final_text": "受入端末を決めてください"}},
+            {"path": "/w/spoke-again", "repo": "app", "class": "waiting",
+             "claude": {"final_at": later, "final_text": "配備先を選んでください"}},
+            {"path": "/w/two-waits", "repo": "app", "class": "waiting",
+             "claude": {"final_at": at, "final_text": "PR #5 を merge しますか"}},
+        ]))
+        self.source("inbox.jsonl", "")
+        for key, owner, since, text in (("row:/w/presented", "/w/presented", at, "受入端末を決めてください"),
+                                        ("row:/w/spoke-again", "/w/spoke-again", earlier, "検証環境を選んでください"),
+                                        ("user:two-waits::login", "/w/two-waits", at, "本番にログインしてください")):
+            self.call("presented", "--key", key, "--owner", owner, "--since", since,
+                      "--text-file", self.source("item.txt", text))
+        stale = self.root / "stale-asks.json"
+        code, _, error = self.run_main("stale-asks", "--from", saved, "--out", str(stale))
+        self.assertEqual(code, 0, error)
+        self.assertEqual(sorted((row["row"], row["state"]) for row in json.loads(stale.read_text())), [
+            ("/w/presented", "提示済み・未回答"),
+            ("/w/spoke-again", "unasked"), ("/w/spoke-again", "提示済み・未回答"),
+            ("/w/two-waits", "unasked"), ("/w/two-waits", "提示済み・未回答")])
+        code, output, error = self.run_main("waiting-list", "--from", str(stale),
+                                            "--out", str(self.root / "waiting-list.md"))
+        self.assertEqual(code, 0, error)
+        self.assertIn("未提示 2 件、提示済み・未回答 3 件", output)
+
+    def test_presented_refuses_another_key_for_an_ask_already_presented_and_names_that_key(self) -> None:
+        at = "2026-12-16T07:51:20Z"
+        presented, other = "a1234567-1234-4567-8888-123456789abc", "b7654321-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": text}
+            for ask_id, text in ((presented, "公開先はどこですか？"), (other, "PR #5 を merge しますか？"))])
+        existing = "answer:app/lane::a1234567"
+        self.call("presented", "--key", existing, "--owner", "/w/lane", "--since", at,
+                  "--text-file", self.source("item.txt", "公開先はどこですか？"))
+        before = self.state.read_bytes()
+        line = {"owner": "/w/lane", "since": at, "text": "PR #5 を merge しますか？"}
+        batch = self.root / "batch.jsonl"
+        write_jsonl(batch, [{**line, "key": f"ask:lane::{other}"},
+                            {**line, "key": f"ask:lane::{presented}", "text": "公開先"}])
+        code, _, error = self.run_main("presented-many", "--file", str(batch))
+        self.assertEqual(code, 1)
+        self.assertIn(f"line 2: ask {presented} は {existing} で提示済みです", error)
+        self.assertEqual(self.state.read_bytes(), before)
+        code, _, error = self.run_main("presented", "--key", f"ask:lane::{presented}", "--owner", "/w/lane",
+                                       "--since", at, "--text-file", self.source("item.txt", "公開先"))
+        self.assertEqual(code, 1)
+        self.assertIn(existing, error)
+        self.assertEqual(self.state.read_bytes(), before)
+        write_jsonl(batch, [{**line, "key": f"ask:lane::{other}"}])
+        code, batch_result = self.call("presented-many", "--file", str(batch))
+        self.assertEqual((code, [item["id"] for item in batch_result["items"]]), (0, [f"ask:lane::{other}"]))
+
     def test_hourly_reads_publish_complete_json_files_without_stdout(self) -> None:
         saved = self.root / "scan.json"
         saved.write_text("[]")

@@ -542,6 +542,10 @@ def unpresented_answers(data: dict, entries: list[dict], now: datetime) -> list[
     return sorted(items, key=lambda item: (-item["age_minutes"], item["id"]))
 
 
+def key_ask(key: str, asks: Mapping[str, dict]) -> tuple[str, frozenset[int]] | None:
+    return lead_decisions.answer_key_ref(key, asks) or ask_state.reference(key, list(asks.values()))
+
+
 def merge_presentations(rows: list[dict], presented: list[dict], entries: list[dict]) -> list[dict]:
     def normalized(value: str) -> str:
         return re.sub(r"[\W_]+", "", (value or "").casefold())
@@ -549,17 +553,19 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
     known = {item["id"]: item for item in entries if item.get("kind") == "ask" and item.get("id")}
     kept = list(rows)
     for item in presented:
-        ref = lead_decisions.answer_key_ref(item["id"], known) or ask_state.reference(item["id"], entries)
+        ref = key_ask(item["id"], known)
         text = normalized(item["question"])
         for candidate in kept:
-            if not item["row"] or item["row"] != candidate["row"]:
+            first, second = map(scan_sessions.parse_time, (item["since"], candidate["since"]))
+            same_wait = (candidate["state"] == "unasked" and item["id"] == candidate["id"]
+                         and first is not None and first == second)
+            if not same_wait and (not item["row"] or item["row"] != candidate["row"]):
                 continue
             ask = candidate.get("ask") or {}
             candidate_numbers = frozenset(ask.get("question_numbers") or [])
             ask_matches = bool(ref and ask.get("id") == ref[0]
                                and (not ref[1] or ref[1] == candidate_numbers))
             other = normalized(candidate["question"])
-            first, second = map(scan_sessions.parse_time, (item["since"], candidate["since"]))
             near = bool(first and second and abs((first - second).total_seconds()) < 1)
             overlap = SequenceMatcher(None, text, other, autojunk=False).find_longest_match().size if near else 0
             same_subject = (len(other) >= 8 and other == text) or (
@@ -568,7 +574,7 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
             user_wait = (item["id"].startswith("user:") and candidate["state"] == "unasked" and same_subject)
             same_ask = candidate["state"] == "unanswered" and (
                 item["id"] in (candidate.get("decisions") or []) or ask_matches or (near and same_subject))
-            if user_wait or same_ask:
+            if same_wait or user_wait or same_ask:
                 kept.remove(candidate)
                 item.update(ask=candidate.get("ask"), asking=candidate.get("asking", []),
                             final_at=candidate.get("final_at"), related_issues=candidate.get("related_issues", []))
@@ -1925,7 +1931,14 @@ class Presentation:
 
 
 def record_presentation(data: dict, item: Presentation,
-                        decisions: Mapping[str, lead_decisions.Decision]) -> dict:
+                        decisions: Mapping[str, lead_decisions.Decision], asks: Mapping[str, dict]) -> dict:
+    if wait := key_ask(item.key, asks):
+        for key, presented in data["presented"].items():
+            if (key != item.key and key_ask(key, asks) == wait
+                    and presented_state(data, key, presented, decisions) != "settled"):
+                ask = wait[0] + (":" + "+".join(map(str, sorted(wait[1]))) if wait[1] else "")
+                raise ValueError(f"ask {ask} は {key} で提示済みです（since {presented['since']}）。"
+                                 "この鍵で記録してください")
     earlier = data["presented"].get(item.key)
     kept = earlier if earlier and presented_state(data, item.key, earlier, decisions) != "settled" else None
     record = {"text": item.text, "link": item.link, "owner": item.owner,
@@ -2573,7 +2586,8 @@ def main(argv: list[str] | None = None) -> int:
                           f"{PRESENTED} until an answer or a lead decision under its key after its first listing, "
                           "or presented-close; listing a key not yet settled again keeps its first since and listing "
                           "time. A user: item with --owner lists the done and info its owner sent after --since as "
-                          "waiting_reports (解消の候補 in --summary)")
+                          "waiting_reports (解消の候補 in --summary). A key naming an inbox ask that another unsettled "
+                          "presented key names is refused with that key")
     presented.add_argument("--key", required=True,
                            help="the decision key an answer or lead decision would use, e.g. merge:OWNER/NAME#N")
     presented.add_argument("--text-file", required=True, help="the item as the report put it, in a UTF-8 file")
@@ -2806,12 +2820,13 @@ def main(argv: list[str] | None = None) -> int:
                 result = pending_items
             elif args.action in ("presented", "presented-many"):
                 decisions = lead_decisions.latest(lead_decisions.records(args.decisions_file.expanduser()))
+                asks = {entry["id"]: entry for entry in inbox_entries() if entry.get("kind") == "ask" and entry.get("id")}
                 destination = str(write_destination(path))
                 if args.action == "presented":
-                    result = {**record_presentation(data, presentation, decisions), "saved_to": destination}
+                    result = {**record_presentation(data, presentation, decisions, asks), "saved_to": destination}
                 else:
                     rows = checked_lines(given, lambda raw: Presentation.parse(raw, selected_rows))
-                    recorded = record_lines(rows, lambda item: record_presentation(data, item, decisions))
+                    recorded = record_lines(rows, lambda item: record_presentation(data, item, decisions, asks))
                     result = {"items": recorded, "saved_to": destination}
             elif args.action == "get":
                 key = args.id or args.item_id
