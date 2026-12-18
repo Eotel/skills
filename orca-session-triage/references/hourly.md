@@ -630,6 +630,12 @@ until the lead observes that its recorded symptom is gone. Then:
   (a decision shown in its text, a wait carried from an earlier run) with
   `hourly_state.py presented`, so the next run reads it from `pending` and
   `stale-asks` as 提示済み・未回答 instead of from this run's transcript.
+  Use the item's `stale-asks` `id` as the key, and for an `unasked` row
+  (`row:<identity>`) its `since` too, so the next `stale-asks` shows the row
+  once. Do not make a new key for a wait that already has one. When the lane
+  has spoken again and its `row:` key is still open with the earlier
+  last-message `since`, `presented` refuses it: close the earlier wait with
+  `presented-close`, then record the new one.
 - When nothing needs the user, end with one line and no question.
 - Last, run `~/.claude/skills/orca-session-triage/scripts/hourly_state.py
   comment --result "<what the run did>"`, so the board shows the last run
