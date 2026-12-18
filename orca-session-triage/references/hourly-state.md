@@ -277,7 +277,8 @@ presented `user:` item (the user's own action) with an owner lists, in
 `waiting_reports`, the `done` and `info` its owner's worktree sent after its
 `since`, each shown as 「解消の候補: <id の頭 8 文字> <本文の先頭>」: read them
 before reporting the item as still waiting, and close it with `presented-close`
-once one settles it. It
+once one settles it. A presented item that `stale-asks` merges with its scanned
+row keeps that row's workspace, `waits_on`, `next_step`, and `waiting_reports`. It
 does not infer a user's answer from a tab closing or from a later verdict.
 Consult the actual answer and update the state. A waiting tab is not an
 invitation to ask the same question in the new session.

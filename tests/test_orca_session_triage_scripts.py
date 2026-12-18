@@ -9879,6 +9879,40 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual([(row["state"], row["row"], row["name"]) for row in rows],
                          [("提示済み・未回答", "/w/lane", "lane")])
 
+    def test_stale_asks_keeps_the_reports_of_the_awaited_worker_on_a_row_presented_under_its_id(self) -> None:
+        at, done = "2026-12-16T07:51:20.172Z", "d0e1f2a3-1234-4567-8888-123456789abc"
+        saved = self.source("scan.json", json.dumps([{
+            "path": "/w/lane", "repo": "app", "class": "waiting",
+            "verdict": {"class": "waiting", "waits_on": "app/worker の配備", "next_step": "配備後に画面を確かめる"},
+            "claude": {"final_at": at, "final_text": "worker の配備を待っています"}}]))
+        write_jsonl(self.root / "inbox.jsonl", [{"id": done, "kind": "done", "repo": "app", "worktree": "worker",
+                                                 "ts": "2026-12-16T08:10:00Z", "text": "配備しました"}])
+        self.call("presented", "--key", "row:/w/lane", "--owner", "/w/lane", "--since", at,
+                  "--text-file", self.source("item.txt", "worker の配備を待っています"))
+        code, rows = self.call("stale-asks", "--from", saved)
+        self.assertEqual(code, 0)
+        self.assertEqual([(row["state"], [report["id"] for report in row["waiting_reports"]], row.get("next_step"))
+                          for row in rows], [("提示済み・未回答", [done], "配備後に画面を確かめる")])
+
+    def test_presented_reads_handoffs_from_the_default_log_under_the_home_directory(self) -> None:
+        for module in dict.fromkeys((hourly_state.lead_decisions, hourly_state.answer_evidence.lead_decisions)):
+            default = patch.object(module, "HANDED_OFF_LOG", Path("~/handed-off.jsonl"))
+            default.start()
+            self.addCleanup(default.stop)
+        home = patch.dict(os.environ, {"HOME": str(self.root)})
+        home.start()
+        self.addCleanup(home.stop)
+        at = "2026-12-16T07:51:20Z"
+        ask_id = "a1234567-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": "配備しますか？"}])
+        write_jsonl(self.root / "handed-off.jsonl", [{"decision": "deploy:reports", "ask_id": ask_id, "handed_off_at": at}])
+        item = ("--owner", "/w/lane", "--since", at, "--text-file", self.source("item.txt", "配備しますか？"))
+        self.assertEqual(self.call("presented", "--key", "deploy:reports", *item)[0], 0)
+        code, _, error = self.run_main("presented", "--key", f"ask:lane::{ask_id}", *item)
+        self.assertEqual(code, 1)
+        self.assertIn(f"ask {ask_id} は deploy:reports で提示済みです", error)
+
     def test_presented_refuses_another_key_for_an_ask_already_presented_and_names_that_key(self) -> None:
         at = "2026-12-16T07:51:20Z"
         presented, other = "a1234567-1234-4567-8888-123456789abc", "b7654321-1234-4567-8888-123456789abc"

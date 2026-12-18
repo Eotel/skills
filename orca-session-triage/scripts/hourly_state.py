@@ -576,8 +576,13 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
                 item["id"] in (candidate.get("decisions") or []) or ask_matches or (near and same_subject))
             if same_wait or user_wait or same_ask:
                 kept.remove(candidate)
+                reports = item.get("waiting_reports") or []
+                listed = {report["id"] for report in reports}
                 item.update(ask=candidate.get("ask"), asking=candidate.get("asking", []),
-                            final_at=candidate.get("final_at"), related_issues=candidate.get("related_issues", []))
+                            final_at=candidate.get("final_at"), related_issues=candidate.get("related_issues", []),
+                            waiting_reports=reports + [report for report in candidate.get("waiting_reports") or []
+                                                       if report["id"] not in listed])
+                item.update({field: candidate[field] for field in ("waits_on", "next_step") if candidate.get(field)})
                 if not item["row"]:
                     item.update(row=candidate["row"], name=candidate["name"])
                 break
@@ -1958,7 +1963,7 @@ class PresentedAsks:
     @classmethod
     def read(cls, data: dict) -> PresentedAsks:
         entries = [entry for entry in inbox_entries() if entry.get("kind") == "ask" and entry.get("id")]
-        history = lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG)
+        history = lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser())
         bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in history if item.ask_id)
         answered = presented_answer_times(data, entries, inbox_read.answers_path(),
                                           {key: binding.ask_id for key, binding in bindings.items()})
