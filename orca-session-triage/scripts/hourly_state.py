@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -2292,6 +2293,339 @@ def change(data: dict, args: argparse.Namespace, selected_rows: list[dict] | Non
     raise ValueError(args.action)
 
 
+def default_send_bin() -> Path:
+    return Path(os.environ.get("ORCA_BRIEFS_BIN") or "~/.local/share/eotel-harness/current/bin").expanduser() / "send"
+
+
+def host_environment(host: object) -> str | None:
+    if not isinstance(host, str) or not host:
+        return None
+    local = os.environ.get("TRIAGE_HOST") or socket.gethostname()
+    if host == local:
+        return None
+    config = Path(os.environ.get("TRIAGE_PULL_CONFIG") or "~/.cache/orca-briefs/remote-inboxes.json").expanduser()
+    try:
+        hosts = json.loads(config.read_text(encoding="utf-8")).get("hosts", {})
+    except (OSError, ValueError, AttributeError):
+        hosts = {}
+    if isinstance(hosts, dict):
+        for env, info in hosts.items():
+            if env == host or (isinstance(info, dict) and info.get("report_host") == host):
+                return str(env)
+    return host
+
+
+def ask_delivery_target(ask: Mapping[str, Any], items: list[dict[str, Any]]) -> tuple[str, str | None]:
+    ask_worktree = str(ask.get("worktree") or "")
+    ask_env = host_environment(ask.get("host"))
+    for item in items:
+        row = str(item.get("row") or "")
+        if not row:
+            continue
+        row_env, sep, row_path = row.rpartition("::")
+        env = row_env or None if sep else None
+        path_str = row_path if sep else row
+        if path_str and (not ask_worktree or Path(path_str).name == ask_worktree) and env == ask_env:
+            return path_str, env
+    repo = str(ask.get("repo") or "")
+    target = f"{repo}/{ask_worktree}" if repo and ask_worktree else ask_worktree or str(ask.get("handle") or "")
+    return target, ask_env
+
+
+def reissued_ask_ids(value: str, entries: list[dict[str, Any]],
+                     reports: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    ask_id, _, number = value.partition(":")
+    part = int(number) if number.isdigit() else None
+    replacements: list[str] = []
+    for item in inbox_read.reissues(ask_id, entries):
+        replacement = reports.get(item.id, {})
+        if (not item.withdrawn or part is None or item.covers(part)
+                or answer_evidence.names_id(json.dumps([replacement.get("text"), replacement.get("questions")],
+                                                       ensure_ascii=False), ask_id)):
+            replacements.append(item.id)
+    return replacements
+
+
+def recorded_backlog_pair_notes(records: list[dict[str, Any]], ask_id: str) -> tuple[str, str] | str | None:
+    calls: dict[tuple[str, str, str], dict[str, str]] = {}
+    order: list[tuple[str, str, str]] = []
+    corrections: dict[str, tuple[int, str]] = {}
+    whole_correction: tuple[int, str] | None = None
+    for idx, record in enumerate(records):
+        raw_id = str(record.get("id") or "")
+        ident, _, part = raw_id.partition(":")
+        if ident != ask_id:
+            continue
+        how = record.get("how")
+        note = record.get("note")
+        if how == inbox_read.HOURLY_CORRECTION and isinstance(note, str) and note.strip():
+            if part in ("1", "2"):
+                corrections[part] = (idx, note.strip())
+            elif not part:
+                whole_correction = (idx, note.strip())
+            continue
+        if part not in ("1", "2") or how != inbox_read.HOURLY_ANSWER or not isinstance(note, str) or not note.strip():
+            continue
+        sender = record.get("sender")
+        if isinstance(sender, dict) and sender.get("worktree") and sender.get("session") and sender.get("call"):
+            receipt = (str(sender["worktree"]), str(sender["session"]), str(sender["call"]))
+            if receipt not in calls:
+                order.append(receipt)
+            calls.setdefault(receipt, {})[part] = note.strip()
+    for receipt in reversed(order):
+        parts = calls[receipt]
+        if "1" in parts and "2" in parts:
+            first, second = parts["1"], parts["2"]
+            if whole_correction is not None:
+                whole_idx, whole_text = whole_correction
+                lines = [line.strip() for line in whole_text.splitlines() if line.strip()]
+                if len(lines) == 2:
+                    c1 = re.sub(r"^1\s*[:：.]\s*", "", lines[0]).strip() or lines[0]
+                    c2 = re.sub(r"^2\s*[:：.]\s*", "", lines[1]).strip() or lines[1]
+                    first = corrections["1"][1] if "1" in corrections and corrections["1"][0] > whole_idx else c1
+                    second = corrections["2"][1] if "2" in corrections and corrections["2"][0] > whole_idx else c2
+                    return first, second
+                return "ambiguous_whole_correction"
+            if "1" in corrections:
+                first = corrections["1"][1]
+            if "2" in corrections:
+                second = corrections["2"][1]
+            return first, second
+    return None
+
+
+def record_failures_path(state_path: Path) -> Path:
+    return state_path.parent / "answer-deliveries" / "record-failures.json"
+
+
+def save_record_failure(state_path: Path, refs: list[str], output: str) -> None:
+    path = record_failures_path(state_path)
+    recovery = next((line.split(":", 1)[1].strip() for line in output.splitlines()
+                     if "回答の記録だけを再試行するコマンド:" in line), "")
+    if not recovery:
+        recovery = next((line.strip() for line in output.splitlines() if "record-sent-answer" in line), output)
+    sender = inbox_read.answer_sender()
+    session = sender.get("session")
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        existing = loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        existing = {}
+    for ref in refs:
+        existing[ref] = {"session": session, "recovery": recovery, "output": output, "at": stamp()}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        retro.atomic_text(path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def ref_delivered(ask_id: str, ref: str, records: list[dict[str, Any]], *,
+                  after: datetime | None = None, answer_at: str | None = None,
+                  expected_answer: str | None = None, q_count: int = 0) -> bool:
+    def single_delivered(target_id: str) -> bool:
+        correction_index: int | None = None
+        if after is not None or answer_at is not None:
+            for idx, rec in enumerate(records):
+                if rec.get("how") != inbox_read.HOURLY_CORRECTION:
+                    continue
+                if rec.get("id") not in (target_id, ask_id):
+                    continue
+                if answer_at is None or rec.get("ts") == answer_at:
+                    correction_index = idx
+        for idx, rec in enumerate(records):
+            if rec.get("how") not in inbox_read.DELIVERY_ANSWERS | inbox_read.LANE_ANSWERS:
+                continue
+            if rec.get("id") not in (target_id, ask_id):
+                continue
+            if after is None and correction_index is None:
+                return True
+            if correction_index is not None:
+                if idx <= correction_index:
+                    continue
+                if answer_at and rec.get("answer_at") and rec.get("answer_at") != answer_at:
+                    continue
+                if expected_answer and rec.get("note") and expected_answer not in str(rec.get("note")):
+                    continue
+                return True
+            if answer_at and rec.get("answer_at") == answer_at:
+                return True
+            if answer_at and rec.get("answer_at") and rec.get("answer_at") != answer_at:
+                continue
+            at = scan_sessions.parse_time(rec.get("ts"))
+            if after is not None and at is not None:
+                if at > after:
+                    return True
+                if at == after and expected_answer and rec.get("note") and expected_answer in str(rec.get("note")):
+                    return True
+        return False
+
+    if single_delivered(ref):
+        return True
+    if ref == ask_id and q_count > 0:
+        return all(single_delivered(f"{ask_id}:{number}") for number in range(1, q_count + 1))
+    return False
+
+
+def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], state_path: Path,
+                          send_bin: Path, notices: list[str]) -> None:
+    entries = inbox_entries()
+    if not entries:
+        return
+    answers_path = inbox_read.answers_path()
+    answer_entries = list(inbox_read.answer_entries(answers_path))
+    withdrawn = inbox_read.withdrawal_times(entries)
+    closed_backlog = backlog_closures(entries)
+    sending = inbox_read.backlog_sends_in_progress(entries)
+    posted = inbox_read.posted_backlog_approvals(entries, withdrawn)
+    bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                          lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+    asks_by_id = {str(entry["id"]): entry for entry in entries
+                  if entry.get("kind") == "ask" and entry.get("id") and not inbox_read.is_handoff(entry)}
+    paired_ids = {key for key, value in asks_by_id.items() if inbox_read.backlog_confirmation_pair(value)}
+    grouped: dict[str, tuple[list[dict[str, Any]], dict[int, tuple[str, str | None]], bool, str | None, str | None]] = {}
+    for item in items:
+        if item.get("withdrawn_at") or item.get("state") == "already_recorded" or not item.get("answer"):
+            continue
+        answer_val = str(item["answer"]).strip()
+        replaced = item.get("replaced") or []
+        replaced_at = replaced[-1].get("replaced_at") if replaced and isinstance(replaced[-1], dict) else None
+        replaced_str = replaced_at if isinstance(replaced_at, str) and replaced_at else None
+        for ask_id, parts in ask_state.references(item, entries, bindings=bindings):
+            if ask_id not in asks_by_id:
+                continue
+            items_list, part_map, whole, whole_answer, whole_replaced = grouped.get(
+                ask_id, ([], {}, False, None, None)
+            )
+            if item not in items_list:
+                items_list.append(item)
+            if parts:
+                for number in sorted(parts):
+                    part_map[number] = (answer_val, replaced_str)
+            else:
+                whole = True
+                whole_answer = answer_val
+                if replaced_str and (whole_replaced is None or datetime.fromisoformat(replaced_str) >= datetime.fromisoformat(whole_replaced)):
+                    whole_replaced = replaced_str
+            grouped[ask_id] = (items_list, part_map, whole, whole_answer, whole_replaced)
+    for ask_id, (items_for_ask, part_map, whole, whole_answer, whole_replaced) in grouped.items():
+        if (ask_id in withdrawn or ask_id in closed_backlog
+                or inbox_read.backlog_approval_for(sending, ask_id)
+                or inbox_read.backlog_approval_for(posted, ask_id)):
+            continue
+        ask = asks_by_id[ask_id]
+        q_count = len(inbox_read.questions_of(ask))
+        if ask_id in paired_ids:
+            pair_notes = recorded_backlog_pair_notes(answer_entries, ask_id)
+            if pair_notes is None:
+                notices.append(f"確認 {ask_id[:8]} は承認・補足の組の記録が無いため自動配達しません")
+                continue
+            if pair_notes == "ambiguous_whole_correction":
+                notices.append(f"確認 {ask_id[:8]} の一括訂正を承認・補足の 2 問へ対応付けられないため自動配達を保留します")
+                continue
+            has_open_sibling = (not whole) and any(
+                q.get("answer") is None and not q.get("withdrawn_at")
+                and any(ref_id == ask_id for ref_id, _ in ask_state.references(q, entries, bindings=bindings))
+                for q in data.get("questions", {}).values()
+            )
+            if has_open_sibling:
+                continue
+            pair_refs = [f"{ask_id}:1", f"{ask_id}:2"]
+            reissued = list(dict.fromkeys(
+                rep for ref in pair_refs for rep in reissued_ask_ids(ref, entries, asks_by_id)
+            ))
+            if reissued:
+                notices.append(f"ask {ask_id[:8]} には後続 ask（{'・'.join(reissued)}）があるため自動配達しません。"
+                               "新しい ask を確認してください")
+                continue
+            replaced_candidates = [stamp for _, stamp in part_map.values() if stamp] + ([whole_replaced] if whole_replaced else [])
+            latest_replaced_str = max(replaced_candidates, key=datetime.fromisoformat) if replaced_candidates else None
+            latest_replaced = scan_sessions.parse_time(latest_replaced_str) if latest_replaced_str else None
+            if all(ref_delivered(ask_id, ref, answer_entries, after=latest_replaced, answer_at=latest_replaced_str,
+                                 expected_answer=pair_notes[idx])
+                   for idx, ref in enumerate(pair_refs)):
+                continue
+            pending_refs = pair_refs
+            answer_text = f"1: {pair_notes[0]}\n2: {pair_notes[1]}"
+        else:
+            if part_map and not whole:
+                numbers = sorted(number for number in part_map if f"{ask_id}:{number}" not in withdrawn)
+                candidates = [(f"{ask_id}:{number}", part_map[number][0], part_map[number][1], number) for number in numbers]
+            elif q_count > 0:
+                candidates = []
+                for number in range(1, q_count + 1):
+                    ref = f"{ask_id}:{number}"
+                    if ref in withdrawn:
+                        continue
+                    ans_text, rep_str = part_map.get(number, (whole_answer or "", whole_replaced))
+                    candidates.append((ref, ans_text, rep_str, number))
+            else:
+                candidates = [(ask_id, whole_answer or "", whole_replaced, None)]
+            pending_items: list[tuple[str, str, int | None]] = []
+            for ref, ans_text, rep_str, number in candidates:
+                if replacements := reissued_ask_ids(ref, entries, asks_by_id):
+                    notices.append(f"ask {ref} には後続 ask（{'・'.join(replacements)}）があるため自動配達しません。"
+                                   "新しい ask を確認してください")
+                    continue
+                rep_at = scan_sessions.parse_time(rep_str) if rep_str else None
+                if ref_delivered(ask_id, ref, answer_entries, after=rep_at, answer_at=rep_str,
+                                 expected_answer=ans_text or None, q_count=q_count):
+                    continue
+                pending_items.append((ref, ans_text, number))
+            if not pending_items:
+                continue
+            pending_refs = [ref for ref, _, _ in pending_items]
+            if q_count > 1:
+                answer_text = "\n".join(
+                    f"{number}: {ans_text}" if number is not None else ans_text
+                    for _, ans_text, number in pending_items if ans_text
+                ).strip()
+            else:
+                answer_text = "\n".join(dict.fromkeys(ans_text for _, ans_text, _ in pending_items if ans_text)).strip()
+        if not answer_text:
+            continue
+        target, environment = ask_delivery_target(ask, items_for_ask)
+        if not target:
+            notices.append(f"配達に失敗しました（ask {','.join(pending_refs)}）: 送り先の作業場が不明です")
+            continue
+        digest = hashlib.sha256(answer_text.encode("utf-8")).hexdigest()[:8]
+        answer_path = state_path.parent / "answer-deliveries" / f"{ask_id[:12]}-{digest}.txt"
+        try:
+            answer_path.parent.mkdir(parents=True, exist_ok=True)
+            retro.atomic_text(answer_path, answer_text + "\n")
+        except OSError as error:
+            notices.append(f"配達に失敗しました（{target} / ask {','.join(pending_refs)}）: 回答ファイルを保存できません: {error}")
+            continue
+        command = [str(send_bin), target, "--file", str(answer_path),
+                   "--ask", ",".join(pending_refs), "--answer-file", str(answer_path)]
+        if environment:
+            command.extend(["--environment", environment])
+        if not send_bin.is_file():
+            notices.append(f"配達に失敗しました（{target} / ask {','.join(pending_refs)}）: "
+                           f"send が見つかりません（{send_bin}）。再実行: {shlex.join(command)}")
+            continue
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            stdout_stripped = (completed.stdout or "").lstrip()
+            output = (completed.stdout or "").strip() or (completed.stderr or "").strip()
+            is_failed = stdout_stripped.startswith("FAILED:")
+            is_limited = completed.returncode == 3 or stdout_stripped.startswith("LIMITED:")
+            if is_limited and not is_failed:
+                notices.append(f"配達結果（到達済み・利用上限で処理停止中・再送不要）"
+                               f"（{target} / ask {','.join(pending_refs)}）: {output}")
+            elif completed.returncode == 0 and not is_failed:
+                notices.append(f"配達結果（{target} / ask {','.join(pending_refs)}）: {output or 'sent'}")
+            elif "本文は送信済みですが" in output:
+                save_record_failure(state_path, pending_refs, output)
+                notices.append(f"配達済み・記録のみ失敗（再送不要）（{target} / ask {','.join(pending_refs)}）: {output}")
+            else:
+                notices.append(f"配達に失敗しました（{target} / ask {','.join(pending_refs)}）: "
+                               f"{output or f'exit {completed.returncode}'}。再実行: {shlex.join(command)}")
+        except (OSError, subprocess.TimeoutExpired) as error:
+            notices.append(f"配達に失敗しました（{target} / ask {','.join(pending_refs)}）: "
+                           f"{error}。再実行: {shlex.join(command)}")
+
+
 def reissue_notices(items: list[dict]) -> list[str]:
     """Set `reissued_by` on each answered question whose ask later asks of its lane withdrew or name
     (inbox_read.reissues), and name each: on 2026-11-11 an answer to an ask withdrawn and asked again with other
@@ -2714,6 +3048,9 @@ def main(argv: list[str] | None = None) -> int:
                              help="Orca CLI that writes the comment (default: $ORCA_CLI_COMMAND or orca); answered "
                                   "and withdraw rewrite the comment of the workspace the question was asked in, "
                                   "once this script has written it")
+    for command in (answered, answered_many):
+        command.add_argument("--send", type=Path,
+                             help="send executable for automatic answer delivery (default: $ORCA_BRIEFS_BIN/send)")
     for command in commands.choices.values():
         command.add_argument("--json", action="store_true", help="print JSON (the default output format)")
     args = parser.parse_args(argv)
@@ -3013,6 +3350,9 @@ def main(argv: list[str] | None = None) -> int:
                            + "。問いがまだ成り立つかを確かめてから伺ってください"
                            for item in items for found in item.get("merged_after_basis") or []]
         if args.action in ("answered", "answered-many"):
+            if sync_answers:
+                send_bin = args.send.expanduser() if getattr(args, "send", None) is not None else default_send_bin()
+                deliver_answered_asks(items, data, path, send_bin, notices)
             notices.extend(reissue_notices(items))
         if args.action in ("asked", "asked-many", "answered", "answered-many"):
             for item in items:

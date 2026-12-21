@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import socket
 import subprocess
 import sys
@@ -980,7 +981,8 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
     notices: list[str] = []
     pending = [reason for reason in (unread_ask_reason(hook_input.get("cwd"), orca, notices),
                                     hourly_shells.stop_reason(orca, hook_input["session_id"]),
-                                    customer_reply_reason(hook_input, orca, session, notices)) if reason]
+                                    customer_reply_reason(hook_input, orca, session, notices),
+                                    undelivered_answer_reason(hook_input, notices)) if reason]
     message = {"systemMessage": "\n".join(notices)} if notices else {}
     if hook_input.get("stop_hook_active"):
         try:
@@ -1150,6 +1152,144 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
                 f"今回の不足: {'、'.join(sorted(missing))}。")
     record_customer_reply_passed(session, read_name, passed)
     return None
+
+
+def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | None = None) -> str | None:
+    session_id = hook_input.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    try:
+        entries = hourly_state.inbox_entries()
+        if not entries:
+            return None
+        answers_path = inbox_read.answers_path()
+        answer_entries = list(inbox_read.answer_entries(answers_path))
+        asks_by_id = {str(entry["id"]): entry for entry in entries
+                      if entry.get("kind") == "ask" and entry.get("id") and not inbox_read.is_handoff(entry)}
+        if not asks_by_id:
+            return None
+        withdrawn = inbox_read.withdrawal_times(entries)
+        closed_backlog = hourly_state.backlog_closures(entries)
+        sending = inbox_read.backlog_sends_in_progress(entries)
+        posted = inbox_read.posted_backlog_approvals(entries, withdrawn)
+        paired_ids = {key for key, value in asks_by_id.items() if inbox_read.backlog_confirmation_pair(value)}
+        paired_ok = inbox_read.recorded_backlog_pairs(answer_entries, paired_ids)
+        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                              lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser())
+                                              if item.ask_id)
+        missing: dict[str, tuple[list[str], list[dict[str, Any]]]] = {}
+        reissued_seen: set[str] = set()
+
+        def note_reissued(ref: str, replacements: list[str]) -> None:
+            if notices is None or ref in reissued_seen:
+                return
+            reissued_seen.add(ref)
+            notices.append(f"ask {ref} には後続 ask（{'・'.join(replacements)}）があるため、"
+                           "旧 ask への配達要求を解除しました。後続 ask を確認してください。")
+
+        state_path = Path(os.environ.get("TRIAGE_HOURLY_STATE") or HOURLY_STATE).expanduser()
+        document = read_json(state_path)
+        questions = document.get("questions", {}) if isinstance(document, dict) else {}
+        if isinstance(questions, dict):
+            for item in questions.values():
+                if (not isinstance(item, dict) or item.get("answer") is None or item.get("withdrawn_at")
+                        or not isinstance(item.get("answered_by"), dict)
+                        or item["answered_by"].get("session") != session_id):
+                    continue
+                replaced = item.get("replaced") or []
+                required_str = replaced[-1].get("replaced_at") if replaced and isinstance(replaced[-1], dict) else None
+                required_at = scan_sessions.parse_time(required_str) if isinstance(required_str, str) else None
+                expected_answer = str(item.get("answer") or "").strip() or None
+                for ask_id, parts in ask_state.references(item, entries, bindings=bindings):
+                    if (ask_id not in asks_by_id or ask_id in withdrawn or ask_id in closed_backlog
+                            or inbox_read.backlog_approval_for(sending, ask_id)
+                            or inbox_read.backlog_approval_for(posted, ask_id)):
+                        continue
+                    ask = asks_by_id[ask_id]
+                    q_count = len(inbox_read.questions_of(ask))
+                    if ask_id in paired_ids:
+                        if ask_id not in paired_ok:
+                            continue
+                        target_refs = [f"{ask_id}:1", f"{ask_id}:2"]
+                    elif parts:
+                        target_refs = [f"{ask_id}:{number}" for number in sorted(parts)
+                                       if f"{ask_id}:{number}" not in withdrawn]
+                    elif q_count > 0:
+                        target_refs = [f"{ask_id}:{number}" for number in range(1, q_count + 1)
+                                       if f"{ask_id}:{number}" not in withdrawn]
+                    else:
+                        target_refs = [ask_id]
+                    for ref in target_refs:
+                        if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
+                            note_reissued(ref, replacements)
+                            continue
+                        if not hourly_state.ref_delivered(ask_id, ref, answer_entries,
+                                                          after=required_at, answer_at=required_str,
+                                                          expected_answer=expected_answer, q_count=q_count):
+                            refs_list, items_list = missing.setdefault(ask_id, ([], []))
+                            if ref not in refs_list:
+                                refs_list.append(ref)
+                            if item not in items_list:
+                                items_list.append(item)
+        latest_recorded: dict[str, dict[str, Any]] = {}
+        for record in answer_entries:
+            if record.get("how") in inbox_read.SUBSTANTIVE_ANSWERS and isinstance(record.get("id"), str):
+                latest_recorded[record["id"]] = record
+        for ref, record in latest_recorded.items():
+            if record.get("how") not in (inbox_read.HOURLY_ANSWER, inbox_read.HOURLY_CORRECTION):
+                continue
+            sender = record.get("sender")
+            if not isinstance(sender, dict) or sender.get("session") != session_id:
+                continue
+            ask_id = ref.partition(":")[0]
+            if (ask_id not in asks_by_id or ask_id in withdrawn or ref in withdrawn or ask_id in closed_backlog
+                    or inbox_read.backlog_approval_for(sending, ask_id)
+                    or inbox_read.backlog_approval_for(posted, ask_id)):
+                continue
+            if ask_id in paired_ids and ask_id not in paired_ok:
+                continue
+            is_correction = record.get("how") == inbox_read.HOURLY_CORRECTION
+            required_str = str(record.get("ts") or "") if is_correction else None
+            required_at = scan_sessions.parse_time(required_str) if required_str else None
+            expected_answer = str(record.get("note") or "").strip() or None
+            q_count = len(inbox_read.questions_of(asks_by_id[ask_id]))
+            expanded = ([f"{ask_id}:{number}" for number in range(1, q_count + 1)
+                         if f"{ask_id}:{number}" not in withdrawn] if ref == ask_id and q_count > 0 else [ref])
+            for target_ref in expanded:
+                if replacements := hourly_state.reissued_ask_ids(target_ref, entries, asks_by_id):
+                    note_reissued(target_ref, replacements)
+                    continue
+                if not hourly_state.ref_delivered(ask_id, target_ref, answer_entries,
+                                                  after=required_at, answer_at=required_str,
+                                                  expected_answer=expected_answer, q_count=q_count):
+                    refs_list, _ = missing.setdefault(ask_id, ([], []))
+                    if target_ref not in refs_list:
+                        refs_list.append(target_ref)
+        if not missing:
+            return None
+        record_failures_doc = read_json(hourly_state.record_failures_path(state_path))
+        record_failures = record_failures_doc if isinstance(record_failures_doc, dict) else {}
+        send_bin = hourly_state.default_send_bin()
+        details = []
+        for ask_id, (refs_list, items_list) in missing.items():
+            target, environment = hourly_state.ask_delivery_target(asks_by_id[ask_id], items_list)
+            recoveries = [str(entry["recovery"]) for ref in refs_list
+                          if isinstance(entry := record_failures.get(ref), dict)
+                          and entry.get("session") == session_id and entry.get("recovery")]
+            if recoveries and len(recoveries) == len(refs_list):
+                cmds = " / ".join(dict.fromkeys(recoveries))
+                details.append(f"{target or '-'}（ask {','.join(refs_list)}、本文送信済み・記録のみ失敗）: "
+                               f"再送せず記録を再試行してください: {cmds}")
+                continue
+            command = [str(send_bin), target or "<作業場>", "--file", "<回答ファイル>",
+                       "--ask", ",".join(refs_list), "--answer-file", "<回答ファイル>"]
+            if environment:
+                command.extend(["--environment", environment])
+            details.append(f"{target or '-'}（ask {','.join(refs_list)}）: {shlex.join(command)}")
+        return ("このセッションで記録した回答に配達の記録がありません: " + " / ".join(details)
+                + "。担当の作業場へ配達または記録復旧してから turn を終了してください。")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def unread_ask_reason(workspace: str | None, orca: str, notices: list[str]) -> str | None:

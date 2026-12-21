@@ -781,6 +781,7 @@ Stop hook は同じ定時の回の `customer-reply-candidates.json` と最終報
 で引き継ぐ。 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
 API エラーを確認し、指揮が停止中なら定時のタブから担当へ直接送信できる。
 その場合は同じ内容を `triage-notify --kind info` で指揮に通知する。
+例外として、`handoff.py send` は引き継ぎに `backlog-watch` の「返信」行で「担当へ未送達」の印がある課題を含み、その作業場に担当のタブがある場合は、指揮が稼働中でも社外コメントの URL を直接送信して本文へ「担当へ送達（HH:MM）」と記載する（タブが無い場合や送信失敗時はその課題だけを `triage-notify --kind ask --waits-on 指揮` で送る）。
 受信箱は定時用カーソルで参照する。定時タブの入力通知はタブ外の watch サービスを使う。
 
 ## The automation
