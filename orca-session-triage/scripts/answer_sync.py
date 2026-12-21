@@ -272,30 +272,35 @@ def explicit_decisions(given: Mapping[str, str | lead_decisions.Decision], requi
     return selected
 
 
-def matches_numbered_delivery(ids: list[str], answer: str, records: dict[str, dict], entries: list[dict]) -> bool:
+def numbered_delivery(ids: list[str], answer: str, records: dict[str, dict], entries: list[dict]) -> dict[str, str]:
     ask_id = ids[0].partition(":")[0]
     ask = next((row for row in entries if row.get("id") == ask_id), None)
     if not ask:
-        return False
+        return {}
     count = len(inbox_read.questions_of(ask))
-    numbered = hourly_state.parse_numbered_answers(answer, count)
-    if not numbered:
-        return False
-    if ids == [ask_id]:
-        if set(numbered) != set(range(1, count + 1)):
-            return False
-    elif set(ids) != {f"{ask_id}:{number}" for number in numbered}:
-        return False
-    for number, text in numbered.items():
+    expected = {}
+    for number in range(1, count + 1):
+        ref = f"{ask_id}:{number}"
+        if ids != [ask_id] and ref not in ids:
+            continue
         parts = inbox_read.answer_parts(ask_id, (number,), records)
         if not parts or parts[0].get("how") not in inbox_read.HOURLY_ANSWERS:
-            return False
+            return {}
         original = answer_text(parts)
-        if parts[0]["id"] == ask_id:
-            original = hourly_state.extract_part_text(original, number, count) or original
-        if original.strip() != text:
-            return False
-    return True
+        if parts[0]["id"] == ask_id and count > 1:
+            parsed = hourly_state.parse_numbered_answers(original, count)
+            if parsed is not None and number not in parsed:
+                raise ValueError(f"ask {ref}: missing numbered answer")
+            if parsed:
+                original = parsed[number]
+        expected[number] = original.strip()
+    by_ref = {f"{ask_id}:{number}": text for number, text in expected.items()}
+    if ids != [ask_id] and set(ids) != set(by_ref):
+        return {}
+    canonical = "\n".join(f"{number}: {text}" for number, text in expected.items())
+    if answer.strip() != canonical and hourly_state.parse_numbered_answers(answer, count) != expected:
+        return {}
+    return {ask_id: canonical} if ids == [ask_id] else by_ref
 
 
 def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
@@ -343,6 +348,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             new_delivery: dict[str, tuple[str, str | None]] = {}
             retries = []
             obsolete = False
+            numbered = numbered_delivery(ids, answer, records, entries) if is_delivery and ids else {}
             for key in ids:
                 if not is_delivery:
                     new_delivery[key] = (answer, None)
@@ -355,6 +361,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                 previous = history[-1] if history else None
                 corrected = any(item.get("how") == inbox_read.HOURLY_CORRECTION for item in manual)
                 original = answer_text(parts) if manual and ref and ask_state.covered(ref, list(records), entries) else None
+                original = numbered.get(key, original)
                 prior = next((item for item in reversed(history) if item.get("sent_text", item.get("note")) == answer), None)
                 if prior is not None:
                     earlier_revision = corrected and (prior is not previous or source_at != prior.get("answer_at")
@@ -365,7 +372,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                         continue
                 if manual:
                     same_session = all(inbox_read.same_answer_session(item.get("sender"), sender) for item in manual)
-                    if not same_session and original != answer and not matches_numbered_delivery(ids, answer, records, entries):
+                    if not same_session and original != answer and key not in numbered:
                         raise ValueError(f"ask {key}: answer already recorded by another session")
                 if (previous and corrected and source_at == previous.get("answer_at")
                         and original == previous.get("note")):

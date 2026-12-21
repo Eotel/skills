@@ -874,7 +874,7 @@ assert writer is not None and writer.wait(timeout=10) == 0
     def test_cross_session_receipt_matches_numbered_answers_before_recording(self) -> None:
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
         ids = [f"{self.ASK}:1", f"{self.ASK}:2"]
-        notes = ["待つ", "先に確認する"]
+        notes = ["待つ", "先に確認する\n\n  10: 対象項目"]
         self.write_lines(self.answers, [{"id": ref, "how": "hourly_state.py answered", "note": note,
                                          "ts": self.AT, "sender": {"worktree": "/w/other", "session": "other"}}
                                         for ref, note in zip(ids, notes, strict=True)])
@@ -882,9 +882,20 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.python("body = '1: 待つ\\n2: 公開する'\ntry:\n    " + call +
                     "\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError(body)")
         self.assertEqual(len(self.answers.read_text().splitlines()), 2)
-        self.python("body = '1: 待つ\\n2: 先に確認する'\n" + call)
+        body = f"1: {notes[0]}\n2: {notes[1]}"
+        self.python(f"body = {body!r}\n" + call)
         receipts = [r for r in map(json.loads, self.answers.read_text().splitlines()) if r["how"] == "send"]
         self.assertEqual([(r["id"], r["note"]) for r in receipts], list(zip(ids, notes, strict=True)))
+
+    def test_whole_answer_yields_only_the_delivered_part(self) -> None:
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
+        self.write_lines(self.answers, [{"id": self.ASK, "how": "hourly_state.py answered",
+                                         "note": "1:待つ\n2:確認する", "ts": self.AT,
+                                         "sender": {"worktree": "/w/other", "session": "other"}}])
+        ids = [f"{self.ASK}:1", f"{self.ASK}:2"]
+        self.python(f"import answer_sync; answer_sync.record({ids!r}, '1: 待つ\\n2: 確認する', 'send')")
+        receipts = [r for r in map(json.loads, self.answers.read_text().splitlines()) if r["how"] == "send"]
+        self.assertEqual([r["note"] for r in receipts], ["待つ", "確認する"])
 
     def test_numbered_deliveries_leave_other_questions_open_and_complete_a_whole_ask(self) -> None:
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])

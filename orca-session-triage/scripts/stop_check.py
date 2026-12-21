@@ -954,7 +954,9 @@ def record_valid_answers(hook_input: dict[str, Any], entries: list[dict]) -> dic
                        "。新しい ask の本文と選択肢を読み、答えが今の問いに合うかを確かめてから記録し、担当へ送ってください。")
     if hook_input.get("tool_name") == "AskUserQuestion":
         try:
-            record_call_answers(hook_input, state_dir, entries, set(noted), set(backlog_problems) | set(reissued))
+            with retro.locked(hourly_state.delivery_lock_path()):
+                record_call_answers(hook_input, state_dir, hourly_state.inbox_entries(), set(noted),
+                                    set(backlog_problems) | set(reissued))
         except ValueError as error:
             reasons.append(str(error))
         except (OSError, KeyError, TypeError) as error:

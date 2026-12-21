@@ -2419,6 +2419,8 @@ def parse_numbered_answers(text: str, q_count: int) -> dict[int, str] | None:
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
+            if current is not None:
+                parsed[current].append(raw_line)
             continue
         matched = re.match(r"^(\d+)\s*[:：]\s*(.+)$", line)
         if matched:
@@ -2428,7 +2430,7 @@ def parse_numbered_answers(text: str, q_count: int) -> dict[int, str] | None:
             current = num
             parsed[num] = [matched.group(2).strip()]
         elif current is not None:
-            parsed[current].append(line)
+            parsed[current].append(raw_line)
         else:
             return None
     if not parsed:
@@ -2441,8 +2443,8 @@ def extract_part_text(text: str | None, number: int | None, q_count: int) -> str
         return text
     if number is not None and q_count > 1:
         parsed = parse_numbered_answers(text, q_count)
-        if parsed and number in parsed:
-            return parsed[number]
+        if parsed:
+            return parsed.get(number)
     return text
 
 
@@ -2893,10 +2895,15 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
             pending_refs = [ref for ref, _, _, _, _ in pending_items]
             eff_items: list[tuple[str, str, int | None, bool, str | None]] = []
             for ref, ans_text, number, is_whole_part, rep_str in pending_items:
-                eff_text = (extract_part_text(ans_text, number, q_count) or ans_text) if is_whole_part else ans_text
+                eff_text = extract_part_text(ans_text, number, q_count) if is_whole_part else ans_text
+                if not eff_text:
+                    notices.append(f"ask {ref} の回答がないため、自動配達を保留します")
+                    break
                 part_texts[ref] = eff_text
                 replaced_ats[ref] = rep_str
                 eff_items.append((ref, eff_text, number, is_whole_part, rep_str))
+            if len(eff_items) != len(pending_items):
+                continue
             existing_failures = load_record_failures(state_path)
             recovered_refs: list[str] = []
             recovered_cmds: list[str] = []
