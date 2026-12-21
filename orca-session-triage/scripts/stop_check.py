@@ -1019,38 +1019,38 @@ def reported_keys(report: str, expected: list[str]) -> set[str]:
 
 HEADING_LINE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
 BOLD_HEADING_LINE = re.compile(r"^\s*\*\*([^*]+)\*\*\s*$")
+CUSTOMER_REPLY_SUBHEADING = ("未返信", "返信", "担当確認", "期限", "担当なし")
+
+
+def section_heading(line: str) -> tuple[int, str] | None:
+    if match := HEADING_LINE.match(line):
+        return len(match[1]), match[2]
+    if match := BOLD_HEADING_LINE.match(line):
+        return 7, match[1].strip()
+    return None
 
 
 def customer_reply_section(report: str) -> str:
     lines = report.splitlines()
-    if any(HEADING_LINE.match(line) for line in lines):
-        collected: list[str] = []
-        active_level: int | None = None
-        for line in lines:
-            if match := HEADING_LINE.match(line):
-                level = len(match[1])
-                if "未返信" in match[2]:
-                    active_level = level
-                    collected.append(line)
-                elif active_level is not None and level <= active_level:
-                    active_level = None
-                elif active_level is not None:
-                    collected.append(line)
+    headings = [section_heading(line) for line in lines]
+    if not any(headings):
+        return report
+    collected: list[str] = []
+    active_level: int | None = None
+    for line, heading in zip(lines, headings):
+        if heading is not None:
+            level, title = heading
+            if "未返信" in title:
+                active_level = level
+                collected.append(line)
+            elif active_level is not None and (level <= active_level or level == 7 and not any(
+                    word in title for word in CUSTOMER_REPLY_SUBHEADING)):
+                active_level = None
             elif active_level is not None:
                 collected.append(line)
-        return "\n".join(collected)
-    if any((match := BOLD_HEADING_LINE.match(line)) and "未返信" in match[1] for line in lines):
-        collected = []
-        active = False
-        for line in lines:
-            if match := BOLD_HEADING_LINE.match(line):
-                active = "未返信" in match[1]
-                if active:
-                    collected.append(line)
-            elif active:
-                collected.append(line)
-        return "\n".join(collected)
-    return report
+        elif active_level is not None:
+            collected.append(line)
+    return "\n".join(collected)
 
 
 def passed_customer_reply_reads(session: Path | None) -> set[str]:

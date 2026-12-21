@@ -403,21 +403,22 @@ def first_owner(tail: str | None) -> str:
 
 def backlog_reply_row(kind: str, key: str, line: str) -> dict[str, str]:
     body = line.removesuffix(" | 担当へ未送達")
-    answer = "-"
-    if answer_match := ANSWER_SEGMENT.search(body):
-        answer = truncate_text(answer_match[1], CUSTOMER_ANSWER_LIMIT) or "-"
-        body = body[:answer_match.start()]
-    elif " | 答え " in body:
-        body, _, raw_answer = body.rpartition(" | 答え ")
-        answer = truncate_text(raw_answer, CUSTOMER_ANSWER_LIMIT) or "-"
     when = ""
     elapsed = ""
     status_note = ""
-    owner = "-"
+    tail = ""
     if match := (REPLY_COMMENT_SEGMENT.search(body) or TIME_ELAPSED_SEGMENT.search(body)):
-        when, elapsed, owner = match[1], match[2], first_owner(match[3])
+        when, elapsed, tail = match[1], match[2], match[3] or ""
     elif status_match := STATUS_OWNER_SEGMENT.search(body):
-        status_note, owner = status_match[1], first_owner(status_match[2])
+        status_note, tail = status_match[1], status_match[2] or ""
+    answer = "-"
+    if answer_match := ANSWER_SEGMENT.search(tail):
+        answer = truncate_text(answer_match[1], CUSTOMER_ANSWER_LIMIT) or "-"
+        tail = tail[:answer_match.start()]
+    elif tail.startswith("答え "):
+        answer = truncate_text(tail.removeprefix("答え "), CUSTOMER_ANSWER_LIMIT) or "-"
+        tail = ""
+    owner = first_owner(tail)
     if when and elapsed:
         request = f"{when}（{elapsed}）"
     elif when:

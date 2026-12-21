@@ -12433,8 +12433,9 @@ class HourlyReadTests(unittest.TestCase):
             path = Path(root)
             backlog, tracker = path / "backlog-watch.stdout", path / "tracker-gaps.json"
             backlog.write_text(
-                f"返信 DEMO-1 インポート | エラー | 2026/12/05 10:00 顧客 comment-1「本文 | 補足」 | 15時間00分 | repo/lane-1 | 答え {long_answer}\n"
+                f"返信 DEMO-1 インポート | エラー | 2026/12/05 10:00 顧客 comment-1「前回のログ: A | 答え を確認」 | 15時間00分 | repo/lane-1 | 答え {long_answer}\n"
                 "担当確認 DEMO-2 担当 | 処理済みで自分が担当 | 2026/12/04 09:00 | 40時間00分 | 担当なし | 答え 2026/12/04 12:00 next「A | B」\n"
+                "返信 DEMO-7 未登録 | 2026/12/05 11:00 顧客 comment-3「A | 答え を確認してください」 | 10時間00分 | repo/lane-7\n"
                 "返信不要 DEMO-5 除外 | 2026/12/03 09:00 顧客 comment-2「完了」 | 60時間00分 | 担当なし\n"
             )
             tracker.write_text(json.dumps({
@@ -12458,30 +12459,34 @@ class HourlyReadTests(unittest.TestCase):
                                                lines.append)
             saved = json.loads((path / "customer-reply-candidates.json").read_text())
             self.assertEqual(saved["pane"], "customer-pane")
-            self.assertEqual(saved["keys"], ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-6"])
+            self.assertEqual(saved["keys"], ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-6", "DEMO-7"])
             rows_by_key = {row["key"]: row for row in saved["rows"]}
             self.assertEqual(rows_by_key["DEMO-1"]["kind"], "返信")
             self.assertEqual(rows_by_key["DEMO-1"]["owner"], "repo/lane-1")
             self.assertLessEqual(len(rows_by_key["DEMO-1"]["answer"]), 60)
+            self.assertEqual(rows_by_key["DEMO-7"]["request"], "2026/12/05 11:00（10時間00分）")
+            self.assertEqual(rows_by_key["DEMO-7"]["owner"], "repo/lane-7")
+            self.assertEqual(rows_by_key["DEMO-7"]["answer"], "-")
             self.assertEqual(rows_by_key["DEMO-2"]["kind"], "担当確認")
             self.assertEqual(rows_by_key["DEMO-2"]["answer"], "2026/12/04 12:00 next「A | B」")
             self.assertEqual(rows_by_key["DEMO-3"]["kind"], "期限")
             self.assertIn("期限超過 2026-12-05", rows_by_key["DEMO-3"]["request"])
             self.assertEqual(rows_by_key["DEMO-6"]["kind"], "担当なし（起票から 12 時間）")
-            self.assertIn("最終報告の『顧客への未返信』に書く課題キー 全 4 件"
-                          "（返信 1・期限 1・担当確認 1・担当なし 1）。"
+            self.assertIn("最終報告の『顧客への未返信』に書く課題キー 全 5 件"
+                          "（返信 2・期限 1・担当確認 1・担当なし 1）。"
                           "担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する",
                           lines[0])
             self.assertEqual([line.split(" | ")[0].strip() for line in lines[1:]],
-                             ["DEMO-1", "DEMO-3", "DEMO-2", "DEMO-6"])
+                             ["DEMO-1", "DEMO-7", "DEMO-3", "DEMO-2", "DEMO-6"])
             shown = list(hourly.saved_lines("customer-reply-candidates", path / "customer-reply-candidates.json"))
             self.assertEqual([(key, section, state) for key, section, state, _, _ in shown], [
                 ("DEMO-1", "返信", "返信"),
+                ("DEMO-7", "返信", "返信"),
                 ("DEMO-3", "期限", "期限"),
                 ("DEMO-2", "担当確認", "担当確認"),
                 ("DEMO-6", "担当なし", "担当なし（起票から 12 時間）"),
             ])
-            self.assertIn("期限超過 2026-12-05", shown[1][4])
+            self.assertIn("期限超過 2026-12-05", shown[2][4])
 
     def test_unowned_open_backlog_gap_stays_across_reads_until_ignored(self) -> None:
         hourly = load_script("hourly_read")
@@ -15375,12 +15380,20 @@ class StopCheckTests(unittest.TestCase):
             self.assertEqual(resumed["decision"], "block")
             self.assertIn("DEMO-1", resumed["reason"])
             # Keys mentioned only in another section (e.g. GitHub) do not pass or record customer-reply-passed.
-            other_section = "## GitHub\n- DEMO-1・DEMO-2 の PR を確認\n\n## 顧客への未返信\nなし"
-            blocked_other = stopcheck.decide({"session_id": "sd", "cwd": "/w/triage",
-                                              "last_assistant_message": other_section}, self.root, orca=orca)
-            self.assertEqual(blocked_other["decision"], "block")
-            self.assertIn("DEMO-1", blocked_other["reason"])
-            self.assertFalse((self.root / "sd" / "customer-reply-passed").exists())
+            for label, other_section in (
+                ("markdown", "## GitHub\n- DEMO-1・DEMO-2 の PR を確認\n\n## 顧客への未返信\nなし"),
+                ("mixed-bold", "## 顧客への未返信\nなし\n\n**GitHub**\n- DEMO-1・DEMO-2"),
+            ):
+                with self.subTest(section=label):
+                    blocked_other = stopcheck.decide({"session_id": f"sd-{label}", "cwd": "/w/triage",
+                                                      "last_assistant_message": other_section}, self.root, orca=orca)
+                    self.assertEqual(blocked_other["decision"], "block")
+                    self.assertIn("DEMO-1", blocked_other["reason"])
+                    self.assertFalse((self.root / f"sd-{label}" / "customer-reply-passed").exists())
+            # Mixed Markdown title + bold customer-reply section passes when all keys are in that section.
+            mixed_ok = "# 定時報告\n\n**顧客への未返信**\n- DEMO-1・DEMO-2\n\n**GitHub**\n- 異常なし"
+            self.assertIsNone(stopcheck.decide({"session_id": "sf", "cwd": "/w/triage",
+                                                "last_assistant_message": mixed_ok}, self.root, orca=orca))
             # Failing cursor_owner lookup must not skip verifying saved candidates.
             with patch.object(stopcheck.hourly_runtime, "cursor_owner",
                               side_effect=subprocess.TimeoutExpired(["orca"], 15)):
