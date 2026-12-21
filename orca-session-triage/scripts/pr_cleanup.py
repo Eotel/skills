@@ -1,3 +1,4 @@
+#!/usr/bin/env -S uv run --no-project --no-config --python >=3.12
 """Recheck finished PR worktrees, then close their tabs and remove them through Orca."""
 
 from __future__ import annotations
@@ -133,10 +134,10 @@ def delivery_lock(row: dict, orca: str) -> Generator[Owner, None, None]:
     environment = row.get("environment")
     target = {key: row[key] for key in ("path", "orca_identity", "scanned_at")}
     with ExitStack() as locks:
-        local = locks.enter_context(hold_delivery([sys.executable, __file__], target, environment, orca))
+        local = locks.enter_context(hold_delivery([sys.executable, __file__, "--serve"], target, environment, orca))
         if environment:
             remote = ("exec " + shlex.join(REMOTE_PYTHON)
-                      + ' "$HOME/.agents/skills/orca-session-triage/scripts/pr_cleanup.py"')
+                      + ' "$HOME/.agents/skills/orca-session-triage/scripts/pr_cleanup.py" --serve')
             command = ssh_command(environment, "zsh -lc " + shlex.quote(remote))
             paired = locks.enter_context(hold_delivery(command, target, None, "orca"))
 
@@ -421,4 +422,7 @@ def serve() -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serve", action="store_true", required=True, help="serve cleanup requests under the delivery lock")
+    parser.parse_args()
     serve()
