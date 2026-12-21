@@ -1234,7 +1234,10 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                         if sources and sources[0].get("how") == inbox_read.HOURLY_CORRECTION:
                             corrected = scan_sessions.parse_time(sources[0].get("ts"))
                             answered = required_at or scan_sessions.parse_time(item.get("answered_at"))
-                            if corrected and answered and (corrected > answered or (corrected == answered and not required_at)):
+                            item_ref = ref if parts else ask_id
+                            if corrected and answered and (corrected > answered or (
+                                corrected == answered and (not required_at or sources[0]["id"] != item_ref)
+                            )):
                                 continue
                         matches, notice = hourly_state.recorded_answer_matches(
                             ask_id, part_num, q_count, expected_answer or "", recorded, is_whole=not parts,
@@ -1325,6 +1328,9 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                         if item not in items_list:
                             items_list.append(item)
                     missing_meta[ref] = (part_note, part_str)
+        if notices is not None:
+            notices.extend(dict.fromkeys(notice for ref, notice in conflicts.items()
+                                         if ref not in missing_meta))
         if not missing:
             return None
         record_failures_doc = read_json(hourly_state.record_failures_path(state_path))
@@ -1346,7 +1352,7 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                 if rec_cmd:
                     recovered_refs.append(ref)
                     recovered_cmds.append(rec_cmd)
-                elif ref in conflicts:
+                elif ref in conflicts and not missing_meta.get(ref, (None, None))[1]:
                     details.append(f"{target or '-'} {conflicts[ref]}。登録済みの回答を確認してください")
                 else:
                     unsent_refs.append(ref)
@@ -1355,8 +1361,24 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                 details.append(f"{target or '-'}（ask {','.join(recovered_refs)}、本文送信済み・記録のみ失敗）: "
                                f"再送せず記録を再試行してください: {cmds}")
             if unsent_refs:
-                command = [str(send_bin), target or "<作業場>", "--file", "<登録済みの回答ファイル>",
-                           "--ask", ",".join(unsent_refs), "--answer-file", "<登録済みの回答ファイル>"]
+                unsent_refs.sort(key=lambda ref: int(ref.partition(":")[2] or 0))
+                numbered = len(inbox_read.questions_of(asks_by_id[ask_id])) > 1
+                lines = []
+                for ref in unsent_refs:
+                    note = missing_meta.get(ref, (None, None))[0]
+                    if not note:
+                        break
+                    lines.append(f"{ref.partition(':')[2]}: {note}" if numbered else note)
+                if len(lines) != len(unsent_refs):
+                    details.append(f"ask {ask_id} の登録済み回答を設問ごとに確認し、訂正してください")
+                    continue
+                try:
+                    path = str(hourly_state.save_delivery_answer(state_path, ask_id, "\n".join(lines)))
+                except OSError as error:
+                    details.append(f"ask {ask_id} の回答ファイルを保存できません: {error}")
+                    continue
+                command = [str(send_bin), target or "<作業場>", "--file", path,
+                           "--ask", ",".join(unsent_refs), "--answer-file", path]
                 if environment:
                     command.extend(["--environment", environment])
                 details.append(f"{target or '-'}（ask {','.join(unsent_refs)}）: {shlex.join(command)}")

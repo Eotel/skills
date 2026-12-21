@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -2090,6 +2091,31 @@ assert writer is not None and writer.wait(timeout=10) == 0
                                        {"id": self.ASK + ":1", "by": "/w/lead", "ts": self.AT}])
         self.assertEqual(self.hook().stdout, "")
 
+    def test_answer_waits_for_in_flight_delivery_before_recording(self) -> None:
+        question = self.ask()
+        answer = self.root / "answer.txt"
+        answer.write_text("待つ")
+        lock = self.root / "inbox.jsonl.auto-proceed" / "answer.lock"
+        lock.parent.mkdir(exist_ok=True)
+        sender = self.root / "send"
+        sender.write_text(f"#!{sys.executable}\nimport fcntl\n"
+                          f"with open({str(lock)!r}) as handle:\n"
+                          "    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)\nprint('sent: ok')\n")
+        sender.chmod(0o755)
+        args = [sys.executable, str(SCRIPTS / "hourly_state.py"), "answered", "--id", question["id"],
+                "--answer-file", str(answer), "--answered-at", self.AT, "--send", str(sender)]
+        with lock.open("a") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            with subprocess.Popen(args, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
+                    self.assertFalse(self.answers.exists())
+                finally:
+                    fcntl.flock(stream, fcntl.LOCK_UN)
+                _, error = proc.communicate(timeout=15)
+                self.assertIn("sent: ok", error)
+
     def test_conflicting_answer_blocks_manual_delivery(self) -> None:
         ask = json.loads(self.inbox.read_text())
         self.write_lines(self.inbox, [{**ask, "questions": [self.question, self.question]}])
@@ -2125,6 +2151,8 @@ assert writer is not None and writer.wait(timeout=10) == 0
         reason = json.loads(self.run_tool("stop_check.py", stdin=json.dumps(hook)).stdout)["reason"]
         self.assertNotIn("--replace-reason-file", reason)
         self.assertIn(f"{self.ASK}:1", reason.split("--ask ")[1])
+        path = Path(shlex.split(reason.split("--file ", 1)[1])[0])
+        self.assertEqual(path.read_text().strip(), "1: 待つ\n2: 通知する")
 
     def test_answered_delivers_lane_ask_and_stop_hook_blocks_until_delivered(self) -> None:
         fake_bin = self.root / "bin"
