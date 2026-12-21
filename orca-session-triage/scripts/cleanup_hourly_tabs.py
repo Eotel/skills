@@ -162,7 +162,6 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
     recorded = [session.transcript for session in sessions.values() if session.transcript]
     live = hourly_runtime.live_panes(terminals)
     runs = [dict(run) for run in runs]
-    schedule = triage_providers.RunSchedule(runs)
     without_pane = [run for run in runs if not run.get("terminalPaneKey")]
     by_pane = {}
     for term in terminals:
@@ -179,7 +178,7 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
             if not term.get("orphaned"):
                 candidates = [run for run in candidates if saved.session_id
                               and (run.get("usage") or {}).get("providerSessionId") == saved.session_id]
-            matches = [run for run in candidates if (transcript := transcript_for(run, Path.home(), recorded, schedule))
+            matches = [run for run in candidates if (transcript := transcript_for(run, Path.home(), recorded))
                        and transcript.resolve() == saved.transcript.resolve()]
         by_pane[pane] = term, matches
     for pane, (_, matches) in by_pane.items():
@@ -223,11 +222,8 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
         yield {**run, "terminalPaneKey": pane}, term
 
 
-def transcript_for(run: dict[str, Any], home: Path, recorded: Iterable[Path] = (),
-                   schedule: triage_providers.RunSchedule | None = None) -> Path | None:
-    session = triage_providers.scheduled_session(run, home, recorded=tuple(recorded),
-                                                 until=schedule.until(run) if schedule else None,
-                                                 claimed=schedule.claimed.copy() if schedule else None)
+def transcript_for(run: dict[str, Any], home: Path, recorded: Iterable[Path] = ()) -> Path | None:
+    session = triage_providers.scheduled_session(run, home, recorded=tuple(recorded))
     return session.path if session else None
 
 
@@ -467,7 +463,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.workspace:
         parser.error("--workspace or ORCA_WORKTREE_ID is required")
     try:
-        runs = hourly_runtime.scheduled_runs(args.orca, args.workspace)
+        history = hourly_runtime.scheduled_runs(args.orca, args.workspace, include_manual=True)
+        runs = [run for run in history if run.get("trigger", "scheduled") == "scheduled"]
+        manual = {run["terminalPaneKey"] for run in history
+                  if run.get("trigger", "scheduled") != "scheduled" and run.get("terminalPaneKey")}
         terminals = hourly_runtime.orca_result(args.orca, "terminal", "list")["terminals"]
         page = worktree_page(args.orca)
         worktrees, terminals = scan_sessions.one_per_path(page["worktrees"], terminals)
@@ -485,9 +484,12 @@ def main(argv: list[str] | None = None) -> int:
 
         sessions = saved_sessions(args.agent_status_file, args.workspace)
         recorded = [session.transcript for session in sessions.values() if session.transcript]
-        schedule = triage_providers.RunSchedule(runs)
+        schedule = triage_providers.RunSchedule(history)
         for run, term in prior_tabs(runs, terminals, row.get("agents") or [], args.workspace, None,
                                     sessions):
+            if hourly_runtime.pane_key(term) in manual:
+                print(f"keep: {term.get('handle')} belongs to a manual run")
+                continue
             if run is None:
                 close_unrecorded(args, term, protected)
                 continue

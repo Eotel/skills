@@ -278,7 +278,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"hourly runs: {error}", file=sys.stderr)
         return 1
     try:
-        records = hourly_runtime.scheduled_runs(args.orca, args.workspace)[:args.limit]
+        history = hourly_runtime.scheduled_runs(args.orca, args.workspace, include_manual=True)
+        records = [row for row in history if row.get("trigger", "scheduled") == "scheduled"][:args.limit]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         print(f"hourly runs: could not read Orca's automation runs: {error}", file=sys.stderr)
         return 1
@@ -298,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     runs = []
     conversations = []
     errors = []
-    schedule = triage_providers.RunSchedule(records)
+    schedule = triage_providers.RunSchedule(history)
     for record in records:
         found, error = None, None
         run = None

@@ -13185,7 +13185,7 @@ class HourlyTabCleanupTests(unittest.TestCase):
                    "mentions": ["⏺ The usage limit is resolved. Should I deploy the fix?", "✻ Baked for 9s · done 9:10",
                                 *composer],
                    "draft": [*notice, "✻ Baked for 0s · done 6:00", "─" * 40, "❯ 次の指示", "─" * 40]}
-        screens["restarted"] = screens["limit"]
+        screens["restarted"] = screens["manual"] = screens["limit"]
         screens["tool-output"] = ["⎿ Quota limit reached", "✻ Baked for 0s · done 5:00", *composer]
         terms = [{"worktreeId": "repo::/w/triage", "tabId": name, "leafId": "leaf", "handle": name,
                   "connected": True, "lastOutputAt": (time.time() - 3600) * 1000}
@@ -13209,7 +13209,8 @@ class HourlyTabCleanupTests(unittest.TestCase):
             raise AssertionError(args)
 
         with tempfile.TemporaryDirectory() as root, \
-                patch.object(cleanup_hourly.hourly_runtime, "scheduled_runs", return_value=[]), \
+                patch.object(cleanup_hourly.hourly_runtime, "scheduled_runs", return_value=[
+                    {"trigger": "manual", "terminalPaneKey": "manual:leaf"}]), \
                 patch.object(cleanup_hourly.hourly_runtime, "orca_result", side_effect=orca), \
                 redirect_stdout(io.StringIO()) as out:
             code = cleanup_hourly.main(["--workspace", "/w/triage", "--agent-status-file", str(self.status),

@@ -95,8 +95,8 @@ def run_label(run: dict[str, Any]) -> str:
     return f"hourly {run_workspace(run)} {at:%Y-%m-%d %H:%M}"
 
 
-def scheduled_runs(orca: str, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:
-    """Scheduled hourly triage runs in [start, end), read a page at a time in Orca's newest-created-first order.
+def automation_history(orca: str, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:
+    """Hourly triage runs including manual starts in [start, end), read a page at a time in Orca's newest-created-first order.
 
     A run is created at or after its scheduled time, so a page created wholly before start ends the search."""
     low, high = epoch_ms(start), epoch_ms(end)
@@ -108,7 +108,7 @@ def scheduled_runs(orca: str, start: datetime, end: datetime) -> Iterator[dict[s
             runs = page.get("runs") or []
             for run in runs:
                 at = run.get("scheduledFor") or run.get("startedAt")
-                if run.get("trigger") == "scheduled" and isinstance(at, (int, float)) and low <= at < high:
+                if isinstance(at, (int, float)) and low <= at < high:
                     yield run
             cursor = page.get("nextCursor")
             oldest = min((run.get("createdAt") or run.get("scheduledFor") or run.get("startedAt") or 0
@@ -196,10 +196,10 @@ def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, ho
     start, end = day_bounds(day)
     sessions = {} if sessions is None else sessions
     result = Day(day.isoformat())
-    runs = list(scheduled_runs(orca, start - LONGEST_RUN, max(end, datetime.now(JST))))
+    runs = list(automation_history(orca, start - LONGEST_RUN, max(end, datetime.now(JST))))
     schedule = triage_providers.RunSchedule(runs, sessions.values())
     for run in runs:
-        if (run.get("scheduledFor") or run["startedAt"]) >= epoch_ms(end):
+        if run.get("trigger", "scheduled") != "scheduled" or (run.get("scheduledFor") or run["startedAt"]) >= epoch_ms(end):
             continue
         status = run.get("status") or ""
         if status == "skipped_precheck":

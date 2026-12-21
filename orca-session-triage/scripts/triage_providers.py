@@ -212,6 +212,8 @@ class RunSchedule:
         self.starts: dict[str, set[float]] = {}
         self.claimed = {session.id for session in cached if isinstance(session, Session)}
         for run in runs:
+            if run.get("status") == "skipped_precheck":
+                continue
             if identifier := (run.get("usage") or {}).get("providerSessionId"):
                 if isinstance(identifier, str):
                     self.claimed.add(identifier)
@@ -222,7 +224,7 @@ class RunSchedule:
         if not isinstance(started := run.get("startedAt"), (int, float)):
             return None
         starts = self.starts.get(run.get("workspaceId", ""), set())
-        return min((at for at in starts if at > started), default=time.time() * 1000)
+        return min((at - 5000 for at in starts if at > started), default=time.time() * 1000)
 
 
 def hourly_prompt_at(provider: Provider, path: Path) -> float | None:
