@@ -136,19 +136,26 @@ re-registration from its author. State that this grants no approval. The author 
 the ask is still open and runs `"$ORCA_BRIEFS_BIN/triage-notify" --kind ask --waits-on 三浦さん --withdraws "$id" --questions "$questions" --file "$body"`
 with the original text and choices. For partially answered asks, replace only the remaining parts by ID.
 To add advice to the current ask, run `python3 ~/ghq/github.com/Eotel/orca-board/orca_board/commitments.py annotate "$id" "$note"`.
-The hourly Claude tab handles formal Backlog reviews even while the lead watch runs.
-Claim the original questions with `scripts/inbox_read.py claim "$id" --by triage-hourly`
-and send the scheduled handoff. In an authorized approval workspace, pass the
-JSON line printed for the pair directly to AskUserQuestion. To retrieve the
-pair again, use the `questions` array from
-`scripts/inbox_read.py questions --id "$id" --by triage-hourly`.
-A board reply cannot authorize a post.
-Never rephrase a backlog-post confirmation (an ask whose `backlog_report` phase is
-`review`), and do not add a `後続` citation to it: backlog-post permits the post
-only for an answer to the question and option exactly as `inbox_read.py questions`
-prints them, read from the transcripts of the worktrees its `approval_worktrees`
-lists. The AskUserQuestion hook refuses a question bound to such an ask whose
-text, option labels or `multiSelect` differ, and names the question to ask.
+For a formal Backlog posting confirmation (`backlog_report` phase `review`),
+collect the posting decision and the separate supplement answer together.
+
+- **Orca Board posting confirmation.** Have the user submit both answers from
+  the confirmation detail screen. For `backlog-post` to accept the
+  `orca-board backlog review` record as approval, the review ID and digest must
+  match the confirmation, both answers must be valid, and the posting decision
+  must be `この内容で投稿を許可`.
+- **Hourly Claude tab.** Use a worktree listed in `approval_worktrees`, even
+  while the lead watch runs. Claim the original questions with
+  `scripts/inbox_read.py claim "$id" --by triage-hourly` and send the scheduled
+  handoff. Pass the JSON line printed for the pair directly to AskUserQuestion.
+  To retrieve the pair again, use the `questions` array from
+  `scripts/inbox_read.py questions --id "$id" --by triage-hourly`.
+  `backlog-post` checks the answers in the authorized worktree's transcript.
+  Keep the question text, option labels, and `multiSelect` exactly as printed
+  and omit any `後続` citation. The AskUserQuestion hook rejects mismatches and
+  names the question to ask. For this tab, follow the paired-question handoff
+  below.
+
 If the Backlog confirmation includes a separate question for additional instructions, use both
 questions in a dedicated Claude Code AskUserQuestion call and relay the two answers with their
 question numbers. The Codex question reader lists these confirmations under
