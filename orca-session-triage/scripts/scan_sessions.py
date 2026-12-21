@@ -782,7 +782,7 @@ API_ENDED = re.compile(r"(?:API Error:|You['’]ve hit your [\w ]+ limit|Login e
                        r"(?:■\s*)?(?:stream disconnected before completion|Codex ran out of room in the model's context))")
 AGY_LIMIT = re.compile(r"^(?:[⎿■⏺•●○✗⚠]\s*)*(?:Quota limit reached|You have exhausted your (?:quota|capacity) "
                        r"on this model|Your organization's prepaid balance is insufficient)\b", re.IGNORECASE)
-USAGE_LIMIT = re.compile(r"hit your [\w ]+ limit|usage limit|" + AGY_LIMIT.pattern, re.IGNORECASE)
+USAGE_LIMIT = re.compile(r"hit your [\w ]+ limit|usage limit", re.IGNORECASE)
 LOGIN_EXPIRED = re.compile(r"Login expired|Please run /login|not logged in|Failed to authenticate", re.IGNORECASE)
 # Without Claude Code's tag (Codex, Orca's copy), the text names an error a retry repeats: a safeguard flag, or a
 # request the API refused (a 4xx other than a rate limit).
@@ -836,7 +836,7 @@ def api_stop_reason(row: dict) -> StopReason | None:
     error, agent, tab, at = found
     source = {"tab": tab} if tab else {}
     tag = (row.get("claude") or {}).get("api_error_kind") if agent == "claude" else None
-    if tag == "rate_limit" or USAGE_LIMIT.search(error):
+    if tag == "rate_limit" or USAGE_LIMIT.search(error) or agent == "antigravity" and AGY_LIMIT.match(error):
         resets = RESETS.search(error)
         stop: StopReason = {"kind": "usage_limit", "action": "wait", "agent": agent, "error": error,
                             "resets": resets[1] if resets else None, **source}
@@ -1119,6 +1119,16 @@ def unwrapped_screen_lines(screen: dict) -> list[str]:
             unwrapped.append(line)
         unwrapped[-1] += " " * row.get("trailingSpaces", 0)
     return unwrapped
+
+
+def agy_limit_notice(lines: list[str]) -> str | None:
+    for line in reversed(lines):
+        line = line.strip()
+        if AGY_LIMIT.match(line):
+            return line
+        if line.startswith(("●", "○", "•", "⏺")) or "esc to cancel" in line.lower():
+            break
+    return None
 
 
 def codex_update_visible(lines: list[str]) -> bool:
@@ -1953,13 +1963,13 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
                 frame = rendered(screens.get((w.get("_environment"), handle)))
                 lines = screen_lines(frame) if frame else str(term.get("preview") or "").splitlines()
                 if term.get("agentIdentity") == "antigravity":
-                    for line in reversed(unwrapped_screen_lines(frame) if frame else lines):
-                        line = line.strip()
-                        if AGY_LIMIT.match(line):
-                            agy_errors.append((line, "antigravity", handle, iso_time(term.get("lastOutputAt"))))
-                            break
-                        if line.startswith(("●", "○", "•", "⏺", "esc to cancel")):
-                            break
+                    notice = agy_limit_notice(unwrapped_screen_lines(frame) if frame else lines)
+                    stopped = term.get("lastOutputAt")
+                    if notice and not any(
+                            a.get("lastAssistantMessage") and a.get("paneKey") != hourly_runtime.pane_key(term)
+                            and (a.get("updatedAt") or a.get("stateStartedAt") or 0) > (stopped or 0)
+                            for a in ordered_agents):
+                        agy_errors.append((notice, "antigravity", handle, iso_time(stopped)))
                 if codex_update_visible(lines):
                     updates.append(handle)
         scanned_at = datetime.fromtimestamp(now, timezone.utc).isoformat()
@@ -3907,11 +3917,13 @@ def screen_targets(worktrees: list[dict], terminals: list[dict], codex_cwds: Col
                     if codex_cwds is not None and not w.get("_environment") and w["path"] in codex_cwds}
     working_codex = {(w.get("_environment"), w.get("worktreeId")) for w in worktrees
                      if any(a.get("agentType") == "codex" and a.get("state") == "working" for a in w.get("agents") or [])}
+    agy_panes = {(w.get("_environment"), w.get("worktreeId"), a["paneKey"]) for w in worktrees
+                 for a in w.get("agents") or [] if a.get("agentType") == "antigravity" and a.get("paneKey")}
     codex_panes = {(w.get("_environment"), w.get("worktreeId"), a["paneKey"]) for w in worktrees
                    for a in w.get("agents") or [] if a.get("agentType") == "codex" and a.get("paneKey")}
     return [t for t in terminals if t.get("handle") and not disconnected_terminal(t) and (
         (key := (t.get("_environment"), t.get("worktreeId"))) in idle or key in bare or key in working_codex
-        or t.get("agentIdentity") == "antigravity"
+        or t.get("agentIdentity") == "antigravity" or (*key, hourly_runtime.pane_key(t)) in agy_panes
         or (key in untracked and (t.get("agentIdentity") or key in rollout_tabs))
         or (key in quiet_codex and (t.get("agentIdentity") == "codex" or (*key, hourly_runtime.pane_key(t)) in codex_panes))
         or (t.get("_environment") and not t.get("agentIdentity") and not t.get("preview")

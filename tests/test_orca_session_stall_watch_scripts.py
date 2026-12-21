@@ -97,7 +97,7 @@ class AntigravityLimitTests(unittest.TestCase):
         lane = row("agy", last_output_at=NOW.isoformat(),
                    stop={"kind": "usage_limit", "agent": "antigravity", "error": "Quota limit reached",
                          "tab": "term_a", "stopped_at": "2026-11-16T10:00:00+09:00"})
-        records = stall.Records(reports_by_worktree={"agy": (report("abc", "info", "2026-11-16T09:00:00+09:00"),)})
+        records = stall.Records(reports_by_worktree={"agy": (report("abc", "info", "2026-11-16T08:00:00+09:00"),)})
         [signal] = stall.judge(lane, None, records, NOW, FakeProbe(), live=False)
         self.assertEqual(signal.signal, "api_error_turn")
         self.assertIn("利用上限", signal.reason)
@@ -530,6 +530,19 @@ class RecoveryTests(unittest.TestCase):
                 [fresh] = stall.refreshed([row("active")], NOW)
 
         self.assertEqual([session["last_assistant"] for session in fresh["codex"]], ["Done."])
+
+    def test_antigravity_limit_is_cleared_if_work_resumes_before_notification(self) -> None:
+        lane = row("agy", environment="remote", stop={"kind": "usage_limit", "agent": "antigravity", "tab": "term_a"},
+                   pane_errors=[("Quota limit reached", "antigravity", "term_a", None)])
+        screens = {("remote", "term_a"): {"source": "screen", "tail": [
+            "Quota limit reached", "Thinking… (3s · esc to cancel)"]}}
+        with patch.multiple(
+            stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+            process_table=lambda: {}, expand_roots=lambda roots: [],
+            worktree_processes=lambda *args: {}, read_screens=lambda *args: screens,
+        ):
+            [fresh] = stall.refreshed([lane], NOW)
+        self.assertIsNone(fresh["stop"])
 
     def test_refresh_checks_the_remote_screen_before_signaling_an_interruption(self) -> None:
         lane = row("cut", environment="remote", stop={"kind": "interrupted", "tab": "term_cut"})

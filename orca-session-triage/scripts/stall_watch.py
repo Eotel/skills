@@ -1110,9 +1110,19 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
 
     interrupted_tabs = [{"handle": stop["tab"], "_environment": row.get("environment")}
                         for row in rows for stop in interruptions(row) if stop.get("tab")]
-    screens = scan.read_screens(os.environ.get("ORCA_CLI_COMMAND", "orca"), interrupted_tabs)
+    quota_tabs = [{"handle": tab, "_environment": row.get("environment")}
+                  for row in rows for _, agent, tab, _ in row.get("pane_errors", ()) if agent == "antigravity"]
+    screens = scan.read_screens(os.environ.get("ORCA_CLI_COMMAND", "orca"), interrupted_tabs + quota_tabs)
     fresh = []
     for row in rows:
+        if row.get("pane_errors"):
+            errors = [item for item in row["pane_errors"] if item[1] != "antigravity" or (
+                (frame := scan.rendered(screens.get((row.get("environment"), item[2]))))
+                and scan.agy_limit_notice(scan.unwrapped_screen_lines(frame)) == item[0])]
+            if errors != row["pane_errors"]:
+                row = row.copy()
+                row["pane_errors"] = errors
+                row["stop"] = scan.stop_reason(row)
         surviving = []
         for stop in interruptions(row):
             screen = scan.rendered(screens.get((row.get("environment"), stop.get("tab"))))
