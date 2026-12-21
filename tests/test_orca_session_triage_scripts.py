@@ -2053,6 +2053,64 @@ class ClassifyTests(unittest.TestCase):
         for path in ("/w/limited", "/w/reworded", "/w/wrapped"):
             self.assertEqual((rows[path]["class"], rows[path]["stop"]["kind"]), ("stalled", "usage_limit"))
 
+    def test_antigravity_limit_identifies_a_working_pane_without_terminal_identity(self) -> None:
+        lane = worktree("/w/agy", "working", "antigravity")
+        lane["agents"][0]["paneKey"] = "a:1"
+        tab = in_pane(terminal("/w/agy", None), "a:1")
+        self.assertEqual(scan.screen_targets([lane], [tab], set()), [tab])
+
+    def test_antigravity_limit_is_past_after_another_agent_finishes(self) -> None:
+        lane = worktree("/w/agy")
+        lane["agents"] = [done_agent("codex", "b:1", "Finished", minutes_ago=5)]
+        tabs = [terminal("/w/agy", "antigravity", "term_a", quiet_minutes=60),
+                in_pane(terminal("/w/agy", "codex", "term_b"), "b:1")]
+        [result] = scan.build_inventory([lane], tabs, self.projects, {}, "要判断", now=NOW, judge=judging({}),
+                                        screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
+        self.assertIsNone(result["stop"])
+
+    def test_antigravity_limit_keeps_first_observation_across_menu_redraws(self) -> None:
+        lane = worktree("/w/agy", "done", "antigravity")
+        tab = terminal("/w/agy", "antigravity", "term_a")
+        history = {}
+        for elapsed in (0, 1200):
+            tab["lastOutputAt"] = (NOW + elapsed) * 1000 if elapsed else None
+            [result] = scan.build_inventory([lane], [tab], self.projects, {}, "要判断", now=NOW + elapsed,
+                                            judge=judging({}), interruption_times=history,
+                                            screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
+            self.assertEqual(scan.parse_time(result["stop"]["stopped_at"]).timestamp(), NOW)
+        lane["agents"] = [{"agentType": "antigravity", "paneKey": "other:1", "state": "working",
+                           "stateStartedAt": (NOW + 500) * 1000}]
+        [result] = scan.build_inventory([lane], [tab], self.projects, {}, "要判断", now=NOW + 1300,
+                                        judge=judging({}), interruption_times=history,
+                                        screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
+        self.assertIsNone(result["stop"])
+
+    def test_antigravity_limit_uses_wrapped_rows_and_its_own_terminal_clock(self) -> None:
+        tab = terminal("/w/agy", "antigravity", "term_a", quiet_minutes=60)
+        frame = {"source": "screen", "tail": ["✗ You have exhausted your quota on this", "model."],
+                 "tailRows": [{"trailingSpaces": 1}, {"wrapped": True}]}
+        [lane] = scan.build_inventory(
+            [worktree("/w/agy", "done", "antigravity")], [tab, terminal("/w/agy", None, "term_b")],
+            self.projects, {}, "要判断", now=NOW, judge=judging({}), screens={(None, "term_a"): frame})
+        self.assertEqual(lane["stop"]["stopped_at"], scan.iso_time(tab["lastOutputAt"]))
+
+    def test_antigravity_limit_only_stops_the_latest_turn(self) -> None:
+        for error in ("Quota limit reached  (Gemini Teams Premium)", "✗ You have exhausted your quota on this model.",
+                      "Your organization's prepaid balance is insufficient."):
+            for resumed in (False, True):
+                with self.subTest(error=error, resumed=resumed):
+                    lines = ["● Ran tests", error, "> Upgrade", "  Switch model", "  Not now"]
+                    if resumed:
+                        lines.append("● Working again")
+                    [lane] = scan.build_inventory(
+                        [worktree("/w/agy", "done", "antigravity")], [terminal("/w/agy", "antigravity", "term_a")],
+                        self.projects, {}, "要判断", now=NOW, judge=judging({}),
+                        screens={(None, "term_a"): {"source": "screen", "tail": lines}})
+                    if resumed:
+                        self.assertIsNone(lane["stop"])
+                    else:
+                        self.assertEqual((lane["class"], lane["stop"]["kind"]), ("stalled", "usage_limit"))
+
     def test_a_past_connection_error_does_not_stall_a_tab_showing_a_new_reply_and_running_line(self) -> None:
         error = "API Error: Your computer went to sleep mid-response. The response above may be incomplete."
         progress = "✽ Transmuting… (14m 25s · ↓ 2.7k tokens · thinking with xhigh effort)"
@@ -12978,6 +13036,7 @@ class HourlyTabCleanupTests(unittest.TestCase):
                                 *composer],
                    "draft": [*notice, "✻ Baked for 0s · done 6:00", "─" * 40, "❯ 次の指示", "─" * 40]}
         screens["restarted"] = screens["limit"]
+        screens["tool-output"] = ["⎿ Quota limit reached", "✻ Baked for 0s · done 5:00", *composer]
         terms = [{"worktreeId": "repo::/w/triage", "tabId": name, "leafId": "leaf", "handle": name,
                   "connected": True, "lastOutputAt": (time.time() - 3600) * 1000}
                  for name in (*screens, "busy")]
