@@ -780,7 +780,9 @@ def cut_off(row: dict) -> str | None:
 API_ENDED = re.compile(r"(?:API Error:|You['’]ve hit your [\w ]+ limit|Login expired|Not logged in|Please run /login|"
                        r"Failed to authenticate|Prompt is too long|"
                        r"(?:■\s*)?(?:stream disconnected before completion|Codex ran out of room in the model's context))")
-USAGE_LIMIT = re.compile(r"hit your [\w ]+ limit|usage limit", re.IGNORECASE)
+AGY_LIMIT = re.compile(r"^(?:[⎿■⏺•●○✗⚠]\s*)*(?:Quota limit reached|You have exhausted your (?:quota|capacity) "
+                       r"on this model|Your organization's prepaid balance is insufficient)\b", re.IGNORECASE)
+USAGE_LIMIT = re.compile(r"hit your [\w ]+ limit|usage limit|" + AGY_LIMIT.pattern, re.IGNORECASE)
 LOGIN_EXPIRED = re.compile(r"Login expired|Please run /login|not logged in|Failed to authenticate", re.IGNORECASE)
 # Without Claude Code's tag (Codex, Orca's copy), the text names an error a retry repeats: a safeguard flag, or a
 # request the API refused (a 4xx other than a rate limit).
@@ -1942,10 +1944,19 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
         if remote and not orca_said(w):
             terms, screen_said = with_screen_agents(terms, screens, w.get("_environment"), approval_tabs)
         updates = []
+        agy_errors = []
         for term in terms:
             if handle := term.get("handle"):
                 frame = rendered(screens.get((w.get("_environment"), handle)))
                 lines = screen_lines(frame) if frame else str(term.get("preview") or "").splitlines()
+                if term.get("agentIdentity") == "antigravity":
+                    for line in reversed(lines):
+                        line = line.strip()
+                        if AGY_LIMIT.match(line):
+                            agy_errors.append((line, "antigravity", handle, iso_time(term.get("lastOutputAt"))))
+                            break
+                        if line.startswith(("●", "○", "•", "⏺", "esc to cancel")):
+                            break
                 if codex_update_visible(lines):
                     updates.append(handle)
         scanned_at = datetime.fromtimestamp(now, timezone.utc).isoformat()
@@ -2030,6 +2041,7 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
                 if (tab := pane_handles.get(agent.get("paneKey")))
                 and API_ENDED.match(error := " ".join(agent["lastAssistantMessage"].split()))
                 and not pane_resumed(agent, tab)]
+        pane_errors.extend(agy_errors)
         row = {
             "path": w["path"], "main": main, "repo": w.get("repo"), "branch": w.get("branch"),
             "host_id": w.get("hostId"), "environment": w.get("_environment"),
@@ -3896,6 +3908,7 @@ def screen_targets(worktrees: list[dict], terminals: list[dict], codex_cwds: Col
                    for a in w.get("agents") or [] if a.get("agentType") == "codex" and a.get("paneKey")}
     return [t for t in terminals if t.get("handle") and not disconnected_terminal(t) and (
         (key := (t.get("_environment"), t.get("worktreeId"))) in idle or key in bare or key in working_codex
+        or t.get("agentIdentity") == "antigravity"
         or (key in untracked and (t.get("agentIdentity") or key in rollout_tabs))
         or (key in quiet_codex and (t.get("agentIdentity") == "codex" or (*key, hourly_runtime.pane_key(t)) in codex_panes))
         or (t.get("_environment") and not t.get("agentIdentity") and not t.get("preview")

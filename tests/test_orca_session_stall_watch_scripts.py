@@ -92,6 +92,15 @@ class FakeProbe:
         return self.reachable
 
 
+class AntigravityLimitTests(unittest.TestCase):
+    def test_antigravity_limit_replaces_an_idle_report(self) -> None:
+        lane = row("agy", stop={"kind": "usage_limit", "agent": "antigravity", "error": "Quota limit reached"})
+        records = stall.Records(reports_by_worktree={"agy": (report("abc", "info", "2026-11-16T09:00:00+09:00"),)})
+        [signal] = stall.judge(lane, None, records, NOW, FakeProbe(), live=False)
+        self.assertEqual(signal.signal, "api_error_turn")
+        self.assertIn("利用上限", signal.reason)
+
+
 class CompletedCodexWorkTests(unittest.TestCase):
     def test_missing_report_shows_merged_pr_and_answered_ask_when_tab_is_absent(self) -> None:
         started, ended = "2026-11-16T10:04:00+09:00", "2026-11-16T10:19:00+09:00"

@@ -2053,6 +2053,23 @@ class ClassifyTests(unittest.TestCase):
         for path in ("/w/limited", "/w/reworded", "/w/wrapped"):
             self.assertEqual((rows[path]["class"], rows[path]["stop"]["kind"]), ("stalled", "usage_limit"))
 
+    def test_antigravity_limit_only_stops_the_latest_turn(self) -> None:
+        for error in ("Quota limit reached  (Gemini Teams Premium)", "✗ You have exhausted your quota on this model.",
+                      "Your organization's prepaid balance is insufficient."):
+            for resumed in (False, True):
+                with self.subTest(error=error, resumed=resumed):
+                    lines = ["● Ran tests", error, "> Upgrade", "  Switch model", "  Not now"]
+                    if resumed:
+                        lines.append("● Working again")
+                    [lane] = scan.build_inventory(
+                        [worktree("/w/agy", "done", "antigravity")], [terminal("/w/agy", "antigravity", "term_a")],
+                        self.projects, {}, "要判断", now=NOW, judge=judging({}),
+                        screens={(None, "term_a"): {"source": "screen", "tail": lines}})
+                    if resumed:
+                        self.assertIsNone(lane["stop"])
+                    else:
+                        self.assertEqual((lane["class"], lane["stop"]["kind"]), ("stalled", "usage_limit"))
+
     def test_a_past_connection_error_does_not_stall_a_tab_showing_a_new_reply_and_running_line(self) -> None:
         error = "API Error: Your computer went to sleep mid-response. The response above may be incomplete."
         progress = "✽ Transmuting… (14m 25s · ↓ 2.7k tokens · thinking with xhigh effort)"

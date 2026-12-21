@@ -30,7 +30,8 @@ Signals:
   wait_resolved        the saved verdict waits on an outside state that now holds: a date that has come, another Mac
                        the scan reaches, a forge `git ls-remote` reaches, or a new external comment on a Backlog
                        issue the lane wrote to
-  api_error_turn       the lane ended in an API error other than a usage limit or has a Codex interruption,
+  api_error_turn       the lane hit an Antigravity quota, another API error excluding other agents' usage limits,
+                       or a Codex interruption,
                        fifteen minutes or more ago
   work_report_missing  a local Codex terminal finished a turn with tracked edits or a commit from that turn,
                        and a completion report or an explicitly requested PR is missing without a documented wait
@@ -642,12 +643,18 @@ def error_signals(row: Mapping, act: Activity, records: Records, now: datetime) 
     if interruptions and stop and stop.get("kind") == "interrupted":
         stop = scan.api_stop_reason(dict(row))
     stops = [*([stop] if stop else []), *interruptions]
-    return [signal for item in stops if item.get("kind") in STOP_KINDS
+    return [signal for item in stops if item.get("kind") in STOP_KINDS or agy_limited(item)
             for signal in stop_signals(row, item, act, records, now)]
+
+
+def agy_limited(stop: Mapping) -> bool:
+    return stop.get("kind") == "usage_limit" and stop.get("agent") == "antigravity"
 
 
 def stop_signals(row: Mapping, stop: Mapping, act: Activity, records: Records, now: datetime) -> list[Signal]:
     interrupted = stop["kind"] == "interrupted"
+    if agy_limited(stop) and (at := parse(row.get("last_output_at"))):
+        act = Activity(at, "agent_state")
     if interrupted:
         at = parse(stop.get("stopped_at"))
         if (not at or scan.codex_moved_since(row, at, stop.get("rollout"))
@@ -656,6 +663,9 @@ def stop_signals(row: Mapping, stop: Mapping, act: Activity, records: Records, n
         act = Activity(at, stop.get("stopped_by", "agent_state"))
     if act.at is None or now - act.at < GRACE:
         return []
+    if agy_limited(stop):
+        return [base_signal(row, act, records, "api_error_turn", f"antigravity@{iso(act.at)}",
+                            f"{short(act.at)} に Antigravity が利用上限で停止しました。{stop['error'][:100]}")]
     then = (f"。{PERSON_STEPS[stop['kind']]}" if stop["kind"] in PERSON_STEPS
             else recovery(row, records, now, STEPS[stop["kind"]]))
     cause = "中断" if interrupted else f"API エラー（{stop['kind']}）"
@@ -753,6 +763,8 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
 
 def idle_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: Records,
                  now: datetime) -> list[Signal]:
+    if agy_limited(row.get("stop") or {}):
+        return []
     reports = lane_reports(row, records)
     if not reports or act.at is None or now - act.at < IDLE_AFTER:
         return []
