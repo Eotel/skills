@@ -385,7 +385,8 @@ def serve() -> None:
     bin_dir = Path(os.environ.get("ORCA_BRIEFS_BIN") or "~/.local/share/eotel-harness/current/bin").expanduser()
     sys.path.insert(0, str(bin_dir))
     importlib.import_module("release_context").configure()
-    os.environ["ORCA_ENVIRONMENT"] = "local"
+    os.environ.pop("ORCA_ENVIRONMENT", None)
+    os.environ.pop("ORCA_PAIRING_CODE", None)
     lane_guard = importlib.import_module("lane_guard")
     record = importlib.import_module("orchestration_record")
     with lane_guard.delivery_lock(path, configuration["lock_environment"]):
