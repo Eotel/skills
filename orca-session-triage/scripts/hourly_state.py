@@ -2425,6 +2425,9 @@ def parse_numbered_answers(text: str, q_count: int) -> dict[int, str] | None:
         matched = re.match(r"^(\d+)\s*[:：]\s*(.+)$", line)
         if matched:
             num = int(matched.group(1))
+            if current is not None and raw_line[0].isspace() and q_count > 0 and num > q_count:
+                parsed[current].append(raw_line)
+                continue
             if num < 1 or (q_count > 0 and num > q_count) or num in parsed:
                 return None
             current = num

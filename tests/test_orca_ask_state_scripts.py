@@ -890,12 +890,13 @@ assert writer is not None and writer.wait(timeout=10) == 0
     def test_whole_answer_yields_only_the_delivered_part(self) -> None:
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
         self.write_lines(self.answers, [{"id": self.ASK, "how": "hourly_state.py answered",
-                                         "note": "1:待つ\n2:確認する", "ts": self.AT,
+                                         "note": "1:待つ\n\n  10: 項目\n2:確認する", "ts": self.AT,
                                          "sender": {"worktree": "/w/other", "session": "other"}}])
         ids = [f"{self.ASK}:1", f"{self.ASK}:2"]
-        self.python(f"import answer_sync; answer_sync.record({ids!r}, '1: 待つ\\n2: 確認する', 'send')")
+        body = "1: 待つ\n\n  10: 項目\n2: 確認する"
+        self.python(f"import answer_sync; answer_sync.record({ids!r}, {body!r}, 'send')")
         receipts = [r for r in map(json.loads, self.answers.read_text().splitlines()) if r["how"] == "send"]
-        self.assertEqual([r["note"] for r in receipts], ["待つ", "確認する"])
+        self.assertEqual([r["note"] for r in receipts], ["待つ\n\n  10: 項目", "確認する"])
 
     def test_numbered_deliveries_leave_other_questions_open_and_complete_a_whole_ask(self) -> None:
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
