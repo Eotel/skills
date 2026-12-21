@@ -34,30 +34,44 @@ class CompletedPrCleanupTests(unittest.TestCase):
 
             def batch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 self.assertEqual(command[-2:], ["paired", "zsh -l -s"])
-                self.assertIn("--pr-head", str(kwargs["input"]))
-                result = {"worktree": path, "ok": not blocked, "checkout": {"head": head, "unpushed": 0},
+                if "--confirm-gone" in str(kwargs["input"]):
+                    return subprocess.CompletedProcess(command, 0, json.dumps({
+                        "worktree": path, "gone": True, "in_orca": False, "on_disk": False
+                    }, indent=2) + "\n", "")
+                self.assertIn("--base" if reopened else "--pr-head", str(kwargs["input"]))
+                result = {"worktree": path, "ok": not blocked,
+                          "checkout": {"head": head, "unpushed": 0, "github": "acme/app"},
                           "blockers": ["1 uncommitted changes"] if blocked else [], "processes": []}
                 return subprocess.CompletedProcess(command, int(blocked), json.dumps(result, indent=2) + "\n", "")
 
-            for blocked, draft in ((True, False), (False, True), (False, False)):
-                with (self.subTest(blocked=blocked, draft=draft),
+            for blocked, draft, reopened, report_only in ((True, False, False, False), (False, True, False, False),
+                                                          (False, False, True, False), (False, False, False, False),
+                                                          (False, False, False, True)):
+                state = {"state": "CLOSED" if reopened else "MERGED", "headRefOid": head}
+                github = [state, {**state, "state": "OPEN"}] if reopened else [state]
+                cleanup_row = {**row, "pr": None, "git": {}} if report_only else row
+                args.done_handle = handle if report_only else None
+                args.done_pr = pr_cleanup.reported_pr("Merged https://github.com/Acme/app/pull/8", "Acme/app")
+                with (self.subTest(blocked=blocked, draft=draft, reopened=reopened, report_only=report_only),
                       patch.object(pr_cleanup.merged_pr_head, "gh_json",
-                                   return_value={"state": "MERGED", "headRefOid": head}),
+                                   side_effect=github),
                       patch.object(pr_cleanup.subprocess, "run", side_effect=batch),
-                      patch.object(close_tabs.hourly_runtime, "worktree_page", return_value={"worktrees": []}),
                       patch.object(host, "agent_changes", return_value=[]),
-                      patch.object(host, "terminals", side_effect=[[{"handle": handle}], []]),
+                      patch.object(host, "terminals", side_effect=[[{"handle": handle}], [], []]),
                       patch.object(host, "run", return_value={"worktree": workspace}) as run,
                       patch.object(close_tabs, "close_one", return_value=(not draft, "term_lane: KEPT -> 未送信の入力" if
                                                                          draft else "term_lane: CLOSED")) as close,
                       redirect_stdout(io.StringIO()) as out):
-                    pr_cleanup.cleanup(row, args, host)
-                if blocked or draft:
+                    pr_cleanup.cleanup(cleanup_row, args, host)
+                if blocked or draft or reopened:
                     self.assertIn("WORKTREE KEPT", out.getvalue())
-                    self.assertEqual(close.call_count, int(draft))
+                    self.assertEqual(close.call_count, int(draft or reopened))
+                    if reopened:
+                        self.assertTrue(close.call_args.kwargs["preview"])
+                        self.assertIn("PR の状態", out.getvalue())
                     self.assertTrue(all(call.args[2] == "show" for call in run.call_args_list))
                 else:
-                    self.assertIn("WORKTREE REMOVED", out.getvalue())
+                    self.assertIn("WORKTREE REMOVED (in_orca=false, on_disk=false)", out.getvalue())
                     self.assertEqual([call.kwargs["preview"] for call in close.call_args_list], [True, False])
                     run.assert_called_with("paired", "worktree", "rm", "--worktree", f"identity:{identity}")
 

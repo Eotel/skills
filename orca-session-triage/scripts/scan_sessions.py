@@ -1001,7 +1001,7 @@ def shell_is_idle(term: dict, now: float, idle_minutes: float, screen: dict | No
     shell without one has been quiet since then.
     """
     last_output = term.get("lastOutputAt")
-    if term.get("_environment") and not term.get("preview") and last_output is None:
+    if term.get("_environment") and last_output is None:
         lines = [line.strip() for line in screen_lines(rendered(screen) or {}) if line.strip()]
         return bool(lines) and lines[-1] in BARE_PROMPTS
     lines = [line.strip() for line in (term.get("preview") or "").splitlines() if line.strip()]
@@ -3889,8 +3889,7 @@ def screen_targets(worktrees: list[dict], terminals: list[dict], codex_cwds: Col
         (key := (t.get("_environment"), t.get("worktreeId"))) in idle or key in bare or key in working_codex
         or (key in untracked and (t.get("agentIdentity") or key in rollout_tabs))
         or (key in quiet_codex and (t.get("agentIdentity") == "codex" or (*key, hourly_runtime.pane_key(t)) in codex_panes))
-        or (t.get("_environment") and not t.get("agentIdentity") and not t.get("preview")
-            and t.get("lastOutputAt") is None))]
+        or (t.get("_environment") and not t.get("agentIdentity") and t.get("lastOutputAt") is None))]
 
 
 def read_screens(orca: str, terms: list[dict]) -> Screens:
@@ -4033,6 +4032,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                        help="close tabs and remove safe worktrees whose PR is merged or closed")
     parser.add_argument("--cleanup-preview", action="store_true", help="check --cleanup-pr without closing anything")
     parser.add_argument("--done-handle", help="with --cleanup-pr --only, require the sender's done tab and a merged PR")
+    parser.add_argument("--done-pr", help="PR URL from the sender's done report when Orca does not link the PR")
     views.add_argument("--close-finished", action="store_true",
                        help="with --from, close the closable tabs of every finished row (the verdict's class, else "
                             "the scan's) through close_tabs.py, which reads each tab again just before closing it, "
@@ -4086,6 +4086,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--cleanup-preview and --done-handle need --cleanup-pr")
     if args.done_handle and not args.only:
         parser.error("--done-handle needs --only")
+    if args.done_pr and not args.done_handle:
+        parser.error("--done-pr needs --done-handle")
     if args.recheck and (not args.from_file or args.row or args.only or args.ps_json or args.terminals_json):
         parser.error("--recheck needs --from without --row, --only, --ps-json or --terminals-json")
     if args.classes and not args.rows:
@@ -5047,10 +5049,11 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     caller = close_tabs.Caller.from_environment()
     projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
     refused = False
+    completed_prs = []
     for row in rows:
         if (row.get("orca_identity") and pr_cleanup.completed_pr(row) and not row.get("main")
                 and not row.get("automation_blocker")):
-            pr_cleanup.cleanup(row, args, host)
+            completed_prs.append(row)
             continue
         closable = close_candidates(row)
         shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and closable
@@ -5082,6 +5085,8 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
                 print(f"{name}: {line}")
             else:
                 print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
+    for row in sorted(completed_prs, key=lambda item: (not item.get("done_cards"), not item.get("environment"))):
+        pr_cleanup.cleanup(row, args, host)
     return 1 if refused else 0
 
 

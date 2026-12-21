@@ -26,6 +26,15 @@ def completed_pr(row: dict) -> bool:
     return (row.get("pr") or {}).get("state") in ("MERGED", "CLOSED")
 
 
+def reported_pr(text: object, repo: object) -> str | None:
+    matches = {(owner.casefold(), number) for owner, number in scan_sessions.PR_URL.findall(str(text or ""))
+               if scan_sessions.SLUG.fullmatch(owner) and (not repo or owner.casefold() == str(repo).casefold())}
+    if len(matches) == 1:
+        owner, number = matches.pop()
+        return f"https://github.com/{owner}/pull/{number}"
+    return None
+
+
 def pending(row: dict, done_handle: str | None) -> str | None:
     if reason := scan_sessions.removal_blocker(row):
         return reason
@@ -66,16 +75,10 @@ def check_host(environment: str) -> str:
     return environment
 
 
-def check_checkout(row: dict, pr: dict, handles: set[str]) -> str:
+def run_check(row: dict, *options: str) -> dict:
     path = row["path"]
-    pr_head = pr["headRefOid"]
-    environment = row.get("environment")
-    check = ["--worktree", path, "--since", row["scanned_at"]]
-    if pr["state"] == "CLOSED":
-        check.extend(("--base", pr_head))
-    else:
-        check.extend(("--pr-head", pr_head))
-    if environment:
+    check = ["--worktree", path, *options]
+    if environment := row.get("environment"):
         command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", check_host(environment), "zsh -l -s"]
         script = ('exec python3 "$HOME/.agents/skills/orca-session-triage/scripts/rm_check.py" '
                   + shlex.join(check) + "\n")
@@ -89,6 +92,13 @@ def check_checkout(row: dict, pr: dict, handles: set[str]) -> str:
     result = json.loads(output.stdout[start:]) if start >= 0 else {}
     if result.get("worktree") != path:
         raise ValueError("rm_check の結果を作業場と照合できない")
+    return result
+
+
+def check_checkout(row: dict, pr: dict, handles: set[str], expected_repo: str | None) -> str:
+    pr_head = pr["headRefOid"]
+    pr_check = "--base" if pr["state"] == "CLOSED" else "--pr-head"
+    result = run_check(row, "--since", row["scanned_at"], "--check-paused-holds", pr_check, pr_head)
     blockers = result.get("blockers")
     processes = result.get("processes")
     if not isinstance(blockers, list) or not isinstance(processes, list):
@@ -101,6 +111,8 @@ def check_checkout(row: dict, pr: dict, handles: set[str]) -> str:
     if result.get("ok") is not True and not live_workers:
         raise ValueError("rm_check が削除を許可していない")
     checkout = result.get("checkout") or {}
+    if expected_repo and str(checkout.get("github") or "").casefold() != expected_repo.casefold():
+        raise ValueError("完了報告の PR と Git の origin が一致しない")
     head = checkout.get("head") or ""
     if not scan_sessions.COMMIT_OID.fullmatch(head):
         raise ValueError("作業場の HEAD を確認できない")
@@ -147,23 +159,42 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         return result
 
     try:
-        if not completed_pr(row):
+        reported = scan_sessions.PR_URL.fullmatch(getattr(args, "done_pr", None) or "") if done_handle else None
+        from_report = not completed_pr(row) and reported is not None
+        if not completed_pr(row) and not from_report:
             raise ValueError("終了した PR を確認できない")
         if reason := pending(row, done_handle):
             raise ValueError(reason)
         if not row.get("orca_identity"):
             raise ValueError("走査に Orca の作業場識別子がない")
         selector = f"identity:{row['orca_identity']}"
-        workspace()
-        repo = row["pr"].get("repository") or scan_sessions.github_of(row)
+        live_workspace = workspace()
+        scanned_pr = row.get("pr") or {}
+        repo = scanned_pr.get("repository") or scan_sessions.github_of(row)
+        if from_report:
+            if repo and reported[1].casefold() != repo.casefold():
+                raise ValueError("完了報告の PR と作業場のリポジトリが一致しない")
+            repo = reported[1]
+            number = reported[2]
+        else:
+            number = str(scanned_pr["number"])
         if not scan_sessions.SLUG.fullmatch(repo):
             raise ValueError("GitHub リポジトリを確認できない")
-        gh_args = ("pr", "view", str(row["pr"]["number"]), "--repo", repo, "--json", "state,headRefOid")
+        gh_args = ("pr", "view", number, "--repo", repo, "--json", "state,headRefOid,headRefName")
         pr = merged_pr_head.gh_json(*gh_args)
         if pr.get("state") not in (("MERGED",) if done_handle else ("MERGED", "CLOSED")):
             raise ValueError("GitHub で PR の終了を確認できない")
         if not scan_sessions.COMMIT_OID.fullmatch(pr.get("headRefOid") or ""):
             raise ValueError("GitHub で PR の head を確認できない")
+        if from_report and live_workspace.get("head") != pr["headRefOid"]:
+            branch = str(live_workspace.get("branch") or "").removeprefix("refs/heads/")
+            if not branch or branch != pr.get("headRefName"):
+                raise ValueError("完了報告の PR と作業場のブランチが一致しない")
+
+        def check_closed_pr() -> None:
+            if pr["state"] == "CLOSED" and merged_pr_head.gh_json(*gh_args) != pr:
+                raise ValueError("GitHub で PR の状態または head が変わった")
+
         live = host.terminals(environment, path)
         handles = {handle for tab in live if isinstance(handle := tab.get("handle"), str) and handle}
         fresh = check_pending()
@@ -181,10 +212,13 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         tab_row = {**fresh, "scanned_at": activity_since.isoformat()}
         if moved := close_tabs.moved_after_scan(tab_row, host, projects, inbox, caller):
             raise ValueError(f"直近のアクティビティ（{moved[-1].what}）")
-        head = check_checkout(row, pr, handles)
+        expected_repo = repo if from_report else None
+        head = check_checkout(row, pr, handles, expected_repo) if handles or preview else None
         for dry_run in (True,) if preview else (True, False):
             for handle in sorted(handles):
                 check_pending()
+                if not dry_run:
+                    check_closed_pr()
                 ok, message = close_tabs.close_one([tab_row], handle, host, projects, inbox, caller,
                                                    args.state_file.expanduser(), unattended=True, preview=dry_run)
                 if not ok:
@@ -194,18 +228,21 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         if preview:
             print(f"{name}: WORKTREE READY", flush=True)
             return
-        if handles and check_checkout(row, pr, set()) != head:
+        if host.terminals(environment, path):
+            raise ValueError("端末が残っている")
+        checked = check_checkout(row, pr, set(), expected_repo)
+        if head is not None and checked != head:
             raise ValueError("走査後に HEAD が変わった")
         check_pending()
-        if pr["state"] == "CLOSED" and merged_pr_head.gh_json(*gh_args) != pr:
-            raise ValueError("GitHub で PR の状態または head が変わった")
-        if workspace().get("head") != head or host.terminals(environment, path):
+        check_closed_pr()
+        if workspace().get("head") != checked or host.terminals(environment, path):
             raise ValueError("HEAD が変わったか端末が残っている")
         host.run(environment, "worktree", "rm", "--worktree", selector)
-        if any(item.get("path") == path for item in close_tabs.hourly_runtime.worktree_page(
-                host.orca, environment=environment, timeout=scan_sessions.ORCA_TIMEOUT)["worktrees"]):
-            raise ValueError("Orca に作業場が残っている")
-        print(f"{name}: WORKTREE REMOVED", flush=True)
+        where = () if environment else ("--orca", host.orca)
+        result = run_check(row, "--confirm-gone", *where)
+        if result.get("gone") is not True or result.get("in_orca") is not False or result.get("on_disk") is not False:
+            raise ValueError(f"削除を確認できない（Orca={result.get('in_orca')}, ディスク={result.get('on_disk')}）")
+        print(f"{name}: WORKTREE REMOVED (in_orca=false, on_disk=false)", flush=True)
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError) as error:
         detail = getattr(error, "stderr", None) or str(error)
         print(f"{name}: WORKTREE KEPT -> {' '.join(str(detail).split())[:600]}", flush=True)

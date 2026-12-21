@@ -221,8 +221,10 @@ def cleanup_reports(reports: SimpleQueue[dict[str, object]], tabs: OrcaTabs, inb
         try:
             environment = tabs.environment(str(machine))
             name = f"{environment}::{repo}/{lane}" if environment else f"{repo}/{lane}"
+            pr = pr_cleanup.reported_pr(item.get("text"), item.get("repo_slug"))
             subprocess.run([sys.executable, str(scan), "--orca", tabs.orca, "--inbox", str(inbox),
-                            "--cleanup-pr", "--only", name, "--done-handle", str(handle)],
+                            "--cleanup-pr", "--only", name, "--done-handle", str(handle),
+                            *(["--done-pr", pr] if pr else [])],
                            stdin=subprocess.DEVNULL, check=True, timeout=600)
         except (OSError, ValueError, LookupError, subprocess.SubprocessError) as error:
             print(f"done cleanup: {repo}/{lane}: {error}", file=sys.stderr, flush=True)

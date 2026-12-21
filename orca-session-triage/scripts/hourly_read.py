@@ -53,6 +53,7 @@ SAVED_RESULTS = {
     "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
 }
 LOAD_TIMEOUT_FACTOR = 2.5
+CLOSE_FINISHED_TIMEOUT_FACTOR = 3
 SUMMARY_BYTES = 20_000
 PREVIEW_ROWS = 10
 PREVIEW_WIDTH = 200
@@ -656,7 +657,11 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         finished = {}
-        for future in as_completed(pool.submit(read_with_retry, task, directory, timeout, loaded) for task in tasks):
+        for future in as_completed(
+                pool.submit(read_with_retry, task, directory,
+                            timeout * CLOSE_FINISHED_TIMEOUT_FACTOR if task.name == "close-finished" else timeout,
+                            loaded)
+                for task in tasks):
             result = future.result()
             print_completion(result, emit, gh_warning)
             finished[result["name"]] = result
@@ -703,7 +708,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"))
     parser.add_argument("--bin-dir", type=Path, default=Path("~/.local/share/eotel-harness/current/bin"),
                         help="installed backlog-watch, asana99_status.py, topic and project-status commands")
-    parser.add_argument("--timeout", type=float, default=600, help="seconds per command (default: %(default)s)")
+    parser.add_argument("--timeout", type=float, default=600,
+                        help="seconds per command (default: %(default)s); close-finished has three times this budget")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scan-prs", type=Path, metavar="SCAN_JSON",
                       help="read stale or unowned PRs referenced by assigned open issues, using these scanned worktrees")

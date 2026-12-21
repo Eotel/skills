@@ -18,7 +18,8 @@ Inspect the result for one worktree with
 `scripts/scan_sessions.py --only REPO/NAME --cleanup-pr --cleanup-preview`.
 For a paired Mac use `ENVIRONMENT::REPO/NAME`. The preview prints
 `WORKTREE READY` or `WORKTREE KEPT -> reason`. The actual cleanup reports
-`WORKTREE REMOVED` once the worktree is absent from Orca.
+`WORKTREE REMOVED` once `rm_check.py --confirm-gone` verifies that the
+worktree is absent from Orca and the disk.
 
 「agent がいなくて、手元の内容が PR と同じ（未 push・未変更が無い）作業場は、PR が Open でも聞かずに消す。」
 The scan marks these rows `open_pr_cleanup: true`, except a row whose Orca

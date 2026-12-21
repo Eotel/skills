@@ -959,7 +959,8 @@ class ClassifyTests(unittest.TestCase):
     def test_another_macs_shells_without_output_close_when_their_screen_ends_at_a_bare_prompt(self) -> None:
         # MBP16 lists 23 of its 24 shell tabs with neither preview nor output time.
         remote: dict = {**worktree("/remote/shells", "working"), "_environment": "macbook-pro-16"}
-        terms = [{**terminal(remote["path"], None, handle), "_environment": "macbook-pro-16", "lastOutputAt": None}
+        terms = [{**terminal(remote["path"], None, handle, preview="stale terminal preview"),
+                  "_environment": "macbook-pro-16", "lastOutputAt": None}
                  for handle in ("idle", "busy")]
         screens = {("macbook-pro-16", "idle"): {"source": "screen", "tail": ["direnv: loading .envrc", "➜", ""]},
                    ("macbook-pro-16", "busy"): {"source": "screen", "tail": ["➜", "Receiving objects: 42%"]}}
@@ -4437,7 +4438,7 @@ class ScanCommandTests(unittest.TestCase):
                   "_environment": "macbook-pro-16"}]
 
         self.assertEqual([term["handle"] for term in scan.screen_targets([waiting, working, remote], terms)],
-                         ["waiting", "remote_shell"])
+                         ["waiting", "remote_shell", "remote_preview"])
 
     def test_row_prints_one_row_with_its_newest_final_message_and_plain_strings(self) -> None:
         saved, checkout = self.saved_scan()
