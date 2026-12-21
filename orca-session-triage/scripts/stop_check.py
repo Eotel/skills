@@ -1230,6 +1230,18 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                         part_num = int(ref.partition(":")[2]) if ":" in ref and ref.partition(":")[2].isdigit() else None
                         part_expected = (hourly_state.extract_part_text(expected_answer, part_num, q_count)
                                          if not parts else expected_answer)
+                        sources = inbox_read.answer_parts(ask_id, (part_num,) if part_num else (), recorded)
+                        if sources and sources[0].get("how") == inbox_read.HOURLY_CORRECTION:
+                            corrected = scan_sessions.parse_time(sources[0].get("ts"))
+                            answered = required_at or scan_sessions.parse_time(item.get("answered_at"))
+                            if corrected and answered and (corrected > answered or (corrected == answered and not required_at)):
+                                continue
+                        matches, notice = hourly_state.recorded_answer_matches(
+                            ask_id, part_num, q_count, expected_answer or "", recorded, is_whole=not parts,
+                        )
+                        if not matches:
+                            for affected in [ref] if parts else target_refs:
+                                conflicts[affected] = notice
                         if not hourly_state.ref_delivered(ask_id, ref, answer_entries,
                                                           after=required_at, answer_at=required_str,
                                                           expected_answer=part_expected, q_count=q_count):
@@ -1239,11 +1251,6 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                             if item not in items_list:
                                 items_list.append(item)
                             missing_meta[ref] = (part_expected, required_str)
-                            matches, notice = hourly_state.recorded_answer_matches(
-                                ask_id, part_num, q_count, expected_answer or "", recorded, is_whole=not parts,
-                            )
-                            if not matches:
-                                conflicts[ref] = notice
         latest_recorded: dict[str, dict[str, Any]] = {}
         for record in answer_entries:
             if record.get("how") in inbox_read.SUBSTANTIVE_ANSWERS and isinstance(record.get("id"), str):
@@ -1275,6 +1282,9 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                     note_reissued(target_ref, replacements)
                     continue
                 part_num = int(target_ref.partition(":")[2]) if ":" in target_ref and target_ref.partition(":")[2].isdigit() else None
+                sources = inbox_read.answer_parts(ask_id, (part_num,) if part_num else (), recorded)
+                if sources and sources[0].get("how") == inbox_read.HOURLY_CORRECTION and sources[0] is not record:
+                    continue
                 part_expected = (hourly_state.extract_part_text(expected_answer, part_num, q_count)
                                  if ref == ask_id else expected_answer)
                 if not hourly_state.ref_delivered(ask_id, target_ref, answer_entries,
@@ -1350,7 +1360,7 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                 if environment:
                     command.extend(["--environment", environment])
                 details.append(f"{target or '-'}（ask {','.join(unsent_refs)}）: {shlex.join(command)}")
-        return ("このセッションで記録した回答に配達の記録がありません: " + " / ".join(details)
+        return ("このセッションで記録した回答に配達の記録がありません: " + " / ".join(dict.fromkeys(details))
                 + "。担当の作業場へ配達または記録復旧してから turn を終了してください。")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None

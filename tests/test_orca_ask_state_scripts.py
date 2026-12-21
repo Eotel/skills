@@ -2091,13 +2091,15 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(self.hook().stdout, "")
 
     def test_conflicting_answer_blocks_manual_delivery(self) -> None:
+        ask = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [{**ask, "questions": [self.question, self.question]}])
         self.write_lines(self.answers, [{
             "id": f"{self.ASK}:1", "ts": self.AT, "how": "hourly_state.py answered", "note": "待つ",
             "sender": {"worktree": "/w/hourly", "session": "hourly-session"},
-        }])
+        }, {"id": f"{self.ASK}:1", "ts": self.AT, "how": "send", "note": "待つ"}])
         question = self.ask()
         answer = self.root / "answer.txt"
-        answer.write_text("公開する", encoding="utf-8")
+        answer.write_text("1: 公開する\n2: 通知する", encoding="utf-8")
         held = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
                              "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/false")
         self.assertIn("一致しないため自動配達を保留", held.stderr)
@@ -2106,6 +2108,23 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertNotIn("--answer-file", reason)
         self.assertIn("待つ", reason)
         self.assertIn("--replace-reason-file", reason)
+
+    def test_retry_uses_part_correction_after_unsent_whole_answer(self) -> None:
+        ask = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [{**ask, "questions": [self.question, self.question]}])
+        answer, why = self.root / "answer.txt", self.root / "reason.txt"
+        why.write_text("訂正", encoding="utf-8")
+        for key, body, flags in [(self.KEY, "1: 公開する\n2: 通知する", []),
+                                 (f"{self.KEY}:1", "待つ", ["--replace-reason-file", str(why)])]:
+            question = self.ask(key=key, covers=[key])
+            answer.write_text(body, encoding="utf-8")
+            failed = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                                   "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/false", *flags)
+            self.assertIn("配達に失敗", failed.stderr)
+        hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        reason = json.loads(self.run_tool("stop_check.py", stdin=json.dumps(hook)).stdout)["reason"]
+        self.assertNotIn("--replace-reason-file", reason)
+        self.assertIn(f"{self.ASK}:1", reason.split("--ask ")[1])
 
     def test_answered_delivers_lane_ask_and_stop_hook_blocks_until_delivered(self) -> None:
         fake_bin = self.root / "bin"
