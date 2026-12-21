@@ -725,8 +725,8 @@ def latest_message(row: dict) -> tuple[str, str] | None:
     return "claude", claude["final_text"]
 
 
-def failure(row: dict) -> tuple[str, str | None, str | None] | None:
-    """(error, agent, handle) of the API failure that ended the last Claude or Codex turn, or None.
+def failure(row: dict) -> tuple[str, str | None, str | None, str | None] | None:
+    """(error, agent, handle, time) of the API failure that ended the last turn, or None.
 
     Claude Code does not resume such a turn, and a monitor it left running keeps
     Orca at working, so only the transcript shows the agent stopped mid-task.
@@ -766,7 +766,7 @@ def failure(row: dict) -> tuple[str, str | None, str | None] | None:
                 continue
         if agent and running and agent not in running and not (tab and approval_tabs):
             continue
-        return error, agent, tab
+        return error, agent, tab, at
     return None
 
 
@@ -833,13 +833,16 @@ def stop_reason(row: dict) -> StopReason | None:
 def api_stop_reason(row: dict) -> StopReason | None:
     if not (found := failure(row)):
         return None
-    error, agent, tab = found
+    error, agent, tab, at = found
     source = {"tab": tab} if tab else {}
     tag = (row.get("claude") or {}).get("api_error_kind") if agent == "claude" else None
     if tag == "rate_limit" or USAGE_LIMIT.search(error):
         resets = RESETS.search(error)
-        return {"kind": "usage_limit", "action": "wait", "agent": agent, "error": error,
-                "resets": resets[1] if resets else None, **source}
+        stop: StopReason = {"kind": "usage_limit", "action": "wait", "agent": agent, "error": error,
+                            "resets": resets[1] if resets else None, **source}
+        if agent == "antigravity" and at:
+            stop["stopped_at"] = at
+        return stop
     if tag == "authentication_failed" or LOGIN_EXPIRED.search(error):
         return {"kind": "login", "action": "human", "agent": agent, "error": error, "resets": None, **source}
     if CONTEXT_LIMIT.search(error):
@@ -1950,7 +1953,7 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
                 frame = rendered(screens.get((w.get("_environment"), handle)))
                 lines = screen_lines(frame) if frame else str(term.get("preview") or "").splitlines()
                 if term.get("agentIdentity") == "antigravity":
-                    for line in reversed(lines):
+                    for line in reversed(unwrapped_screen_lines(frame) if frame else lines):
                         line = line.strip()
                         if AGY_LIMIT.match(line):
                             agy_errors.append((line, "antigravity", handle, iso_time(term.get("lastOutputAt"))))

@@ -653,7 +653,7 @@ def agy_limited(stop: Mapping) -> bool:
 
 def stop_signals(row: Mapping, stop: Mapping, act: Activity, records: Records, now: datetime) -> list[Signal]:
     interrupted = stop["kind"] == "interrupted"
-    if agy_limited(stop) and (at := parse(row.get("last_output_at"))):
+    if agy_limited(stop) and (at := parse(stop.get("stopped_at"))):
         act = Activity(at, "agent_state")
     if interrupted:
         at = parse(stop.get("stopped_at"))
@@ -664,7 +664,7 @@ def stop_signals(row: Mapping, stop: Mapping, act: Activity, records: Records, n
     if act.at is None or now - act.at < GRACE:
         return []
     if agy_limited(stop):
-        return [base_signal(row, act, records, "api_error_turn", f"antigravity@{iso(act.at)}",
+        return [base_signal(row, act, records, "api_error_turn", f"antigravity:{stop.get('tab')}@{iso(act.at)}",
                             f"{short(act.at)} に Antigravity が利用上限で停止しました。{stop['error'][:100]}")]
     then = (f"。{PERSON_STEPS[stop['kind']]}" if stop["kind"] in PERSON_STEPS
             else recovery(row, records, now, STEPS[stop["kind"]]))

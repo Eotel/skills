@@ -2053,6 +2053,15 @@ class ClassifyTests(unittest.TestCase):
         for path in ("/w/limited", "/w/reworded", "/w/wrapped"):
             self.assertEqual((rows[path]["class"], rows[path]["stop"]["kind"]), ("stalled", "usage_limit"))
 
+    def test_antigravity_limit_uses_wrapped_rows_and_its_own_terminal_clock(self) -> None:
+        tab = terminal("/w/agy", "antigravity", "term_a", quiet_minutes=60)
+        frame = {"source": "screen", "tail": ["✗ You have exhausted your quota on this", "model."],
+                 "tailRows": [{"trailingSpaces": 1}, {"wrapped": True}]}
+        [lane] = scan.build_inventory(
+            [worktree("/w/agy", "done", "antigravity")], [tab, terminal("/w/agy", None, "term_b")],
+            self.projects, {}, "要判断", now=NOW, judge=judging({}), screens={(None, "term_a"): frame})
+        self.assertEqual(lane["stop"]["stopped_at"], scan.iso_time(tab["lastOutputAt"]))
+
     def test_antigravity_limit_only_stops_the_latest_turn(self) -> None:
         for error in ("Quota limit reached  (Gemini Teams Premium)", "✗ You have exhausted your quota on this model.",
                       "Your organization's prepaid balance is insufficient."):
