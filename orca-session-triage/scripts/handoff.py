@@ -864,14 +864,9 @@ def session_signature() -> str | None:
     return f"{name}（{started:%H:%M} の定時）"
 
 
-def lead_changes(args: argparse.Namespace, since: datetime | None) -> list[str]:
-    if not args.lead_worktree or since is None:
+def format_lead_changes(state: dict[str, object], since: datetime | None) -> list[str]:
+    if since is None:
         return []
-    try:
-        state = lead_details(args.claude_projects.expanduser(), args.lead_worktree, args.orca,
-                             args.handoffs_dir.expanduser(), state=hourly_state.read(args.state_file.expanduser()))
-    except (OSError, ValueError, LookupError, subprocess.SubprocessError) as error:
-        return [f"指揮の今を再確認できません: {(getattr(error, 'stderr', None) or str(error)).strip()}"]
     changes = []
     for answer in cast(list[dict], state["answered"]):
         if (at := scan_sessions.parse_time(answer["answered_at"])) and at >= since:
@@ -886,6 +881,95 @@ def lead_changes(args: argparse.Namespace, since: datetime | None) -> list[str]:
         if (at := scan_sessions.parse_time(agent["state_started_at"])) and at >= since:
             changes.append((at, f"{agent['state_started_at']} 指揮の {agent['type']} が {agent['state']} に移行"))
     return [line for _, line in sorted(set(changes))]
+
+
+def lead_changes(args: argparse.Namespace, since: datetime | None,
+                 *, state: dict[str, object] | None = None) -> list[str]:
+    if not args.lead_worktree or since is None:
+        return []
+    if state is None:
+        try:
+            state = lead_details(args.claude_projects.expanduser(), args.lead_worktree, args.orca,
+                                 args.handoffs_dir.expanduser(), state=hourly_state.read(args.state_file.expanduser()))
+        except (OSError, ValueError, LookupError, subprocess.SubprocessError) as error:
+            return [f"指揮の今を再確認できません: {(getattr(error, 'stderr', None) or str(error)).strip()}"]
+    return format_lead_changes(state, since)
+
+
+def lead_stopped_reasons(state: dict[str, object]) -> list[str]:
+    reasons: list[str] = []
+    if api_error := state.get("api_error"):
+        reasons.append(f"api_error={excerpt(api_error)}")
+    unanswered = sum(
+        1 for call in cast(list[dict], state.get("pending_questions") or [])
+        if isinstance(call, dict)
+        for question in (call.get("questions") or [call])
+        if isinstance(question, dict) and not question.get("answered_elsewhere")
+    )
+    if unanswered:
+        reasons.append(f"未回答の質問={unanswered}件")
+    queued = sum(
+        1 for item in cast(list[dict], state.get("queued_input") or [])
+        if isinstance(item, dict) and not item.get("handled_at")
+    )
+    if queued:
+        reasons.append(f"queued_input={queued}件")
+    return reasons
+
+
+def lead_resumed_seen(seen: list[str], now_final_at: str, now_at: datetime) -> bool:
+    prefix = "lead-resumed:"
+    hm = f"{now_at.astimezone(scan_sessions.JST):%H:%M}"
+    for wanted in seen:
+        if not wanted.startswith(prefix):
+            continue
+        value = wanted.removeprefix(prefix)
+        if value in (now_final_at, hm):
+            return True
+        if (parsed := scan_sessions.parse_time(value)) is not None and parsed == now_at:
+            return True
+    return False
+
+
+def lead_resumed_blocker(args: argparse.Namespace, read_dir: Path | None,
+                         cutoff: datetime | None) -> tuple[list[str], dict[str, object] | None, bool]:
+    if read_dir is None or not args.lead_worktree:
+        return [], None, False
+    path = read_dir / "lead-state.json"
+    if not path.is_file():
+        return [], None, False
+    try:
+        scan_lead = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], None, False
+    if not isinstance(scan_lead, dict):
+        return [], None, False
+    reasons = lead_stopped_reasons(scan_lead)
+    if not reasons:
+        return [], None, False
+    try:
+        current = lead_details(args.claude_projects.expanduser(), args.lead_worktree, args.orca,
+                               args.handoffs_dir.expanduser(), state=hourly_state.read(args.state_file.expanduser()))
+    except (OSError, ValueError, LookupError, subprocess.SubprocessError) as error:
+        print(f"handoff: 指揮の今を再確認できません: {(getattr(error, 'stderr', None) or str(error)).strip()}",
+              file=sys.stderr)
+        return [], None, False
+    now_final = cast(dict, current.get("final") or {})
+    scan_final = cast(dict, scan_lead.get("final") or {})
+    now_at = scan_sessions.parse_time(now_final.get("at"))
+    scan_at = scan_sessions.parse_time(scan_final.get("at"))
+    if now_at is None or (scan_at is not None and now_at <= scan_at):
+        return [], current, False
+    now_final_at = str(now_final["at"])
+    if lead_resumed_seen(args.seen, now_final_at, now_at):
+        return [], current, False
+    scan_last = f"{scan_at.astimezone(scan_sessions.JST):%H:%M}" if scan_at is not None else "なし"
+    now_hm = f"{now_at.astimezone(scan_sessions.JST):%H:%M}"
+    line = (f"走査の後に指揮が発言しました（走査時: {'、'.join(reasons)}、最後の発言 {scan_last}／"
+            f"今: 最後の発言 {now_hm}「{excerpt(now_final.get('text'))}」）。本文の指揮の状態を直してください")
+    token = f"lead-resumed:{now_final_at}"
+    changes = format_lead_changes(current, cutoff or scan_at)
+    return [line, f"--seen {shlex.quote(token)}", *changes], current, True
 
 
 def record_handoff_keys(path: Path, entries: tuple[lead_decisions.HandOff, ...]) -> None:
@@ -929,6 +1013,8 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     body = args.body_file.read_text(encoding="utf-8").strip()
     if not body:
         raise ValueError(f"empty handoff: {args.body_file}")
+    saved = saved_read(args.reads_dir.expanduser(), inbox)
+    read_dir = saved[0] if saved is not None else None
     since = args.since if args.since is not None else saved_read_offset(args.reads_dir.expanduser(), inbox)
     before, after, end = inbox_around(inbox, since)
     blockers = []
@@ -952,6 +1038,8 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
                                  args.lead_worktree, cutoff, body, keys))
     if own := [reason.line for reason in found if reason.own]:
         print("handoff: this run's deliveries need no --seen:", *own, sep="\n", file=sys.stderr)
+    resumed_lines, current_lead, resumed_has_changes = ([], None, False) if args.force else lead_resumed_blocker(
+        args, read_dir, cutoff)
     if not args.force and (left := unseen(found, args.seen)):
         blockers.extend(["after --since, another tab reported, an ask was answered, a removal target reported, "
                          "or the lead handed work to a named worktree. Read each event in full, update the body, "
@@ -959,7 +1047,9 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
                          *(reason.line for reason in left),
                          " ".join(f"--seen {shlex.quote(reason_id)}" for reason_id in
                                   dict.fromkeys(reason.id for reason in left)),
-                         *lead_changes(args, cutoff)])
+                         *([] if resumed_has_changes else lead_changes(args, cutoff, state=current_lead))])
+    if resumed_lines:
+        blockers.extend(resumed_lines)
     if blockers:
         print("handoff: 未送信", *blockers, sep="\n", file=sys.stderr)
         return 1
@@ -1011,7 +1101,7 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     return 0
 
 
-def saved_read_offset(reads: Path, inbox: Path) -> int:
+def saved_read(reads: Path, inbox: Path) -> tuple[Path, int] | None:
     pane = os.environ.get("ORCA_PANE_KEY")
     if pane:
         source = str(inbox.resolve())
@@ -1024,7 +1114,14 @@ def saved_read_offset(reads: Path, inbox: Path) -> int:
                 continue
             if (isinstance(data, dict) and data.get("pane") == pane and data.get("inbox") == source
                     and type(data.get("next_offset")) is int):
-                return data["next_offset"]
+                return path.parent, data["next_offset"]
+    return None
+
+
+def saved_read_offset(reads: Path, inbox: Path) -> int:
+    found = saved_read(reads, inbox)
+    if found is not None:
+        return found[1]
     raise ValueError("no saved NEXT_OFFSET for this pane and inbox; pass --since with the initial read's NEXT_OFFSET")
 
 

@@ -1556,6 +1556,47 @@ def inherit_lead_watch(cursor: Path, seed: Path, reminded: set[str], announced: 
     return confirmed_through
 
 
+def live_ppid(pid: int) -> int | None:
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def format_watch_lock_error(cursor: Path, raw: str) -> str:
+    fallback = f"another watch reads {cursor}: stop it before starting this one"
+    if not raw:
+        return fallback
+    try:
+        info = json.loads(raw)
+    except ValueError:
+        return fallback
+    if not isinstance(info, dict) or not isinstance(pid := info.get("pid"), int) or isinstance(pid, bool):
+        return fallback
+    ppid = live_ppid(pid)
+    if ppid is None and isinstance(info.get("ppid"), int) and not isinstance(info.get("ppid"), bool):
+        ppid = info["ppid"]
+    details: list[str] = []
+    if ppid == 1:
+        details.append("親 PID 1＝起動元の shell が終了した孤立プロセス")
+    elif ppid is not None:
+        details.append(f"親 PID {ppid}")
+    if started := info.get("started_at"):
+        try:
+            started_label = datetime.fromisoformat(str(started)).astimezone().strftime("%H:%M:%S")
+        except ValueError:
+            started_label = str(started)
+        details.append(f"{started_label} 開始")
+    if handle := info.get("handle"):
+        details.append(f"端末 {handle}")
+    meta = f"（{'、'.join(details)}）" if details else ""
+    return (f"another watch reads {cursor}: PID {pid}{meta}。"
+            f"kill {pid} で止めてから起動してください"
+            "（命令行は inbox_read.py watch なので pkill -f 'inbox watch' は一致しません）")
+
+
 def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, seed: Path | None = None,
           acknowledge: bool = False) -> None:
     """Print each new ask, board answer and done, and each info this tab waits on, whatever its source, then each ask unanswered
@@ -1569,11 +1610,22 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
     if acknowledge and seed is None:
         raise ValueError("--acknowledge requires the lead watch cursor and an Orca terminal")
     # The tab starts the watch again each time it ends; a second one would print every line twice.
-    with cursor.with_name(cursor.name + ".lock").open("a") as lock:
+    with cursor.with_name(cursor.name + ".lock").open("a+", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError(f"another watch reads {cursor}: stop it before starting this one") from None
+            lock.seek(0)
+            raise ValueError(format_watch_lock_error(cursor, lock.read().strip())) from None
+        lock_info = {
+            "pid": os.getpid(),
+            "ppid": os.getppid(),
+            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "handle": os.environ.get("ORCA_TERMINAL_HANDLE") or "",
+        }
+        lock.seek(0)
+        lock.truncate()
+        lock.write(json.dumps(lock_info, ensure_ascii=False))
+        lock.flush()
         if acknowledge:
             state_file = watch_state(cursor)
             state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
@@ -1593,6 +1645,8 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
         urgent = False
         batch_started = 0.0
         while True:
+            if options.exit_on_event and os.getppid() == 1:
+                return
             data = bytes_after(inbox, position)
             complete = complete_end(data)
             tagged = new_lines(inbox, position, data[:complete], me,

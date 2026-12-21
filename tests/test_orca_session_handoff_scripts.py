@@ -715,5 +715,48 @@ class HandoffTests(unittest.TestCase):
                     self.assertTrue(first.startswith("inbox watch: 停止中"), first)
 
 
+    def test_send_refuses_when_stopped_lead_spoke_after_scan_until_seen(self) -> None:
+        self.inbox.write_text("")
+        reads = self.root / "reads" / "20261221T010000Z-run"
+        reads.mkdir(parents=True)
+        (reads / "inbox.json").write_text(json.dumps({"pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": 0}))
+        (reads / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": "Login expired",
+            "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
+            "pending_questions": [],
+            "queued_input": [],
+        }, ensure_ascii=False))
+        lead = self.projects / "-w-triage-lead" / "s.jsonl"
+        lead.parent.mkdir(parents=True)
+        lead.write_text(json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-12-20T04:08:00Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "再開して作業を続けます"}]},
+        }, ensure_ascii=False) + "\n")
+        start = int(datetime.fromisoformat("2026-12-20T13:08:00+09:00").timestamp() * 1000)
+        orca = self.root / "orca"
+        records = {"worktrees": [{"path": "/w/triage-lead", "worktreeId": "lead",
+                                  "agents": [{"agentType": "claude", "state": "done", "stateStartedAt": start}]}],
+                   "terminals": [], "automations": []}
+        orca.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({records!r}))\n")
+        orca.chmod(0o755)
+        common = ("--reads-dir", str(self.root / "reads"), "--lead-worktree", "/w/triage-lead", "--orca", str(orca))
+        env = {"ORCA_PANE_KEY": "tab:leaf"}
+
+        refused = self.run_tool(*common, env=env)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("走査の後に指揮が発言しました", refused.stderr)
+        self.assertIn("api_error=Login expired", refused.stderr)
+        self.assertIn("13:08「再開して作業を続けます」", refused.stderr)
+        self.assertIn("指揮の claude が done に移行", refused.stderr)
+        self.assertIn("--seen lead-resumed:2026-12-20T13:08:00+09:00", refused.stderr)
+        self.assertFalse(self.sent.exists())
+
+        accepted = self.run_tool(*common, "--seen", "lead-resumed:2026-12-20T13:08:00+09:00", env=env)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue(self.sent.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
