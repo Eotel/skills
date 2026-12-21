@@ -239,6 +239,7 @@ class RunSchedule:
                         saved[workspace] = agent_sessions(Path(path))
                     if session := saved.get(workspace, {}).get(pane):
                         self.manual_ids.add(session.id)
+                        continue
                 if isinstance(identifier, str) and identifier:
                     continue
             if isinstance(started := run.get("startedAt"), (int, float)):
