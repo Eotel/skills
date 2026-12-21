@@ -99,6 +99,9 @@ BACKLOG_COMMENT_ID = re.compile(r"(?:#|\b)comment-(\d+)\b")
 BACKLOG_URL_RE = re.compile(r"https?://[^\s<>()（）「」、。`]+/view/[A-Z][A-Z0-9_]*-\d+(?:#comment-\d+)?")
 BACKLOG_TIME_RE = re.compile(r"\b(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})\b")
 BACKLOG_ELAPSED_PART = re.compile(r"^(?:\d+時間)?\d+分$")
+BACKLOG_METADATA_RE = re.compile(
+    r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2}) [^|]*?\bcomment-(\d+)「.*」 \| (?:\d+時間)?\d+分 \| (.+)$"
+)
 BACKLOG_NON_OWNER = ("報告 ", "PR ", "issue ", "答え ", "担当へ未送達", "担当へ送達", "話題を取れなかった", "担当なし")
 BACKLOG_DELIVERIES_LOG = "backlog-deliveries.jsonl"
 
@@ -118,6 +121,7 @@ class LanePresence:
     environment: str | None
     has_agent_tab: bool | None
     terminal_handles: frozenset[str] = frozenset()
+    worktree_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1021,8 +1025,10 @@ def lead_resumed_blocker(args: argparse.Namespace, read_dir: Path | None,
 
 
 def parse_backlog_owner(line: str) -> str:
-    unquoted = re.sub(r"「[^」]*」", "「」", line)
-    cleaned = unquoted.strip().lstrip("-*").strip().strip("`")
+    cleaned = line.strip().lstrip("-*").strip().strip("`")
+    if meta := BACKLOG_METADATA_RE.search(cleaned):
+        candidate = meta[3].split(" | ", 1)[0].strip()
+        return candidate if candidate and not candidate.startswith(BACKLOG_NON_OWNER) else ""
     parts = [part.strip() for part in cleaned.split("|")]
     for index, part in enumerate(parts[1:], start=1):
         if BACKLOG_ELAPSED_PART.fullmatch(part) and index + 1 < len(parts):
@@ -1039,6 +1045,7 @@ def parse_backlog_owner(line: str) -> str:
 
 def parse_backlog_undelivered(body: str) -> list[tuple[int, BacklogReplyTarget]]:
     found: list[tuple[int, BacklogReplyTarget]] = []
+    space = os.environ.get("BACKLOG_SPACE") or BACKLOG_SPACE
     for index, line in enumerate(body.splitlines()):
         if BACKLOG_UNDELIVERED not in line:
             continue
@@ -1046,24 +1053,23 @@ def parse_backlog_undelivered(body: str) -> list[tuple[int, BacklogReplyTarget]]
         if not match:
             continue
         key = match[1]
-        owner = parse_backlog_owner(line)
+        cleaned = line.strip().lstrip("-*").strip().strip("`")
+        if meta := BACKLOG_METADATA_RE.search(cleaned):
+            comment_time, comment_id = meta[1], meta[2]
+            owner = meta[3].split(" | ", 1)[0].strip()
+            if not owner or owner.startswith(BACKLOG_NON_OWNER):
+                continue
+            url = f"https://{space}/view/{key}#comment-{comment_id}"
+            found.append((index, BacklogReplyTarget(key, comment_id, comment_time, url, owner)))
+            continue
+        owner = parse_backlog_owner(cleaned)
         if not owner:
             continue
-        unquoted = re.sub(r"「[^」]*」", "「」", line)
-        comment_match = BACKLOG_COMMENT_ID.search(unquoted)
+        after_summary = cleaned.partition("|")[2]
+        comment_match = BACKLOG_COMMENT_ID.search(after_summary)
         comment_id = comment_match[1] if comment_match else None
-        key_url_re = re.compile(
-            rf"https?://[^\s<>()（）「」、。`]+/view/{re.escape(key)}(?:#comment-(\d+))?"
-        )
-        url_match = key_url_re.search(unquoted)
-        space = os.environ.get("BACKLOG_SPACE") or BACKLOG_SPACE
-        if url_match and (comment_id is None or url_match[1] == comment_id):
-            url = url_match[0]
-        elif comment_id:
-            url = f"https://{space}/view/{key}#comment-{comment_id}"
-        else:
-            url = f"https://{space}/view/{key}"
-        time_match = BACKLOG_TIME_RE.search(unquoted)
+        url = f"https://{space}/view/{key}#comment-{comment_id}" if comment_id else f"https://{space}/view/{key}"
+        time_match = BACKLOG_TIME_RE.search(after_summary)
         comment_time = time_match[1] if time_match else "-"
         found.append((index, BacklogReplyTarget(key, comment_id, comment_time, url, owner)))
     return found
@@ -1131,16 +1137,19 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         if scan_match is not None:
             return LanePresence(str(scan_match.get("path") or owner), environment,
-                                worktree_has_tab(scan_match, []), worktree_terminal_handles(scan_match, []))
+                                worktree_has_tab(scan_match, []), worktree_terminal_handles(scan_match, []),
+                                str(scan_match.get("worktreeId") or "") or None)
         target = owner.partition("::")[2] if "::" in owner else owner
         return LanePresence(target, environment, None)
     live_match = next((row for row in worktrees if worktree_matches(row, owner, default_env=environment)), None)
     if live_match is not None:
         return LanePresence(str(live_match.get("path") or owner), environment,
-                            worktree_has_tab(live_match, terminals), worktree_terminal_handles(live_match, terminals))
+                            worktree_has_tab(live_match, terminals), worktree_terminal_handles(live_match, terminals),
+                            str(live_match.get("worktreeId") or "") or None)
     if scan_match is not None:
         return LanePresence(str(scan_match.get("path") or owner), environment, False,
-                            worktree_terminal_handles(scan_match, []))
+                            worktree_terminal_handles(scan_match, []),
+                            str(scan_match.get("worktreeId") or "") or None)
     target = owner.partition("::")[2] if "::" in owner else owner
     return LanePresence(target, environment, False)
 
@@ -1149,7 +1158,47 @@ def destination_key(target: str, environment: str | None) -> str:
     return f"{environment}::{target}" if environment else target
 
 
-def prior_backlog_delivery(handoffs_dir: Path, board: list[dict], target: BacklogReplyTarget,
+def event_matches_presence(presence: LanePresence, worktree_value: str, repo_value: str,
+                           worktree_id_value: str) -> bool:
+    if presence.worktree_id and worktree_id_value and worktree_id_value == presence.worktree_id:
+        return True
+    if not worktree_value:
+        return False
+    if worktree_value == presence.target:
+        return True
+    loc = Path(presence.target)
+    if repo_value:
+        return loc.name == Path(worktree_value).name and loc.parent.name == repo_value
+    return False
+
+
+def known_handles_for_presence(presence: LanePresence, entries: list[dict], board: list[dict]) -> frozenset[str]:
+    handles = set(presence.terminal_handles)
+    for event in board:
+        if (event.get("environment") or None) != presence.environment:
+            continue
+        wt = str(event.get("worktree") or event.get("workspace") or event.get("path") or "")
+        repo = str(event.get("repo") or "")
+        wt_id = str(event.get("worktreeId") or event.get("worktree_id") or "")
+        if event.get("type") == "start" and event.get("to") and event_matches_presence(presence, wt, repo, wt_id):
+            handles.add(str(event["to"]))
+        sender_handle = str(event.get("from") or "")
+        if sender_handle.startswith("term_") and event_matches_presence(presence, wt, repo, wt_id):
+            handles.add(sender_handle)
+    for item in entries:
+        handle = str(item.get("handle") or "")
+        if not handle.startswith("term_"):
+            continue
+        if hourly_state.host_environment(item.get("host")) != presence.environment:
+            continue
+        wt = str(item.get("worktree") or "")
+        repo = str(item.get("repo") or "")
+        if event_matches_presence(presence, wt, repo, ""):
+            handles.add(handle)
+    return frozenset(handles)
+
+
+def prior_backlog_delivery(handoffs_dir: Path, board: list[dict], entries: list[dict], target: BacklogReplyTarget,
                            presence: LanePresence) -> tuple[str, bool] | None:
     dest = destination_key(presence.target, presence.environment)
     log_path = handoffs_dir / BACKLOG_DELIVERIES_LOG
@@ -1165,13 +1214,15 @@ def prior_backlog_delivery(handoffs_dir: Path, board: list[dict], target: Backlo
                 recorded_dest = item.get("destination") or destination_key(
                     str(item.get("target") or ""), item.get("environment") or None
                 )
-                if recorded_dest == dest:
+                same_id = (presence.worktree_id and item.get("worktree_id") == presence.worktree_id
+                           and (item.get("environment") or None) == presence.environment)
+                if recorded_dest == dest or same_id:
                     at = scan_sessions.parse_time(item.get("delivered_at"))
                     if at is not None:
                         return f"{at.astimezone(scan_sessions.JST):%H:%M}", bool(item.get("limited"))
         except (OSError, ValueError):
             pass
-    valid_targets = {presence.target, dest, *presence.terminal_handles}
+    valid_targets = {presence.target, dest, *known_handles_for_presence(presence, entries, board)}
     for event in reversed(board):
         if event.get("type") != "send" or event.get("source") != "send":
             continue
@@ -1180,7 +1231,9 @@ def prior_backlog_delivery(handoffs_dir: Path, board: list[dict], target: Backlo
         event_env = event.get("environment") or None
         if event_env != presence.environment:
             continue
-        if str(event.get("to") or "") in valid_targets:
+        event_wt_id = str(event.get("worktreeId") or event.get("worktree_id") or "")
+        if (str(event.get("to") or "") in valid_targets
+                or (presence.worktree_id and event_wt_id == presence.worktree_id)):
             at = scan_sessions.parse_time(event.get("ts"))
             if at is not None:
                 return f"{at.astimezone(scan_sessions.JST):%H:%M}", False
@@ -1198,6 +1251,7 @@ def record_backlog_delivery(handoffs_dir: Path, target: BacklogReplyTarget, pres
         "worktree": Path(presence.target).name,
         "target": presence.target,
         "environment": presence.environment,
+        "worktree_id": presence.worktree_id,
         "destination": destination_key(presence.target, presence.environment),
         "delivered_at": delivered_at.astimezone(scan_sessions.JST).isoformat(timespec="seconds"),
         "kind": "send",
@@ -1243,7 +1297,7 @@ def deliver_backlog_comments(body: str, args: argparse.Namespace, read_dir: Path
         delivered_mark: str | None = None
         with lock_path.open("a+") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
-            if prior := prior_backlog_delivery(handoffs_dir, board, item, presence):
+            if prior := prior_backlog_delivery(handoffs_dir, board, entries, item, presence):
                 hhmm, was_limited = prior
                 delivered_mark = (f"担当へ送達（{hhmm}・利用上限で処理停止中）"
                                   if was_limited else f"担当へ送達（{hhmm}）")

@@ -1166,6 +1166,57 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("PROJ-302", escalations[0])
         self.assertIn("PROJ-301", result.stderr)
 
+    def test_backlog_parser_handles_summary_comment_nested_brackets_and_reopened_tab(self) -> None:
+        self.inbox.write_text("")
+        self.board.write_text("\n".join([
+            json.dumps({"type": "start", "to": "term_closed", "worktree": "/w/app/lane-a", "repo": "app",
+                        "ts": "2026-12-21T09:00:00+09:00"}),
+            json.dumps({"type": "send", "source": "send", "to": "term_closed", "ts": "2026-12-21T09:35:00+09:00",
+                        "text": "PROJ-502 に社外からコメントがありました。"
+                                "https://spindd.backlog.com/view/PROJ-502#comment-555555 を確認してください。"}),
+        ]) + "\n", encoding="utf-8")
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-501 fix comment-111111 | 2026/12/21 09:30 山田太郎 "
+            "comment-987654「「引用」 | lane-b」 | 10分 | lane-a | 担当へ未送達\n"
+            "返信 PROJ-502 再開確認 | 2026/12/21 09:32 山田太郎 "
+            "comment-555555「確認」 | 8分 | lane-a | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        send_log = self.root / "r2-send.jsonl"
+        fake_send = self.root / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        orca = self.root / "r2-orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [{'path': '/w/app/lane-a', 'worktreeId': 'wt-a', "
+            "'displayName': 'lane-a', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-a', 'handle': 'term_reopened', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        result = self.run_tool("--since", "0", "--orca", str(orca))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0], [
+            "/w/app/lane-a",
+            "PROJ-501 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-501#comment-987654 を確認してください。",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

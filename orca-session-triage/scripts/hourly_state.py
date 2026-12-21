@@ -2346,20 +2346,25 @@ def reissued_ask_ids(value: str, entries: list[dict[str, Any]],
     return replacements
 
 
-def recorded_backlog_pair_notes(records: list[dict[str, Any]], ask_id: str) -> tuple[str, str] | None:
+def recorded_backlog_pair_notes(records: list[dict[str, Any]], ask_id: str) -> tuple[str, str] | str | None:
     calls: dict[tuple[str, str, str], dict[str, str]] = {}
     order: list[tuple[str, str, str]] = []
-    corrections: dict[str, str] = {}
-    for record in records:
-        ident, _, part = str(record.get("id") or "").partition(":")
-        if ident != ask_id or part not in ("1", "2"):
+    corrections: dict[str, tuple[int, str]] = {}
+    whole_correction: tuple[int, str] | None = None
+    for idx, record in enumerate(records):
+        raw_id = str(record.get("id") or "")
+        ident, _, part = raw_id.partition(":")
+        if ident != ask_id:
             continue
         how = record.get("how")
         note = record.get("note")
         if how == inbox_read.HOURLY_CORRECTION and isinstance(note, str) and note.strip():
-            corrections[part] = note.strip()
+            if part in ("1", "2"):
+                corrections[part] = (idx, note.strip())
+            elif not part:
+                whole_correction = (idx, note.strip())
             continue
-        if how != inbox_read.HOURLY_ANSWER or not isinstance(note, str) or not note.strip():
+        if part not in ("1", "2") or how != inbox_read.HOURLY_ANSWER or not isinstance(note, str) or not note.strip():
             continue
         sender = record.get("sender")
         if isinstance(sender, dict) and sender.get("worktree") and sender.get("session") and sender.get("call"):
@@ -2370,8 +2375,49 @@ def recorded_backlog_pair_notes(records: list[dict[str, Any]], ask_id: str) -> t
     for receipt in reversed(order):
         parts = calls[receipt]
         if "1" in parts and "2" in parts:
-            return corrections.get("1", parts["1"]), corrections.get("2", parts["2"])
+            first, second = parts["1"], parts["2"]
+            if whole_correction is not None:
+                whole_idx, whole_text = whole_correction
+                lines = [line.strip() for line in whole_text.splitlines() if line.strip()]
+                if len(lines) == 2:
+                    c1 = re.sub(r"^1\s*[:：.]\s*", "", lines[0]).strip() or lines[0]
+                    c2 = re.sub(r"^2\s*[:：.]\s*", "", lines[1]).strip() or lines[1]
+                    first = corrections["1"][1] if "1" in corrections and corrections["1"][0] > whole_idx else c1
+                    second = corrections["2"][1] if "2" in corrections and corrections["2"][0] > whole_idx else c2
+                    return first, second
+                return "ambiguous_whole_correction"
+            if "1" in corrections:
+                first = corrections["1"][1]
+            if "2" in corrections:
+                second = corrections["2"][1]
+            return first, second
     return None
+
+
+def record_failures_path(state_path: Path) -> Path:
+    return state_path.parent / "answer-deliveries" / "record-failures.json"
+
+
+def save_record_failure(state_path: Path, refs: list[str], output: str) -> None:
+    path = record_failures_path(state_path)
+    recovery = next((line.split(":", 1)[1].strip() for line in output.splitlines()
+                     if "回答の記録だけを再試行するコマンド:" in line), "")
+    if not recovery:
+        recovery = next((line.strip() for line in output.splitlines() if "record-sent-answer" in line), output)
+    sender = inbox_read.answer_sender()
+    session = sender.get("session")
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        existing = loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        existing = {}
+    for ref in refs:
+        existing[ref] = {"session": session, "recovery": recovery, "output": output, "at": stamp()}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        retro.atomic_text(path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        pass
 
 
 def ref_delivered(ask_id: str, ref: str, records: list[dict[str, Any]], *,
@@ -2474,7 +2520,10 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
             if pair_notes is None:
                 notices.append(f"確認 {ask_id[:8]} は承認・補足の組の記録が無いため自動配達しません")
                 continue
-            has_open_sibling = any(
+            if pair_notes == "ambiguous_whole_correction":
+                notices.append(f"確認 {ask_id[:8]} の一括訂正を承認・補足の 2 問へ対応付けられないため自動配達を保留します")
+                continue
+            has_open_sibling = (not whole) and any(
                 q.get("answer") is None and not q.get("withdrawn_at")
                 and any(ref_id == ask_id for ref_id, _ in ask_state.references(q, entries, bindings=bindings))
                 for q in data.get("questions", {}).values()
@@ -2567,6 +2616,7 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
             elif completed.returncode == 0 and not is_failed:
                 notices.append(f"配達結果（{target} / ask {','.join(pending_refs)}）: {output or 'sent'}")
             elif "本文は送信済みですが" in output:
+                save_record_failure(state_path, pending_refs, output)
                 notices.append(f"配達済み・記録のみ失敗（再送不要）（{target} / ask {','.join(pending_refs)}）: {output}")
             else:
                 notices.append(f"配達に失敗しました（{target} / ask {','.join(pending_refs)}）: "

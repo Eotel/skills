@@ -1231,13 +1231,16 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                                 refs_list.append(ref)
                             if item not in items_list:
                                 items_list.append(item)
+        latest_recorded: dict[str, dict[str, Any]] = {}
         for record in answer_entries:
+            if record.get("how") in inbox_read.SUBSTANTIVE_ANSWERS and isinstance(record.get("id"), str):
+                latest_recorded[record["id"]] = record
+        for ref, record in latest_recorded.items():
             if record.get("how") not in (inbox_read.HOURLY_ANSWER, inbox_read.HOURLY_CORRECTION):
                 continue
             sender = record.get("sender")
             if not isinstance(sender, dict) or sender.get("session") != session_id:
                 continue
-            ref = str(record.get("id") or "")
             ask_id = ref.partition(":")[0]
             if (ask_id not in asks_by_id or ask_id in withdrawn or ref in withdrawn or ask_id in closed_backlog
                     or inbox_read.backlog_approval_for(sending, ask_id)
@@ -1264,17 +1267,27 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                         refs_list.append(target_ref)
         if not missing:
             return None
+        record_failures_doc = read_json(hourly_state.record_failures_path(state_path))
+        record_failures = record_failures_doc if isinstance(record_failures_doc, dict) else {}
         send_bin = hourly_state.default_send_bin()
         details = []
         for ask_id, (refs_list, items_list) in missing.items():
             target, environment = hourly_state.ask_delivery_target(asks_by_id[ask_id], items_list)
+            recoveries = [str(entry["recovery"]) for ref in refs_list
+                          if isinstance(entry := record_failures.get(ref), dict)
+                          and entry.get("session") == session_id and entry.get("recovery")]
+            if recoveries and len(recoveries) == len(refs_list):
+                cmds = " / ".join(dict.fromkeys(recoveries))
+                details.append(f"{target or '-'}（ask {','.join(refs_list)}、本文送信済み・記録のみ失敗）: "
+                               f"再送せず記録を再試行してください: {cmds}")
+                continue
             command = [str(send_bin), target or "<作業場>", "--file", "<回答ファイル>",
                        "--ask", ",".join(refs_list), "--answer-file", "<回答ファイル>"]
             if environment:
                 command.extend(["--environment", environment])
             details.append(f"{target or '-'}（ask {','.join(refs_list)}）: {shlex.join(command)}")
         return ("このセッションで記録した回答に配達の記録がありません: " + " / ".join(details)
-                + "。担当の作業場へ配達してから turn を終了してください。")
+                + "。担当の作業場へ配達または記録復旧してから turn を終了してください。")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 

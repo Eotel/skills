@@ -345,6 +345,9 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
                         and original == previous.get("note")):
                     retries.append(previous["ts"])
                     continue
+                if previous and not corrected and original is not None and original == previous.get("note"):
+                    retries.append(previous["ts"])
+                    continue
                 if previous and not corrected:
                     raise ValueError(f"ask {key} already has a different delivered answer; inspect it before replacing it")
                 text = original if original is not None else (
