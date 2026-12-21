@@ -959,7 +959,8 @@ class ClassifyTests(unittest.TestCase):
     def test_another_macs_shells_without_output_close_when_their_screen_ends_at_a_bare_prompt(self) -> None:
         # MBP16 lists 23 of its 24 shell tabs with neither preview nor output time.
         remote: dict = {**worktree("/remote/shells", "working"), "_environment": "macbook-pro-16"}
-        terms = [{**terminal(remote["path"], None, handle), "_environment": "macbook-pro-16", "lastOutputAt": None}
+        terms = [{**terminal(remote["path"], None, handle, preview="stale terminal preview"),
+                  "_environment": "macbook-pro-16", "lastOutputAt": None}
                  for handle in ("idle", "busy")]
         screens = {("macbook-pro-16", "idle"): {"source": "screen", "tail": ["direnv: loading .envrc", "➜", ""]},
                    ("macbook-pro-16", "busy"): {"source": "screen", "tail": ["➜", "Receiving objects: 42%"]}}
@@ -3392,8 +3393,9 @@ class ScanCommandTests(unittest.TestCase):
                     "closable": closable, "meaningful_tabs": [h for h, _ in tabs if h not in closable], **extra}
 
         saved.write_text(json.dumps([
-            row("merged", "finished", ["term_shell", "term_busy"], ("term_shell", None), ("term_busy", None),
-                ("term_draft", "claude"), draft_tabs=["term_draft"]),
+            row("merged", "finished", ["term_busy"], ("term_shell", None), ("term_busy", None),
+                ("term_draft", "claude"), draft_tabs=["term_draft"],
+                run_close_blockers={"term_shell": "端末が担当する Run を照合できない"}),
             row("kept", "finished", ["term_kept"], ("term_kept", None)),
             row("asking", "waiting", ["term_idle"], ("term_idle", None)),
             row("daily", "finished", ["term_auto"], ("term_auto", None), automation_blocker="自動実行『日報』の作業場"),
@@ -4494,7 +4496,7 @@ class ScanCommandTests(unittest.TestCase):
                   "_environment": "macbook-pro-16"}]
 
         self.assertEqual([term["handle"] for term in scan.screen_targets([waiting, working, remote], terms)],
-                         ["waiting", "remote_shell"])
+                         ["waiting", "remote_shell", "remote_preview"])
 
     def test_row_prints_one_row_with_its_newest_final_message_and_plain_strings(self) -> None:
         saved, checkout = self.saved_scan()
@@ -5589,6 +5591,16 @@ class RmCheckTests(unittest.TestCase):
         result = json.loads(completed.stdout)
         self.assertTrue(result["ok"])
         self.assertEqual(result["processes"], [])
+
+    def test_check_excludes_its_shell_in_the_job_but_keeps_another_job(self) -> None:
+        worktree = str(self.wt.resolve())
+        cmd = f"/bin/zsh -lc python3 {rmcheck.__file__} --worktree {worktree}"
+        processes = {9001: (1, cmd), 9002: (1, cmd), 9003: (1, cmd)}
+        cwds = {9001: str(self.main), 9002: str(self.main), 9003: worktree}
+        with (patch.object(rmcheck.os, "getpgrp", return_value=9000),
+              patch.object(rmcheck.os, "getpgid", side_effect={9001: 9000, 9002: 9100, 9003: 9000}.__getitem__)):
+            found = rmcheck.processes_using(worktree, processes, cwds, set())
+        self.assertEqual([item["pid"] for item in found], [9002, 9003])
 
     def test_process_in_a_sibling_with_the_same_name_prefix_does_not_block(self) -> None:
         sibling = self.wt.with_name(self.wt.name + "-other")
@@ -13038,7 +13050,9 @@ class HourlyReadTests(unittest.TestCase):
                     stdout.write('{"needs_owner":[],"closed_issues":[]}\n')
                 if "--close-finished" in args:
                     stdout.seek(0)
-                    stdout.write("merged: term_a: KEPT -> 未送信の入力\nmerged: term_b: CLOSED\n")
+                    stdout.write("merged: term_a: KEPT -> 未送信の入力\nmerged: term_b: CLOSED\n"
+                                 "deleted: WORKTREE REMOVED (in_orca=false, on_disk=false)\n"
+                                 "pending: WORKTREE UNCONFIRMED -> Orca=True\n")
                 if "--review-out" in args:
                     Path(args[args.index("--review-out") + 1]).write_text(json.dumps({"rows": [{"path": "/w/a"}]}))
                 return subprocess.CompletedProcess(args, 0)
@@ -13068,8 +13082,9 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(json.loads((run_dir / "tracker-gaps.json").read_text()), {"gaps": [], "new": [], "gone": []})
             self.assertIn("topic unavailable", (run_dir / "topic-check.stderr").read_text())
             self.assertIn("topic-check: exit 7", out.getvalue())
-            self.assertIn("close-finished: finished の作業場のタブ 閉じた 1 | 残した 1\nmerged: term_b: CLOSED\n",
-                          out.getvalue())
+            self.assertIn("close-finished: 個別に確認したタブ 閉じた 1 | 残した 1\n"
+                          "close-finished: 作業場 削除 1 | 保持 0 | 削除未確認 1\n", out.getvalue())
+            self.assertIn("merged: term_b: CLOSED\n", out.getvalue())
             self.assertIn(str(run_dir), out.getvalue())
             self.assertIn(f"review queue: {run_dir.resolve() / 'review-queue.json'}（1 行）／分類: orca-row-classify {run_dir.resolve()}",
                           out.getvalue())

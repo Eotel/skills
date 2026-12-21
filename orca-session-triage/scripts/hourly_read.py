@@ -53,6 +53,7 @@ SAVED_RESULTS = {
     "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
 }
 LOAD_TIMEOUT_FACTOR = 2.5
+CLOSE_FINISHED_TIMEOUT_FACTOR = 3
 SUMMARY_BYTES = 20_000
 PREVIEW_ROWS = 10
 PREVIEW_WIDTH = 200
@@ -597,9 +598,17 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
             emit(line)
     if name == "close-finished" and result.get("stdout"):
         lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
-        closed = [line for line in lines if line.endswith(": CLOSED")]
-        emit(f"{name}: finished の作業場のタブ 閉じた {len(closed)} | 残した {len(lines) - len(closed)}")
-        print_preview(name, [*closed, *(line for line in lines if line not in closed)], Path(result["stdout"]), emit)
+        worktrees = [line for line in lines if ": WORKTREE " in line]
+        tabs = [line for line in lines if ": WORKTREE " not in line]
+        closed = [line for line in tabs if line.endswith(": CLOSED")]
+        removed = [line for line in worktrees if ": WORKTREE REMOVED " in line]
+        kept = sum(": WORKTREE KEPT -> " in line for line in worktrees)
+        unconfirmed = sum(": WORKTREE UNCONFIRMED -> " in line for line in worktrees)
+        emit(f"{name}: 個別に確認したタブ 閉じた {len(closed)} | 残した {len(tabs) - len(closed)}")
+        if worktrees:
+            emit(f"{name}: 作業場 削除 {len(removed)} | 保持 {kept} | 削除未確認 {unconfirmed}")
+        done = {*closed, *removed}
+        print_preview(name, [*closed, *removed, *(line for line in lines if line not in done)], Path(result["stdout"]), emit)
     if result["exit_code"] != 0 or name not in ("open-asks", "stale-asks", "pr-followups"):
         return
     path = Path(result["result"])
@@ -754,7 +763,11 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         finished = {}
-        for future in as_completed(pool.submit(read_with_retry, task, directory, timeout, loaded) for task in tasks):
+        for future in as_completed(
+                pool.submit(read_with_retry, task, directory,
+                            timeout * CLOSE_FINISHED_TIMEOUT_FACTOR if task.name == "close-finished" else timeout,
+                            loaded)
+                for task in tasks):
             result = future.result()
             print_completion(result, emit, gh_warning)
             finished[result["name"]] = result
@@ -801,7 +814,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"))
     parser.add_argument("--bin-dir", type=Path, default=Path("~/.local/share/eotel-harness/current/bin"),
                         help="installed backlog-watch, asana99_status.py, topic and project-status commands")
-    parser.add_argument("--timeout", type=float, default=600, help="seconds per command (default: %(default)s)")
+    parser.add_argument("--timeout", type=float, default=600,
+                        help="seconds per command (default: %(default)s); close-finished has three times this budget")
     parser.add_argument("--force", action="store_true",
                         help="run reads even when a later scheduled run already began")
     mode = parser.add_mutually_exclusive_group()

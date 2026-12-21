@@ -1,5 +1,5 @@
 #!/usr/bin/env -S uv run --no-project --no-config --python >=3.12
-"""Show a macOS notification for each new ask in the triage inbox.
+"""Show macOS notifications for new asks and check completed PR reports for cleanup.
 
 Pressing the notification brings the sender's agent tab forward when
 terminal-notifier is installed and the agent host can still find that tab;
@@ -11,6 +11,7 @@ enabling alerts never replays old questions.
 import argparse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import partial
 import json
 import os
@@ -23,6 +24,7 @@ import sys
 import time
 from threading import Thread
 from typing import Any, Protocol
+from uuid import UUID
 
 import hourly_runtime
 from inbox_read import complete_end
@@ -91,11 +93,16 @@ class OrcaTabs:
         machine = host.removesuffix(".local").casefold()
         if machine not in self.paired:
             names = (environment["name"] for environment in self.result("environment", "list")["environments"])
-            paired = next((name for name in names if same_machine(
-                self.result("host", "name", "--environment", name)["machineName"], host)), None)
-            if paired is None:
-                raise LookupError(f"no paired Orca server runs on {host}")
-            self.paired[machine] = paired
+            for name in names:
+                try:
+                    reported = self.result("host", "name", "--environment", name)["machineName"]
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    continue
+                if same_machine(reported, host):
+                    self.paired[machine] = name
+                    break
+            else:
+                raise LookupError(f"no reachable paired Orca server runs on {host}")
         return self.paired[machine]
 
     def action(self, item: Item) -> ClickAction | None:
@@ -166,7 +173,8 @@ def notify(item: Item, tabs: SenderTabs, notifier: Notifier) -> None:
     print(f"ask alert: {lane}", flush=True)
 
 
-def process(inbox: Path, cursor: Path, send: Callable[[dict[str, object]], None]) -> int:
+def process(inbox: Path, cursor: Path, send: Callable[[dict[str, object]], None],
+            done: Callable[[dict[str, object]], None] | None = None) -> int:
     start = int(cursor.read_text().strip())
     with inbox.open("rb") as stream:
         stream.seek(0, os.SEEK_END)
@@ -182,13 +190,83 @@ def process(inbox: Path, cursor: Path, send: Callable[[dict[str, object]], None]
             item = json.loads(raw)
         except ValueError:
             item = None
-        if isinstance(item, dict) and item.get("kind") == "ask":
-            send(item)
+        if isinstance(item, dict):
+            if item.get("kind") == "ask":
+                send(item)
+            elif item.get("kind") == "done" and done:
+                done(item)
         position += len(raw)
         temporary = cursor.with_name(cursor.name + ".tmp")
         temporary.write_text(str(position))
         temporary.replace(cursor)
     return position
+
+
+def queue_cleanup(directory: Path, item: dict[str, object]) -> None:
+    import scan_sessions
+
+    try:
+        report_id = UUID(str(item["id"]))
+    except (ValueError, KeyError):
+        return
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    scan_sessions.write_json_atomically(directory / f"{report_id}.json", item)
+
+
+def cleanup_reports(directory: Path, tabs: OrcaTabs, inbox: Path) -> None:
+    import pr_cleanup
+
+    retry: dict[Path, float] = {}
+    while True:
+        for path in sorted(directory.glob("*.json")):
+            if time.monotonic() < retry.get(path, 0):
+                continue
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(item, dict):
+                    raise ValueError("done report must be an object")
+                receipt = path.with_suffix(".receipt")
+                if cleanup_report(item, tabs, inbox, pr_cleanup.IDLE.total_seconds() + 60, receipt):
+                    path.unlink(missing_ok=True)
+                    receipt.unlink(missing_ok=True)
+                    retry.pop(path, None)
+                elif receipt.exists():
+                    retry[path] = time.monotonic() + 60
+            except (OSError, ValueError, LookupError, subprocess.SubprocessError) as error:
+                print(f"done cleanup: {path.stem}: {error}", file=sys.stderr, flush=True)
+                retry[path] = time.monotonic() + 60
+        time.sleep(2)
+
+
+def cleanup_report(item: Mapping[str, object], tabs: OrcaTabs, inbox: Path, delay: float, receipt: Path) -> bool:
+    import pr_cleanup
+    import scan_sessions
+
+    repo, lane, handle, machine = (item.get(key) for key in ("repo", "worktree", "handle", "host"))
+    timestamp = item.get("ts")
+    reported = scan_sessions.parse_time(timestamp) if isinstance(timestamp, str) else None
+    if (not all(isinstance(value, str) and value for value in (repo, lane, handle, machine)) or reported is None
+            or item.get("follow_up_due") or item.get("follow_up_after") or item.get("waits_on")):
+        return True
+    age = (datetime.now(timezone.utc) - reported).total_seconds()
+    if receipt.exists() and pr_cleanup.confirm_removal(json.loads(receipt.read_text()), tabs.orca):
+        return True
+    if age < delay:
+        return False
+    if age >= 1800:
+        print(f"done cleanup: {repo}/{lane}: 確認期限を過ぎました", file=sys.stderr, flush=True)
+        return True
+    if receipt.exists():
+        return False
+    environment = tabs.environment(str(machine))
+    name = f"{environment}::{repo}/{lane}" if environment else f"{repo}/{lane}"
+    pr = pr_cleanup.reported_pr(item.get("text"), item.get("repo_slug"))
+    scan = Path(__file__).with_name("scan_sessions.py")
+    subprocess.run([sys.executable, str(scan), "--orca", tabs.orca, "--inbox", str(inbox),
+                    "--cleanup-pr", "--only", name, "--done-handle", str(handle), "--done-cleanup-receipt", str(receipt),
+                    *(["--done-pr", pr] if pr else [])],
+                   stdin=subprocess.DEVNULL, check=True, timeout=600)
+    return True
 
 
 def check_prechecks(records: list[dict], marker: Path, workspace: Path) -> None:
@@ -231,13 +309,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--once", action="store_true", help="read available records once, then exit")
     args = parser.parse_args(argv)
     tabs = OrcaTabs(shutil.which("orca") or "orca", socket.gethostname())
+    done = None
     if not args.once and args.inbox == parser.get_default("inbox") and args.cursor == parser.get_default("cursor"):
         Thread(target=watch_prechecks, args=(tabs.orca, args.cursor.parent), daemon=True).start()
+        directory = args.cursor.parent / "done-cleanup"
+        Thread(target=cleanup_reports, args=(directory, OrcaTabs(tabs.orca, tabs.local_host), args.inbox),
+               daemon=True).start()
+        done = partial(queue_cleanup, directory)
     path = shutil.which("terminal-notifier")
     notifier: Notifier = TerminalNotifier(path) if path else AppleScript()
     try:
         while True:
-            process(args.inbox, args.cursor, partial(notify, tabs=tabs, notifier=notifier))
+            process(args.inbox, args.cursor, partial(notify, tabs=tabs, notifier=notifier), done)
             if args.once:
                 return 0
             time.sleep(2)

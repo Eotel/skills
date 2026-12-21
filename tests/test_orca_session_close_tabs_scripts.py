@@ -214,8 +214,6 @@ class CloseTabsTests(unittest.TestCase):
                 with (patch.object(scan.hourly_runtime, "orca_result", side_effect=run_current),
                       patch.object(tabs, "agent_changes", return_value=[]),
                       patch.object(tabs, "close") as closed, patch.object(scan, "read_screens") as frames):
-                    rows = scan.build_inventory(worktrees, terms, self.dir, {}, "要判断", now=4000, orca=tabs.orca)
-                    self.assertEqual(rows[0]["closable"], ["term_shell"])
                     for handle, reason in (("term_agent", "コーディネーター"), ("term_unknown", "Run を照合できない")):
                         ok, message = close_tabs.close_one(saved, handle, tabs, self.projects, self.inbox,
                                                           close_tabs.Caller(None, None, None), self.dir / "state.json")
@@ -228,6 +226,19 @@ class CloseTabsTests(unittest.TestCase):
                                                        close_tabs.Caller(None, None, None), self.dir / "state.json")
                     self.assertTrue(ok, message)
                     closed.assert_called_once_with(environment, "term_shell")
+
+    def test_run_lookup_records_the_cli_error_and_keeps_the_shell(self) -> None:
+        row = json.loads(self.scan.read_text())[0]
+        row["terminals"][0]["agent"] = None
+        tabs = close_tabs.OrcaTabs("fixture-orca")
+        error = close_tabs.subprocess.CalledProcessError(1, "orca", stderr="runtime transport disconnected")
+        with (patch.object(close_tabs.hourly_runtime, "orca_result", side_effect=error),
+              patch.object(tabs, "agent_changes", return_value=[]), patch.object(tabs, "close") as closed):
+            ok, message = close_tabs.close_one([row], "term_agent", tabs, self.projects, self.inbox,
+                                               close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok)
+        self.assertIn("runtime transport disconnected", message)
+        closed.assert_not_called()
 
     def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:
         scan = close_tabs.scan_sessions

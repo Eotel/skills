@@ -4,6 +4,23 @@ A `finished` worktree whose `meaningful_tabs` is empty is done and left behind:
 remove it without asking when `rm_check.py` reports `ok` with no `containers`,
 and report it afterwards.
 
+The hourly `--close-finished` also cleans up a worktree with a merged or closed
+PR when its classification is `unsure` and its agents are idle. It checks the
+current PR state on GitHub, then runs `rm_check.py` on the worktree's Mac.
+Pending asks, holds, handoffs, local changes, unpublished
+commits, containers, and held files keep the worktree. It checks live tabs
+before closing any of them and rechecks the worktree before
+`orca worktree rm`. A Run lookup failure keeps the tab and reports Orca's
+error. The lookup happens at close time, including when the saved scan
+recorded an error.
+
+Inspect the result for one worktree with
+`scripts/scan_sessions.py --only REPO/NAME --cleanup-pr --cleanup-preview`.
+For a paired Mac use `ENVIRONMENT::REPO/NAME`. The preview prints
+`WORKTREE READY` or `WORKTREE KEPT -> reason`. The actual cleanup reports
+`WORKTREE REMOVED` once `rm_check.py --confirm-gone` verifies that the
+worktree is absent from Orca and the disk.
+
 「agent がいなくて、手元の内容が PR と同じ（未 push・未変更が無い）作業場は、PR が Open でも聞かずに消す。」
 The scan marks these rows `open_pr_cleanup: true`, except a row whose Orca
 comment contains 「消さない」 or 「残す」: its reasons quote the comment instead.

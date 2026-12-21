@@ -1501,6 +1501,9 @@ def process_cwds(pids: Collection[int]) -> dict[int, str] | None:
 # runs nothing: `orca worktree rm` stops it with the worktree.
 ORCA_TERMINAL_HOSTS = ("orca-terminal-host", "/daemon-entry.js")
 LOGIN_SHELL = re.compile(r"-?(?:\S*/)?(?:zsh|bash|sh|fish)(?: -l| --login)?")
+CHECK_SHELL = re.compile(r"^(?:\S*/)?(?:zsh|bash|sh) -[a-z]*c\s+.*(?:[/\s'\"()])(?:rm-check-batch|rm_check\.py)(?=\s|['\"])",
+                         re.DOTALL)
+TAB_PROCESS_BLOCKER = "Orca のタブで作業場を使うプロセスがあります。"
 SETUP_WAITS = ("direnv export ", "direnv exec ", "setup-runner.sh")
 TERMINAL_HANDLE = re.compile(r"\bORCA_TERMINAL_HANDLE=(term_[0-9A-Za-z-]+)")
 
@@ -1657,6 +1660,17 @@ class UsingProcess(TypedDict):
     lock: NotRequired[str]
 
 
+def check_wrapper(pid: int, command: str) -> bool:
+    if not CHECK_SHELL.match(command):
+        return False
+    try:
+        return os.getpgid(pid) == os.getpgrp()
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+
 def processes_using(worktree: str, processes: dict[int, tuple[int, str]], cwds: dict[int, str],
                     readers: set[int], locks: dict[int, str] | None = None) -> list[UsingProcess]:
     """The processes of one table whose command names the worktree, whose current directory is inside it, or
@@ -1665,7 +1679,7 @@ def processes_using(worktree: str, processes: dict[int, tuple[int, str]], cwds: 
     path = re.compile(r"(?<![\w./-])" + re.escape(worktree) + r"(?=$|[/\s'\";,):])")
     locks = locks or {}
     ancestors = set()
-    pid = os.getpid()
+    pid = os.getpid() if os.getpid() in processes else os.getppid()
     while pid in processes and pid not in ancestors:
         ancestors.add(pid)
         pid = processes[pid][0]
@@ -1673,7 +1687,8 @@ def processes_using(worktree: str, processes: dict[int, tuple[int, str]], cwds: 
     for pid, (_, command) in processes.items():
         cwd = cwds.get(pid)
         inside = cwd == worktree or (cwd or "").startswith(worktree + os.sep)
-        if pid not in ancestors and pid not in readers and (path.search(command) or inside or pid in locks):
+        shares_check = cwd is not None and not inside and pid not in locks and check_wrapper(pid, command)
+        if pid not in ancestors and pid not in readers and not shares_check and (path.search(command) or inside or pid in locks):
             found.append({"pid": pid, "command": command[:160], **({"cwd": cwd} if inside else {}),
                           **({"lock": locks[pid]} if pid in locks else {})})
     return found
@@ -1911,7 +1926,7 @@ def check(worktree: str | Path, main: str | Path, base: str | None, compose_proj
             closes = sorted({shlex.join([str(CLOSE_TABS), "--from", str(scan_file) if scan_file else "SCAN_JSON", item["tab"]])
                              for item in busy if item["tab"]})
             unknown = [str(item["pid"]) for item in busy if not item["tab"]]
-            blockers.append("Orca のタブで作業場を使うプロセスがあります。scan の closable にあるタブなら、保存した走査の "
+            blockers.append(TAB_PROCESS_BLOCKER + "scan の closable にあるタブなら、保存した走査の "
                             + ("JSON を SCAN_JSON に渡して" if scan_file is None else "JSON を使って")
                             + "閉じてから（走査の後に動いたタブは閉じません）、"
                             "rm_check をやり直してください: " + "; ".join(closes)
@@ -2394,6 +2409,24 @@ def print_check(result: dict, summary: bool) -> None:
         print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def paused_hold_blocker(worktree: str) -> str | None:
+    bin_dir = Path(os.environ.get("ORCA_BRIEFS_BIN") or "~/.local/share/eotel-harness/current/bin").expanduser()
+    script = ("import sys; sys.path.insert(0, sys.argv[1]); "
+              "from release_context import configure; configure(); "
+              "from orchestration_record import worktree_has_paused_hold; "
+              "print(int(worktree_has_paused_hold(sys.argv[2])))")
+    try:
+        output = subprocess.run([sys.executable, "-c", script, str(bin_dir), worktree],
+                                capture_output=True, text=True, timeout=20, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"外部イベント待ちを確認できない（{error}）"
+    if output == "1":
+        return "Codex の外部イベント待ちの再開情報があります"
+    if output != "0":
+        return "外部イベント待ちの検査結果を確認できない"
+    return None
+
+
 def topic_check_outputs(directory: Path) -> list[Path]:
     retry = directory / "topic-check.retry.stdout"
     first = directory / "topic-check.stdout"
@@ -2517,6 +2550,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
     parser.add_argument("--worktree", help="worktree path to check")
     parser.add_argument("--main", help="main checkout to compare ignored files with (default: first `git worktree list` entry)")
     parser.add_argument("--base", help="ref that merged work must be in (default: the --pr base branch, else the remote branch the worktree started from, else origin/HEAD; without a PR, use the branch's upstream if only it holds HEAD)")
+    parser.add_argument("--check-paused-holds", action="store_true", help="also check for a suspended Orca Task")
     parser.add_argument("--pr", help="PR number or upstream OWNER/REPO#NUMBER; a MERGED or OPEN PR whose head is HEAD clears the unmerged-commit "
                                                "check. Without it, a MERGED PR of the checked-out branch whose head is "
                                                "HEAD (asked of gh when HEAD is not in the base) counts the same")
@@ -2760,6 +2794,8 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
         notes.append("Using %s as base: the repository has no %s, so the local branch the main checkout keeps "
                      "stands in" % (base, ", ".join(BASE_CANDIDATES)))
     decided = [keep_blocker] if keep_blocker else []
+    if args.check_paused_holds and (blocker := paused_hold_blocker(worktree)):
+        decided.append(blocker)
     if scan_time_invalid:
         decided.append("保存した走査時刻が不正です。新しい走査を保存して再試行してください")
     elif restore_paths and args.from_file and scanned_at is None:
@@ -3175,6 +3211,14 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
         result["removal_stamps"] = checked_stamps
     if automation_blockers:
         result["automation_blocker"] = "; ".join(automation_blockers)
+    head = git(worktree, "rev-parse", "HEAD")
+    unpushed = git(worktree, "rev-list", "--count", "HEAD", "--not", "--remotes")
+    origin = git(worktree, "remote", "get-url", "origin")
+    domain, repo = remote_identity(origin.stdout.strip()) if origin.returncode == 0 else ("", "")
+    result["checkout"] = {"head": head.stdout.strip() if head.returncode == 0 else None,
+                          "github": repo if domain == "github.com" else None,
+                          "unpushed": int(unpushed.stdout) if unpushed.returncode == 0
+                          and unpushed.stdout.strip().isdigit() else None}
     print_check({"worktree": worktree, "main": main, "base": base, "ok": result["ok"], "reasons": reasons(result),
                  **result}, args.summary)
     return 0 if result["ok"] else 1

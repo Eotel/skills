@@ -20,8 +20,11 @@ def orca_result(orca: str, *args: str, timeout: float = 30) -> dict[str, Any]:
     out = subprocess.run([orca, *args, "--json"], capture_output=True, text=True,
                          check=True, timeout=timeout).stdout
     data = json.loads(out)
-    if not isinstance(data, dict) or data.get("ok") is False:
+    if not isinstance(data, dict):
         raise ValueError(f"Orca {' '.join(args)} did not return a successful JSON object")
+    if data.get("ok") is False:
+        error = data.get("error")
+        raise ValueError(f"Orca {' '.join(args)} failed: {str(error)[:400]}")
     return data.get("result", data)
 
 
