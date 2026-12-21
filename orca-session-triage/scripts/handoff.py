@@ -60,6 +60,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -917,14 +918,18 @@ def lead_stopped_reasons(state: dict[str, object]) -> list[str]:
     return reasons
 
 
-def lead_resumed_seen(seen: list[str], now_final_at: str, now_at: datetime) -> bool:
+def lead_resumed_seen(seen: list[str], token: str, now_at: datetime | None) -> bool:
+    if token in seen:
+        return True
+    if now_at is None:
+        return False
     prefix = "lead-resumed:"
     hm = f"{now_at.astimezone(scan_sessions.JST):%H:%M}"
     for wanted in seen:
         if not wanted.startswith(prefix):
             continue
         value = wanted.removeprefix(prefix)
-        if value in (now_final_at, hm):
+        if value == hm:
             return True
         if (parsed := scan_sessions.parse_time(value)) is not None and parsed == now_at:
             return True
@@ -958,16 +963,23 @@ def lead_resumed_blocker(args: argparse.Namespace, read_dir: Path | None,
     scan_final = cast(dict, scan_lead.get("final") or {})
     now_at = scan_sessions.parse_time(now_final.get("at"))
     scan_at = scan_sessions.parse_time(scan_final.get("at"))
-    if now_at is None or (scan_at is not None and now_at <= scan_at):
+    now_text = str(now_final.get("text") or "").strip()
+    screen_recovered = now_at is None and bool(scan_lead.get("api_error")) and not current.get("api_error") and bool(now_text)
+    timestamp_advanced = now_at is not None and (scan_at is None or now_at > scan_at)
+    if not timestamp_advanced and not screen_recovered:
         return [], current, False
-    now_final_at = str(now_final["at"])
-    if lead_resumed_seen(args.seen, now_final_at, now_at):
+    if timestamp_advanced and now_at is not None:
+        token = f"lead-resumed:{now_final['at']}"
+        now_label = f"{now_at.astimezone(scan_sessions.JST):%H:%M}"
+    else:
+        digest = hashlib.sha256(now_text.encode("utf-8")).hexdigest()[:12]
+        token = f"lead-resumed:screen:{digest}"
+        now_label = "端末表示"
+    if lead_resumed_seen(args.seen, token, now_at):
         return [], current, False
     scan_last = f"{scan_at.astimezone(scan_sessions.JST):%H:%M}" if scan_at is not None else "なし"
-    now_hm = f"{now_at.astimezone(scan_sessions.JST):%H:%M}"
     line = (f"走査の後に指揮が発言しました（走査時: {'、'.join(reasons)}、最後の発言 {scan_last}／"
-            f"今: 最後の発言 {now_hm}「{excerpt(now_final.get('text'))}」）。本文の指揮の状態を直してください")
-    token = f"lead-resumed:{now_final_at}"
+            f"今: 最後の発言 {now_label}「{excerpt(now_text)}」）。本文の指揮の状態を直してください")
     changes = format_lead_changes(current, cutoff or scan_at)
     return [line, f"--seen {shlex.quote(token)}", *changes], current, True
 
@@ -1013,7 +1025,7 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     body = args.body_file.read_text(encoding="utf-8").strip()
     if not body:
         raise ValueError(f"empty handoff: {args.body_file}")
-    saved = saved_read(args.reads_dir.expanduser(), inbox)
+    saved = saved_read(args.reads_dir.expanduser(), inbox, offset=args.since)
     read_dir = saved[0] if saved is not None else None
     since = args.since if args.since is not None else saved_read_offset(args.reads_dir.expanduser(), inbox)
     before, after, end = inbox_around(inbox, since)
@@ -1101,7 +1113,7 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     return 0
 
 
-def saved_read(reads: Path, inbox: Path) -> tuple[Path, int] | None:
+def saved_read(reads: Path, inbox: Path, *, offset: int | None = None) -> tuple[Path, int] | None:
     pane = os.environ.get("ORCA_PANE_KEY")
     if pane:
         source = str(inbox.resolve())
@@ -1113,7 +1125,8 @@ def saved_read(reads: Path, inbox: Path) -> tuple[Path, int] | None:
             except (OSError, ValueError):
                 continue
             if (isinstance(data, dict) and data.get("pane") == pane and data.get("inbox") == source
-                    and type(data.get("next_offset")) is int):
+                    and type(data.get("next_offset")) is int
+                    and (offset is None or data["next_offset"] == offset)):
                 return path.parent, data["next_offset"]
     return None
 

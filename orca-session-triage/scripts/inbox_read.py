@@ -1556,11 +1556,41 @@ def inherit_lead_watch(cursor: Path, seed: Path, reminded: set[str], announced: 
     return confirmed_through
 
 
-def live_ppid(pid: int) -> int | None:
+def process_parent(pid: int) -> tuple[int, str] | None:
     try:
-        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+        out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
                              capture_output=True, text=True, timeout=2).stdout.strip()
-        return int(out) if out.isdigit() else None
+        if not out:
+            return None
+        ppid_str, _, comm = out.partition(" ")
+        return (int(ppid_str), Path(comm.strip()).name) if ppid_str.isdigit() else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def effective_parent_pid(ppid: int) -> int:
+    pid = ppid
+    visited: set[int] = set()
+    while pid > 1 and pid not in visited:
+        visited.add(pid)
+        parent = process_parent(pid)
+        if parent is None:
+            return pid
+        grandparent, comm = parent
+        if comm not in ("uv", "env"):
+            return pid
+        pid = grandparent
+    return pid
+
+
+def watch_process_info(pid: int) -> tuple[int, str] | None:
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+        if not out:
+            return None
+        ppid_str, _, cmd = out.partition(" ")
+        return (int(ppid_str), cmd.strip()) if ppid_str.isdigit() else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
@@ -1575,13 +1605,17 @@ def format_watch_lock_error(cursor: Path, raw: str) -> str:
         return fallback
     if not isinstance(info, dict) or not isinstance(pid := info.get("pid"), int) or isinstance(pid, bool):
         return fallback
-    ppid = live_ppid(pid)
-    if ppid is None and isinstance(info.get("ppid"), int) and not isinstance(info.get("ppid"), bool):
-        ppid = info["ppid"]
+    proc = watch_process_info(pid)
+    if proc is None:
+        return fallback
+    live_parent, cmd = proc
+    if "inbox_read.py" not in cmd or "watch" not in cmd.split():
+        return fallback
+    ppid = effective_parent_pid(live_parent)
     details: list[str] = []
     if ppid == 1:
         details.append("親 PID 1＝起動元の shell が終了した孤立プロセス")
-    elif ppid is not None:
+    else:
         details.append(f"親 PID {ppid}")
     if started := info.get("started_at"):
         try:
@@ -1626,67 +1660,72 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
         lock.truncate()
         lock.write(json.dumps(lock_info, ensure_ascii=False))
         lock.flush()
-        if acknowledge:
-            state_file = watch_state(cursor)
-            state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
-            if (position := state.get("position")) is None:
-                raise ValueError("this terminal has no watch notification to acknowledge")
-            save_watch_checkpoint(confirmed_watch_state(cursor), state)
-            print(f"acknowledged watch notifications through {position}")
-            return
-        reminded, announced, last_exit = load_watch_state(cursor)
-        confirmed_through = inherit_lead_watch(cursor, seed, reminded, announced) if seed is not None else 0
-        me = os.environ.get("ORCA_TERMINAL_HANDLE")
-        if not me:
-            print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
-                  file=sys.stderr)
-        position = saved = int(cursor.read_text().strip())
-        batch: list[str] = []
-        urgent = False
-        batch_started = 0.0
-        while True:
-            if options.exit_on_event and os.getppid() == 1:
+        try:
+            if acknowledge:
+                state_file = watch_state(cursor)
+                state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+                if (position := state.get("position")) is None:
+                    raise ValueError("this terminal has no watch notification to acknowledge")
+                save_watch_checkpoint(confirmed_watch_state(cursor), state)
+                print(f"acknowledged watch notifications through {position}")
                 return
-            data = bytes_after(inbox, position)
-            complete = complete_end(data)
-            tagged = new_lines(inbox, position, data[:complete], me,
-                               confirmed_through=confirmed_through) if complete else []
-            lines = [line for line, _ in tagged]
-            urgent = urgent or any(immediate for _, immediate in tagged)
-            position += complete
-            now = datetime.now().astimezone()
-            claims = read_claims(claims_path())
-            asks = open_asks(inbox_entries(inbox), answered_ids(answers))
-            for ask in asks:
-                claim = ask_claim(ask, claims)
-                if claim:
-                    if (key := (ask.report["id"], claim.by, claim.at)) not in announced:
-                        announced.add(key)
-                        lines.append(f"伺い中 {claim.by}: {summary_line(ask.report)}")
-                    continue
-                age = minutes_since(ask.at, now)
-                if age is not None and age >= options.remind_after and ask.report["id"] not in reminded:
-                    reminded.add(ask.report["id"])
-                    lines.append(f"unanswered {age} min: {summary_line(ask.report)}")
-            if lines and not batch:
-                batch_started = time.monotonic()
-            batch.extend(lines)
-            gather = options.batch_seconds if urgent else max(options.batch_seconds, options.hold_seconds)
-            if options.once or not batch or time.monotonic() - batch_started >= gather:
-                if batch:
-                    print(batch_line(batch), flush=True)
-                    if options.exit_on_event:
-                        last_exit = now.isoformat(timespec="seconds")
-                    save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks}, last_exit,
-                                     position=position)
-                if batch or position != saved:
-                    save(cursor, position)
-                    saved = position
-                if options.once or batch and options.exit_on_event:
+            reminded, announced, last_exit = load_watch_state(cursor)
+            confirmed_through = inherit_lead_watch(cursor, seed, reminded, announced) if seed is not None else 0
+            me = os.environ.get("ORCA_TERMINAL_HANDLE")
+            if not me:
+                print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
+                      file=sys.stderr)
+            position = saved = int(cursor.read_text().strip())
+            batch: list[str] = []
+            urgent = False
+            batch_started = 0.0
+            while True:
+                if options.exit_on_event and effective_parent_pid(os.getppid()) == 1:
                     return
-                batch = []
-                urgent = False
-            time.sleep(options.interval)
+                data = bytes_after(inbox, position)
+                complete = complete_end(data)
+                tagged = new_lines(inbox, position, data[:complete], me,
+                                   confirmed_through=confirmed_through) if complete else []
+                lines = [line for line, _ in tagged]
+                urgent = urgent or any(immediate for _, immediate in tagged)
+                position += complete
+                now = datetime.now().astimezone()
+                claims = read_claims(claims_path())
+                asks = open_asks(inbox_entries(inbox), answered_ids(answers))
+                for ask in asks:
+                    claim = ask_claim(ask, claims)
+                    if claim:
+                        if (key := (ask.report["id"], claim.by, claim.at)) not in announced:
+                            announced.add(key)
+                            lines.append(f"伺い中 {claim.by}: {summary_line(ask.report)}")
+                        continue
+                    age = minutes_since(ask.at, now)
+                    if age is not None and age >= options.remind_after and ask.report["id"] not in reminded:
+                        reminded.add(ask.report["id"])
+                        lines.append(f"unanswered {age} min: {summary_line(ask.report)}")
+                if lines and not batch:
+                    batch_started = time.monotonic()
+                batch.extend(lines)
+                gather = options.batch_seconds if urgent else max(options.batch_seconds, options.hold_seconds)
+                if options.once or not batch or time.monotonic() - batch_started >= gather:
+                    if batch:
+                        print(batch_line(batch), flush=True)
+                        if options.exit_on_event:
+                            last_exit = now.isoformat(timespec="seconds")
+                        save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks}, last_exit,
+                                         position=position)
+                    if batch or position != saved:
+                        save(cursor, position)
+                        saved = position
+                    if options.once or batch and options.exit_on_event:
+                        return
+                    batch = []
+                    urgent = False
+                time.sleep(options.interval)
+        finally:
+            lock.seek(0)
+            lock.truncate()
+            lock.flush()
 
 
 def owner_line(run: dict) -> str:

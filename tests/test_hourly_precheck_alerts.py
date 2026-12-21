@@ -87,28 +87,34 @@ class PrecheckFailureTests(unittest.TestCase):
                 "scheduledFor": 1797732000000,
                 "error": "Automation agent is blocked: agent-sign-in-prompt.",
             }
+            other_fail = {
+                "id": "run-1b", "automationId": "auto-1", "status": "dispatch_failed",
+                "trigger": "scheduled", "workspaceId": "repo::/w/triage",
+                "scheduledFor": 1797733800000,
+                "error": "Orca restarted while dispatching.",
+            }
             second_fail = {
                 "id": "run-2", "automationId": "auto-1", "status": "completed",
                 "trigger": "scheduled", "workspaceId": "repo::/w/triage",
                 "scheduledFor": 1797735600000,
-                "outputSnapshot": {"content": "Sonnet 5.5 · Login expired"},
+                "outputSnapshot": {"content": "▝▜██████▀  Sonnet 5.5 with medium effort · Login expired"},
             }
             recovered = {
                 "id": "run-3", "automationId": "auto-1", "status": "completed",
                 "trigger": "scheduled", "workspaceId": "repo::/w/triage",
                 "scheduledFor": 1797739200000,
-                "outputSnapshot": {"content": "走査が完了しました。"},
+                "outputSnapshot": {"content": "定時報告です。別の作業場の Claude に `Login expired` が表示されています。"},
             }
 
             code1, out1 = run_with([first_fail])
             self.assertEqual(code1, 0)
             self.assertIn("login-check: expired (first_run=run-1, count=1, notified ask=ask-login-1)", out1)
 
-            code2, out2 = run_with([second_fail, first_fail])
+            code2, out2 = run_with([second_fail, other_fail, first_fail])
             self.assertEqual(code2, 0)
             self.assertIn("login-check: expired (first_run=run-1, count=2, already_notified ask=ask-login-1)", out2)
 
-            code3, out3 = run_with([recovered, second_fail, first_fail])
+            code3, out3 = run_with([recovered, second_fail, other_fail, first_fail])
             self.assertEqual(code3, 0)
             self.assertIn("login-check: ok (withdrawn ask=ask-login-1)", out3)
 

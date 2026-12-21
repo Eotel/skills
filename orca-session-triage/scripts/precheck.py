@@ -18,7 +18,10 @@ import sys
 
 NOTIFY = "~/.local/share/eotel-harness/current/bin/triage-notify"
 LOGIN_ALERT_STATE = "~/.cache/orca-session-triage/precheck-login-alert.json"
-LOGIN_EXPIRED_MARKERS = ("Login expired", "Not logged in")
+LOGIN_EXPIRED_LINE = re.compile(
+    r"^\s*(?:.*·\s*|[∷⚠⎿❌•❯]*\s*(?:(?:API\s+)?Error:\s*)?)(?:Login expired|Not logged in)"
+    r"(?:\s*·\s*(?:Please\s+)?run\s+/login)?\s*$"
+)
 
 
 def failed(error: Exception) -> None:
@@ -93,7 +96,7 @@ def is_login_expired_run(run: dict) -> bool:
         return True
     snapshot = run.get("outputSnapshot")
     content = snapshot.get("content") if isinstance(snapshot, dict) else None
-    return isinstance(content, str) and any(marker in content for marker in LOGIN_EXPIRED_MARKERS)
+    return isinstance(content, str) and any(LOGIN_EXPIRED_LINE.match(line) for line in content.splitlines())
 
 
 def same_automation_runs(runs: list[dict], workspace: str) -> tuple[str, list[dict]]:
@@ -132,6 +135,18 @@ def extract_ask_id(stdout: str) -> str | None:
     return None
 
 
+def withdraw_login_ask(notify: Path, ask_id: str, cwd: str | None) -> str | None:
+    try:
+        subprocess.run(
+            [str(notify), "--kind", "info", "--withdraws", ask_id,
+             "定時の作業場の Claude のログインが復旧し、定時の run が正常に完了したため、ログイン切れの伺いを取り下げます。"],
+            cwd=cwd, check=True, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return (getattr(error, "stderr", None) or str(error)).strip().rpartition("\n")[-1]
+    return None
+
+
 def check_login_expiry(runs: list[dict], workspace: str, state_path: Path, notify: Path) -> str:
     scope, matched = same_automation_runs(runs, workspace)
     relevant = [run for run in matched
@@ -142,16 +157,20 @@ def check_login_expiry(runs: list[dict], workspace: str, state_path: Path, notif
     active_alert = state.get(scope)
     cwd = workspace if Path(workspace).is_dir() else None
     if is_login_expired_run(relevant[0]):
-        streak: list[dict] = []
+        outage_runs: list[dict] = []
         for run in relevant:
-            if not is_login_expired_run(run):
+            if run.get("status") == "completed" and not is_login_expired_run(run):
                 break
-            streak.append(run)
-        first = streak[-1]
+            if is_login_expired_run(run):
+                outage_runs.append(run)
+        first = outage_runs[-1]
         key = str(first.get("id") or first.get("scheduledFor") or first.get("startedAt") or "unknown")
-        count = len(streak)
+        count = len(outage_runs)
         if active_alert and active_alert.get("first_run_id") == key:
             return f"login-check: expired (first_run={key}, count={count}, already_notified ask={active_alert.get('ask_id') or '-'})"
+        if active_alert and (stale_ask := active_alert.get("ask_id")):
+            if error_detail := withdraw_login_ask(notify, stale_ask, cwd):
+                return f"login-check: expired (first_run={key}, count={count}, withdraw_failed ask={stale_ask}, error={error_detail})"
         when = run_time_label(first)
         message = (f"定時の作業場の Claude のログインが切れています（{when} から {count} 回の定時が止まりました）。"
                    "指揮のタブも同じアカウントなら止まっています。どちらかのタブで /login を実行してください")
@@ -171,15 +190,8 @@ def check_login_expiry(runs: list[dict], workspace: str, state_path: Path, notif
     if relevant[0].get("status") == "completed" and active_alert:
         ask_id = active_alert.get("ask_id")
         if ask_id:
-            try:
-                subprocess.run(
-                    [str(notify), "--kind", "info", "--withdraws", ask_id,
-                     "定時の作業場の Claude のログインが復旧し、定時の run が正常に完了したため、ログイン切れの伺いを取り下げます。"],
-                    cwd=cwd, check=True, capture_output=True, text=True, timeout=30,
-                )
-            except (OSError, subprocess.SubprocessError) as error:
-                detail = (getattr(error, "stderr", None) or str(error)).strip().rpartition("\n")[-1]
-                return f"login-check: ok (withdraw_failed ask={ask_id}, error={detail})"
+            if error_detail := withdraw_login_ask(notify, ask_id, cwd):
+                return f"login-check: ok (withdraw_failed ask={ask_id}, error={error_detail})"
         state.pop(scope, None)
         try:
             save_login_state(state_path, state)

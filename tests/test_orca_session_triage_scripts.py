@@ -14569,18 +14569,35 @@ class InboxReadTests(unittest.TestCase):
             self.assertIn("端末 term_lead1", conflict.stderr)
             self.assertIn("pkill -f 'inbox watch'", conflict.stderr)
 
+            # An older watch (or stale dead-PID metadata) must not suggest killing a dead/unrelated PID.
+            once_run = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                      capture_output=True, text=True, env=env)
+            self.assertEqual(once_run.returncode, 0, once_run.stderr)
+            with lock_path.open("a+", encoding="utf-8") as legacy_lock:
+                fcntl.flock(legacy_lock, fcntl.LOCK_EX)
+                legacy_lock.seek(0)
+                legacy_lock.truncate()
+                legacy_lock.write(json.dumps({"pid": 99999999, "ppid": 1, "started_at": "2026-12-21T10:00:00+09:00"}))
+                legacy_lock.flush()
+                stale_conflict = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                                capture_output=True, text=True, env=env)
+            self.assertEqual(stale_conflict.returncode, 1)
+            self.assertIn("another watch reads", stale_conflict.stderr)
+            self.assertNotIn("kill 99999999", stale_conflict.stderr)
+
             orphan_cursor = Path(root) / "orphan.offset"
             orphan_cursor.write_text("0")
             pidfile = Path(root) / "orphan.pid"
             orphan_env = {**env, "TRIAGE_READ_OFFSET": str(orphan_cursor)}
+            # Launch via the executable path (shebang `uv run`) so parent-ancestry orphan detection is exercised.
             subprocess.run([
                 sys.executable, "-c",
-                f"import subprocess, sys; p = subprocess.Popen([sys.executable, {str(script)!r}, 'watch', "
+                f"import subprocess; p = subprocess.Popen([{str(script)!r}, 'watch', "
                 "'--exit-on-event', '--interval', '0.05'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
                 f"stderr=subprocess.DEVNULL); open({str(pidfile)!r}, 'w').write(str(p.pid))",
             ], env=orphan_env, check=True)
             child_pid = int(pidfile.read_text().strip())
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 10
             exited = False
             while time.monotonic() < deadline:
                 try:

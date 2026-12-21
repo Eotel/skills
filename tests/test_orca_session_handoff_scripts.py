@@ -757,6 +757,82 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertTrue(self.sent.exists())
 
+    def test_send_matches_explicit_since_scan_and_detects_screen_only_recovery(self) -> None:
+        first = json.dumps({"id": "m1", "ts": "2026-12-20T12:00:00+09:00", "kind": "info", "text": "one"}) + "\n"
+        second = json.dumps({"id": "m2", "ts": "2026-12-20T12:10:00+09:00", "kind": "info", "text": "two"}) + "\n"
+        self.inbox.write_text(first + second)
+        first_offset = len(first.encode())
+        first_read = self.root / "reads" / "20261221T010000Z-first"
+        second_read = self.root / "reads" / "20261221T010500Z-second"
+        first_read.mkdir(parents=True)
+        second_read.mkdir(parents=True)
+        (first_read / "inbox.json").write_text(json.dumps({
+            "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": first_offset,
+        }))
+        (first_read / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": "You've hit your limit",
+            "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
+            "pending_questions": [],
+            "queued_input": [],
+        }, ensure_ascii=False))
+        (second_read / "inbox.json").write_text(json.dumps({
+            "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": len((first + second).encode()),
+        }))
+        (second_read / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": None,
+            "final": {"at": "2026-12-20T13:08:00+09:00", "text": "後の発言"},
+            "pending_questions": [],
+            "queued_input": [],
+        }, ensure_ascii=False))
+        lead = self.projects / "-w-triage-lead" / "s.jsonl"
+        lead.parent.mkdir(parents=True)
+        error_text = "API Error: Your computer went to sleep mid-response. The response above may be incomplete."
+        lead.write_text("\n".join([
+            json.dumps({"type": "assistant", "timestamp": "2026-12-20T03:00:00Z",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "前の発言"}]}}, ensure_ascii=False),
+            json.dumps({"type": "assistant", "timestamp": "2026-12-20T03:01:00Z", "isApiErrorMessage": True,
+                        "error": "server_error",
+                        "message": {"role": "assistant", "model": "<synthetic>",
+                                    "content": [{"type": "text", "text": error_text}]}}, ensure_ascii=False),
+        ]) + "\n")
+        screen_tail = [
+            error_text,
+            "⏺ 別アカウントで再開しました",
+            "✽ Transmuting… (1m 02s · ↓ 1.2k tokens · thinking with high effort)",
+        ]
+        orca = self.root / "orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [{'path': '/w/triage-lead', 'worktreeId': 'lead', "
+            "'agents': [{'agentType': 'claude', 'state': 'working'}]}]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [{'worktreeId': 'lead', 'handle': 'term_lead', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "elif args[:2] == ['terminal', 'read']:\n"
+            f"    print(json.dumps({{'terminal': {{'source': 'screen', 'tail': {screen_tail!r}}}}}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n"
+        )
+        orca.chmod(0o755)
+        common = ("--since", str(first_offset), "--reads-dir", str(self.root / "reads"),
+                  "--lead-worktree", "/w/triage-lead", "--orca", str(orca))
+        env = {"ORCA_PANE_KEY": "tab:leaf"}
+
+        refused = self.run_tool(*common, env=env)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("走査の後に指揮が発言しました", refused.stderr)
+        self.assertIn("別アカウントで再開しました", refused.stderr)
+        self.assertFalse(self.sent.exists())
+        seen_line = next(line for line in refused.stderr.splitlines() if line.startswith("--seen lead-resumed:screen:"))
+        token = seen_line.removeprefix("--seen ")
+
+        accepted = self.run_tool(*common, "--seen", token, env=env)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue(self.sent.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
