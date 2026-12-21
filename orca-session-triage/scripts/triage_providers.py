@@ -228,6 +228,8 @@ class RunSchedule:
                 continue
             identifier = (run.get("usage") or {}).get("providerSessionId")
             workspace = run.get("workspaceId", "")
+            if isinstance(identifier, str) and identifier:
+                self.claimed.add(identifier)
             if run.get("trigger", "scheduled") != "scheduled":
                 if isinstance(identifier, str):
                     self.manual_ids.add(identifier)
@@ -237,8 +239,9 @@ class RunSchedule:
                         saved[workspace] = agent_sessions(Path(path))
                     if session := saved.get(workspace, {}).get(pane):
                         self.manual_ids.add(session.id)
-            if isinstance(identifier, str) and identifier:
-                self.claimed.add(identifier)
+                        continue
+                if isinstance(identifier, str) and identifier:
+                    continue
             if isinstance(started := run.get("startedAt"), (int, float)):
                 starts = self.starts.setdefault(workspace, {})
                 starts[started] = starts.get(started, True) and bool(identifier)

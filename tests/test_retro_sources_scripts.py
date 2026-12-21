@@ -149,20 +149,33 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         workspace = str(Path(HOURLY).resolve())
         project = scan_sessions.claude_project_dir(self.home / ".claude/projects", workspace)
         project.mkdir(parents=True, exist_ok=True)
-        for name, minute in (("reserved", 8), ("delayed", 10), ("later", 12)):
+        for name, minute in (("reserved", 8), ("manual", 9), ("delayed", 10), ("later", 12)):
             (project / f"{name}.jsonl").write_text(json.dumps({
                 "type": "user", "timestamp": f"{DAY}T08:{minute:02}:09+09:00",
                 "message": {"content": "/orca-session-triage hourly"},
             }) + "\n")
         runs: list[dict] = [{"workspaceId": f"repo::{workspace}", "status": "completed", "startedAt": at}
                 for at in (ms(9), ms(8) + 87000, ms(7))]
+        runs.append({"workspaceId": f"repo::{workspace}", "status": "completed", "trigger": "manual",
+                     "startedAt": ms(8) + 530000, "usage": {"providerSessionId": "manual"}})
         runs[2]["usage"] = {"providerSessionId": "reserved", "provider": "claude"}
         runs.append({"workspaceId": f"repo::{workspace}", "status": "skipped_precheck",
                      "startedAt": ms(8) + 540000})
-        with patch.object(retro_sources, "automation_history", return_value=runs):
-            day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
-                                        lead=None, home=self.home, today=DAY)
-        self.assertEqual([row.session for row in day.sources], ["reserved", "delayed", ""])
+        manual = runs[3]
+        session = {"worktreeId": manual["workspaceId"], "providerSession": {
+            "id": "manual", "transcriptPath": str(project / "manual.jsonl"),
+        }}
+        for source in ("run", "pane", "unknown"):
+            if source == "pane":
+                manual.pop("usage")
+                manual["terminalPaneKey"] = "manual-pane"
+            panes = {"manual-pane": session} if source == "pane" else {}
+            with patch.object(retro_sources, "automation_history", return_value=runs), \
+                    patch("orca_agent_status.pane_entries", return_value=panes):
+                day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
+                                            lead=None, home=self.home, today=DAY)
+            expected = "" if source == "unknown" else "delayed"
+            self.assertEqual([row.session for row in day.sources], ["reserved", expected, ""], source)
 
     def test_matching_excludes_manual_runs_midnight_and_hidden_owners(self) -> None:
         workspace = str(Path(HOURLY).resolve())

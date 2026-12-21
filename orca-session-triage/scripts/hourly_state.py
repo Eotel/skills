@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -2739,6 +2740,21 @@ def ref_delivered(ask_id: str, ref: str, records: list[dict[str, Any]], *,
     return False
 
 
+def delivery_lock_path() -> Path:
+    inbox = inbox_read.paths()[0].absolute()
+    if inbox == Path.home() / ".cache/orca-briefs/triage-inbox.jsonl":
+        inbox = Path.home() / ".local/state/eotel-harness/briefs/triage-inbox.jsonl"
+    return inbox.with_name(inbox.name + ".auto-proceed") / "answer.lock"
+
+
+def save_delivery_answer(state_path: Path, ask_id: str, answer_text: str) -> Path:
+    digest = hashlib.sha256(answer_text.encode("utf-8")).hexdigest()[:8]
+    path = state_path.parent / "answer-deliveries" / f"{ask_id[:12]}-{digest}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    retro.atomic_text(path, answer_text + "\n")
+    return path
+
+
 def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], state_path: Path,
                           send_bin: Path, notices: list[str]) -> None:
     entries = inbox_entries()
@@ -2924,7 +2940,6 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
         if not target:
             notices.append(f"配達に失敗しました（ask {','.join(pending_refs)}）: 送り先の作業場が不明です")
             continue
-        digest = hashlib.sha256(answer_text.encode("utf-8")).hexdigest()[:8]
         if ask_id in paired_ids:
             existing_failures = load_record_failures(state_path)
             prior_recoveries = [
@@ -2939,10 +2954,8 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
                 notices.append(f"配達済み・記録のみ失敗（再送不要）（{target} / ask {','.join(pending_refs)}）: "
                                f"記録だけを再試行してください: {cmds}")
                 continue
-        answer_path = state_path.parent / "answer-deliveries" / f"{ask_id[:12]}-{digest}.txt"
         try:
-            answer_path.parent.mkdir(parents=True, exist_ok=True)
-            retro.atomic_text(answer_path, answer_text + "\n")
+            answer_path = save_delivery_answer(state_path, ask_id, answer_text)
         except OSError as error:
             notices.append(f"配達に失敗しました（{target} / ask {','.join(pending_refs)}）: 回答ファイルを保存できません: {error}")
             continue
@@ -3544,7 +3557,9 @@ def main(argv: list[str] | None = None) -> int:
                 except READ_ERRORS as error:
                     comment_here = False
                     notices.append(f"定時の作業場かを Orca から読めず、Orca のコメントを書いていない: {error}")
-        with (path.parent / (path.name + ".lock")).open("a+") as lock:
+        sync_answers = args.action in ("answered", "answered-many") and path.resolve() == Path(DEFAULT_STATE).expanduser().resolve()
+        delivery_lock = retro.locked(delivery_lock_path()) if sync_answers else nullcontext()
+        with delivery_lock, (path.parent / (path.name + ".lock")).open("a+") as lock:
             read_only = ("show", "get", "pending", "asking", "left-now", "requests-needing-owner")
             writes = args.action not in read_only or intake is not None
             fcntl.flock(lock, fcntl.LOCK_EX if writes else fcntl.LOCK_SH)
@@ -3647,7 +3662,6 @@ def main(argv: list[str] | None = None) -> int:
             for workspace in commented:
                 data["comments"].setdefault(workspace, {"run": None})
             planned_answers = []
-            sync_answers = args.action in ("answered", "answered-many") and path.resolve() == Path(DEFAULT_STATE).expanduser().resolve()
             save_correction = writes and sync_answers and any(item.get("replaced") for item in items)
             retry = "answered-many --skip-recorded"
             if save_correction:
