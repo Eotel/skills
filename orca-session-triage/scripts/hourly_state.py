@@ -2445,6 +2445,8 @@ def extract_part_text(text: str | None, number: int | None, q_count: int) -> str
         parsed = parse_numbered_answers(text, q_count)
         if parsed:
             return parsed.get(number)
+        if re.match(r"^\s*\d+\s*[:：]", text):
+            return None
     return text
 
 
@@ -2886,29 +2888,26 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
                             break
                         continue
                 rep_at = scan_sessions.parse_time(rep_str) if rep_str else None
+                effective = extract_part_text(ans_text, number, q_count) if is_whole_part else ans_text
+                if not effective:
+                    notices.append(f"ask {ref} の回答を特定できないため、自動配達を保留します")
+                    whole_held = True
+                    break
                 if ref_delivered(ask_id, ref, answer_entries, after=rep_at, answer_at=rep_str,
-                                 expected_answer=ans_text or None, q_count=q_count):
+                                 expected_answer=effective, q_count=q_count):
                     continue
-                pending_items.append((ref, ans_text, number, is_whole_part, rep_str))
+                pending_items.append((ref, effective, number, is_whole_part, rep_str))
             if whole_held or not pending_items:
                 continue
             pending_refs = [ref for ref, _, _, _, _ in pending_items]
-            eff_items: list[tuple[str, str, int | None, bool, str | None]] = []
-            for ref, ans_text, number, is_whole_part, rep_str in pending_items:
-                eff_text = extract_part_text(ans_text, number, q_count) if is_whole_part else ans_text
-                if not eff_text:
-                    notices.append(f"ask {ref} の回答がないため、自動配達を保留します")
-                    break
-                part_texts[ref] = eff_text
+            for ref, text, _, _, rep_str in pending_items:
+                part_texts[ref] = text
                 replaced_ats[ref] = rep_str
-                eff_items.append((ref, eff_text, number, is_whole_part, rep_str))
-            if len(eff_items) != len(pending_items):
-                continue
             existing_failures = load_record_failures(state_path)
             recovered_refs: list[str] = []
             recovered_cmds: list[str] = []
             send_items: list[tuple[str, str, int | None, bool, str | None]] = []
-            for item_tuple in eff_items:
+            for item_tuple in pending_items:
                 ref = item_tuple[0]
                 rec_cmd = matching_record_failure(
                     existing_failures, ask_id, ref, answer_entries,

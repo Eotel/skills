@@ -954,9 +954,7 @@ def record_valid_answers(hook_input: dict[str, Any], entries: list[dict]) -> dic
                        "。新しい ask の本文と選択肢を読み、答えが今の問いに合うかを確かめてから記録し、担当へ送ってください。")
     if hook_input.get("tool_name") == "AskUserQuestion":
         try:
-            with retro.locked(hourly_state.delivery_lock_path()):
-                record_call_answers(hook_input, state_dir, hourly_state.inbox_entries(), set(noted),
-                                    set(backlog_problems) | set(reissued))
+            record_call_answers(hook_input, state_dir, entries, set(noted), set(backlog_problems) | set(reissued))
         except ValueError as error:
             reasons.append(str(error))
         except (OSError, KeyError, TypeError) as error:
@@ -1542,11 +1540,14 @@ def main(handoffs_dir: Path | None = None) -> int:
     orca = os.environ.get("ORCA_CLI_COMMAND", "orca")
     if hook_input.get("hook_event_name") == "PostToolUse":
         try:
-            entries = (hourly_state.inbox_entries() if hook_input.get("tool_name") == "AskUserQuestion"
-                       and (hook_input.get("tool_response") or {}).get("answers") else [])
-        except (OSError, AttributeError):
-            entries = []
-        decision = record_valid_answers(hook_input, entries)
+            if hook_input.get("tool_name") == "AskUserQuestion" and (hook_input.get("tool_response") or {}).get("answers"):
+                with retro.locked(hourly_state.delivery_lock_path()):
+                    decision = record_valid_answers(hook_input, hourly_state.inbox_entries())
+            else:
+                decision = record_valid_answers(hook_input, [])
+        except (OSError, AttributeError) as error:
+            print(f"stop_check: 回答を記録できません: {error}", file=sys.stderr)
+            return 0
         if decision:
             json.dump(decision, sys.stdout, ensure_ascii=False)
         return 0

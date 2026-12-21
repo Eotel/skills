@@ -288,11 +288,10 @@ def numbered_delivery(ids: list[str], answer: str, records: dict[str, dict], ent
             return {}
         original = answer_text(parts)
         if parts[0]["id"] == ask_id and count > 1:
-            parsed = hourly_state.parse_numbered_answers(original, count)
-            if parsed is not None and number not in parsed:
+            part = hourly_state.extract_part_text(original, number, count)
+            if part is None:
                 raise ValueError(f"ask {ref}: missing numbered answer")
-            if parsed:
-                original = parsed[number]
+            original = part
         expected[number] = original.strip()
     by_ref = {f"{ask_id}:{number}": text for number, text in expected.items()}
     if ids != [ask_id] and set(ids) != set(by_ref):
