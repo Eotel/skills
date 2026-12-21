@@ -122,6 +122,7 @@ class LanePresence:
     has_agent_tab: bool | None
     terminal_handles: frozenset[str] = frozenset()
     worktree_id: str | None = None
+    worktree_ids: frozenset[str] = frozenset()
     ambiguous_candidates: tuple[tuple[str | None, str], ...] = ()
 
 
@@ -1120,6 +1121,24 @@ def url_in_text(url: str, text: str) -> bool:
     return bool(re.search(rf"{re.escape(url)}(?![0-9A-Za-z_-])", text))
 
 
+def consolidate_worktree_matches(
+    rows: list[dict], terminals: list[dict], default_env: str | None = None,
+) -> list[tuple[str | None, str, bool, frozenset[str], str | None, frozenset[str]]]:
+    grouped: dict[tuple[str | None, str], list[dict]] = {}
+    for row in rows:
+        env = str(row.get("environment") or "") or default_env
+        path = str(row.get("path") or row.get("worktreeId") or "")
+        grouped.setdefault((env, path), []).append(row)
+    consolidated: list[tuple[str | None, str, bool, frozenset[str], str | None, frozenset[str]]] = []
+    for (env, path), group in grouped.items():
+        has_tab = any(worktree_has_tab(row, terminals) for row in group)
+        handles = frozenset().union(*(worktree_terminal_handles(row, terminals) for row in group))
+        wt_ids = frozenset(str(row.get("worktreeId") or "") for row in group if row.get("worktreeId"))
+        wt_id = next((str(row.get("worktreeId") or "") for row in group if row.get("worktreeId")), None) or None
+        consolidated.append((env, path, has_tab, handles, wt_id, wt_ids))
+    return consolidated
+
+
 def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LanePresence:
     scan_rows: list[dict] = []
     if read_dir is not None and (scan_file := read_dir / "scan.json").is_file():
@@ -1130,14 +1149,12 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
         except (OSError, ValueError):
             scan_rows = []
     scan_matches = [row for row in scan_rows if worktree_matches(row, owner)]
-    if len(scan_matches) > 1:
-        candidates = tuple(
-            (str(row.get("environment") or "") or None, str(row.get("path") or row.get("worktreeId") or ""))
-            for row in scan_matches
-        )
+    scan_consolidated = consolidate_worktree_matches(scan_matches, [])
+    if len(scan_consolidated) > 1:
+        candidates = tuple((env, path) for env, path, _, _, _, _ in scan_consolidated)
         return LanePresence(owner, None, False, ambiguous_candidates=candidates)
-    scan_match = scan_matches[0] if scan_matches else None
-    environment = str(scan_match.get("environment") or "") or None if scan_match else (
+    scan_entry = scan_consolidated[0] if scan_consolidated else None
+    environment = scan_entry[0] if scan_entry else (
         owner.partition("::")[0] if "::" in owner else None
     )
     extra = ["--environment", environment] if environment else []
@@ -1147,29 +1164,23 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
         terminals = [term for term in (scan_sessions.orca_payload(orca, ["terminal", "list", *extra]).get("terminals") or [])
                      if isinstance(term, dict)]
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        if scan_match is not None:
-            return LanePresence(str(scan_match.get("path") or owner), environment,
-                                worktree_has_tab(scan_match, []), worktree_terminal_handles(scan_match, []),
-                                str(scan_match.get("worktreeId") or "") or None)
+        if scan_entry is not None:
+            env, path, has_tab, handles, wt_id, wt_ids = scan_entry
+            return LanePresence(path or owner, env, has_tab, handles, wt_id, wt_ids)
         target = owner.partition("::")[2] if "::" in owner else owner
         return LanePresence(target, environment, None)
     live_matches = [row for row in worktrees if worktree_matches(row, owner, default_env=environment)]
-    if len(live_matches) > 1:
-        candidates = tuple(
-            (str(row.get("environment") or "") or environment, str(row.get("path") or row.get("worktreeId") or ""))
-            for row in live_matches
-        )
+    live_consolidated = consolidate_worktree_matches(live_matches, terminals, default_env=environment)
+    if len(live_consolidated) > 1:
+        candidates = tuple((env, path) for env, path, _, _, _, _ in live_consolidated)
         target = owner.partition("::")[2] if "::" in owner else owner
         return LanePresence(target, environment, False, ambiguous_candidates=candidates)
-    live_match = live_matches[0] if live_matches else None
-    if live_match is not None:
-        return LanePresence(str(live_match.get("path") or owner), environment,
-                            worktree_has_tab(live_match, terminals), worktree_terminal_handles(live_match, terminals),
-                            str(live_match.get("worktreeId") or "") or None)
-    if scan_match is not None:
-        return LanePresence(str(scan_match.get("path") or owner), environment, False,
-                            worktree_terminal_handles(scan_match, []),
-                            str(scan_match.get("worktreeId") or "") or None)
+    if live_consolidated:
+        env, path, has_tab, handles, wt_id, wt_ids = live_consolidated[0]
+        return LanePresence(path or owner, env, has_tab, handles, wt_id, wt_ids)
+    if scan_entry is not None:
+        env, path, _, handles, wt_id, wt_ids = scan_entry
+        return LanePresence(path or owner, env, False, handles, wt_id, wt_ids)
     target = owner.partition("::")[2] if "::" in owner else owner
     return LanePresence(target, environment, False)
 
@@ -1180,7 +1191,8 @@ def destination_key(target: str, environment: str | None) -> str:
 
 def event_matches_presence(presence: LanePresence, worktree_value: str, repo_value: str,
                            worktree_id_value: str) -> bool:
-    if presence.worktree_id and worktree_id_value and worktree_id_value == presence.worktree_id:
+    known_ids = presence.worktree_ids | ({presence.worktree_id} if presence.worktree_id else set())
+    if worktree_id_value and worktree_id_value in known_ids:
         return True
     if not worktree_value:
         return False

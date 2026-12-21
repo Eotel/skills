@@ -2792,6 +2792,110 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assertEqual(allowed.stdout.strip(), "", allowed.stdout)
 
+        # 4. Backlog pair: (a) part-1 correction record-only failure does NOT resend on retry despite earlier part-2 delivery;
+        # (b) numbered multiline supplement delivers & unblocks, while ambiguous unnumbered 3-line correction blocks Stop.
+        t4 = "2026-11-14T09:15:00+00:00"
+        f_p1_fail = self.root / "pair-p1-fail.txt"
+        f_p1_fail.write_text("保留する", encoding="utf-8")
+        send_mode.write_text("record_failed", encoding="utf-8")
+        send_at.write_text(t4, encoding="utf-8")
+        corr_p1_fail = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={t4!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q1['id']!r}, "
+            f"'--answer-file', {str(f_p1_fail)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr_p1_fail.returncode, 0, corr_p1_fail.stderr)
+        count_after_fail = len(sent_log.read_text(encoding="utf-8").splitlines())
+        retry_p1 = self.run_tool("hourly_state.py", "answered", "--id", q1["id"],
+                                 "--answer-file", str(f_p1_fail), "--answered-at", self.AT)
+        self.assertEqual(retry_p1.returncode, 0, retry_p1.stderr)
+        self.assertIn("再送不要", retry_p1.stderr)
+        self.assertEqual(len(sent_log.read_text(encoding="utf-8").splitlines()), count_after_fail)
+
+        t5 = "2026-11-14T09:20:00+00:00"
+        f_multi_sup = self.root / "pair-multi-sup.txt"
+        f_multi_sup.write_text("1: 待つ\n2: 補足1行目\n補足2行目", encoding="utf-8")
+        send_mode.write_text("ok", encoding="utf-8")
+        send_at.write_text(t5, encoding="utf-8")
+        corr_ms = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={t5!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q_whole['id']!r}, "
+            f"'--answer-file', {str(f_multi_sup)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr_ms.returncode, 0, corr_ms.stderr)
+        self.assertEqual(self.run_tool("stop_check.py", stdin=json.dumps(stop_hook)).stdout.strip(), "")
+
+        t6 = "2026-11-14T09:25:00+00:00"
+        f_ambig = self.root / "pair-ambig.txt"
+        f_ambig.write_text("待つ\n補足1\n補足2", encoding="utf-8")
+        corr_amb = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={t6!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q_whole['id']!r}, "
+            f"'--answer-file', {str(f_ambig)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr_amb.returncode, 0, corr_amb.stderr)
+        blocked_amb = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(json.loads(blocked_amb.stdout)["decision"], "block")
+
+        # 5. Normal multi-question ask: whole-ask record failure guides recovery in Stop hook; mixed batch doesn't double
+        # numbers or resend already-recorded-failed part 1; legacy doubled-number recovery suppresses resend.
+        ask_norm2 = "b4444444-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_norm2, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "通常2問", "questions": [self.question, self.question],
+        }])
+        self.answers.write_text("", encoding="utf-8")
+        self.state.unlink()
+        sent_log.write_text("", encoding="utf-8")
+        qn_whole = self.ask(key=f"answer:worker::{ask_norm2}", covers=[f"answer:worker::{ask_norm2}"])
+        f_nw = self.root / "norm2-whole.txt"
+        f_nw.write_text("1: 待つ\n2: 補足なし", encoding="utf-8")
+        send_mode.write_text("record_failed", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", qn_whole["id"],
+                                       "--answer-file", str(f_nw), "--answered-at", self.AT).returncode, 0)
+        stop_nw = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertIn("record-sent-answer", json.loads(stop_nw.stdout)["reason"])
+
+        # Mixed batch with part-1 already record-failed sends only part-2 without doubling numbers.
+        ask_mix = "b5555555-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_mix, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "混在2問", "questions": [self.question, self.question],
+        }])
+        self.answers.write_text("", encoding="utf-8")
+        self.state.unlink()
+        sent_log.write_text("", encoding="utf-8")
+        qx_whole = self.ask(key=f"answer:worker::{ask_mix}", covers=[f"answer:worker::{ask_mix}"])
+        qx1 = self.ask(key=f"answer:worker::{ask_mix}:1", covers=[f"answer:worker::{ask_mix}:1"])
+        send_mode.write_text("record_failed", encoding="utf-8")
+        f_x1 = self.root / "mix-1.txt"
+        f_x1.write_text("待つ", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", qx1["id"],
+                                       "--answer-file", str(f_x1), "--answered-at", self.AT).returncode, 0)
+        send_mode.write_text("ok", encoding="utf-8")
+        mix_batch = "\n".join([
+            json.dumps({"id": qx1["id"], "answer": "待つ", "answered_at": self.AT}, ensure_ascii=False),
+            json.dumps({"id": qx_whole["id"], "answer": "1: 待つ\n2: 補足なし", "answered_at": self.AT}, ensure_ascii=False),
+        ])
+        res_mix = self.run_tool("hourly_state.py", "answered-many", stdin=mix_batch)
+        self.assertEqual(res_mix.returncode, 0, res_mix.stderr)
+        mix_sends = [json.loads(row) for row in sent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(mix_sends), 2, mix_sends)
+        self.assertEqual(mix_sends[1]["ask_ids"], [f"{ask_mix}:2"])
+        self.assertEqual(mix_sends[1]["body"], "2: 補足なし")
+
 
 if __name__ == "__main__":
     unittest.main()

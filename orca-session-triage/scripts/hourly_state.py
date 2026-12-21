@@ -2382,16 +2382,21 @@ def recorded_backlog_pair_state(
             second: tuple[str, str | None] = (parts["2"], None)
             if whole_correction is not None:
                 whole_idx, whole_ts, whole_text = whole_correction
-                lines = [line.strip() for line in whole_text.splitlines() if line.strip()]
-                if len(lines) == 2:
-                    c1 = re.sub(r"^1\s*[:：.]\s*", "", lines[0]).strip() or lines[0]
-                    c2 = re.sub(r"^2\s*[:：.]\s*", "", lines[1]).strip() or lines[1]
-                    first = ((corrections["1"][2], corrections["1"][1])
-                             if "1" in corrections and corrections["1"][0] > whole_idx else (c1, whole_ts))
-                    second = ((corrections["2"][2], corrections["2"][1])
-                              if "2" in corrections and corrections["2"][0] > whole_idx else (c2, whole_ts))
-                    return first, second
-                return "ambiguous_whole_correction"
+                parsed_pair = parse_numbered_answers(whole_text, 2)
+                if parsed_pair and 1 in parsed_pair and 2 in parsed_pair:
+                    c1, c2 = parsed_pair[1], parsed_pair[2]
+                else:
+                    lines = [line.strip() for line in whole_text.splitlines() if line.strip()]
+                    if len(lines) == 2:
+                        c1 = re.sub(r"^1\s*[:：.]\s*", "", lines[0]).strip() or lines[0]
+                        c2 = re.sub(r"^2\s*[:：.]\s*", "", lines[1]).strip() or lines[1]
+                    else:
+                        return "ambiguous_whole_correction"
+                first = ((corrections["1"][2], corrections["1"][1])
+                         if "1" in corrections and corrections["1"][0] > whole_idx else (c1, whole_ts))
+                second = ((corrections["2"][2], corrections["2"][1])
+                          if "2" in corrections and corrections["2"][0] > whole_idx else (c2, whole_ts))
+                return first, second
             if "1" in corrections:
                 first = (corrections["1"][2], corrections["1"][1])
             if "2" in corrections:
@@ -2428,6 +2433,16 @@ def parse_numbered_answers(text: str, q_count: int) -> dict[int, str] | None:
     if not parsed:
         return None
     return {num: "\n".join(lines).strip() for num, lines in parsed.items()}
+
+
+def extract_part_text(text: str | None, number: int | None, q_count: int) -> str | None:
+    if not text:
+        return text
+    if number is not None and q_count > 1:
+        parsed = parse_numbered_answers(text, q_count)
+        if parsed and number in parsed:
+            return parsed[number]
+    return text
 
 
 def recorded_answer_matches(
@@ -2531,6 +2546,7 @@ def save_record_failure(
     part_texts: Mapping[str, str] | None = None,
     revisions: Mapping[str, tuple[int, str, str] | None] | None = None,
     replaced_ats: Mapping[str, str | None] | None = None,
+    records_len: int | None = None,
 ) -> None:
     path = record_failures_path(state_path)
     recovery, recovery_argv = extract_recovery_command(output)
@@ -2553,6 +2569,7 @@ def save_record_failure(
             "answer_ts": rev[1] if rev is not None else None,
             "answer_how": rev[2] if rev is not None else None,
             "replaced_at": (replaced_ats or {}).get(ref),
+            "records_len": records_len,
             "at": stamp(),
         }
     try:
@@ -2617,11 +2634,18 @@ def matching_record_failure(
     is_new_format = "answer_index" in entry or "part_text" in entry
     if is_new_format:
         saved_index = entry.get("answer_index")
+        saved_len = entry.get("records_len")
         if rev is not None and isinstance(saved_index, int):
             if saved_index != rev[0] or entry.get("answer_ts") != rev[1]:
-                return None
+                if any(
+                    idx > saved_index and rec.get("id") in (ref, ask_id)
+                    and rec.get("how") == inbox_read.HOURLY_CORRECTION
+                    for idx, rec in enumerate(records)
+                ):
+                    return None
+            cutoff = saved_len if isinstance(saved_len, int) else saved_index + 1
             if any(
-                idx > saved_index and rec.get("id") in (ref, ask_id)
+                idx >= cutoff and rec.get("id") in (ref, ask_id)
                 and rec.get("how") in inbox_read.DELIVERY_ANSWERS | inbox_read.LANE_ANSWERS
                 for idx, rec in enumerate(records)
             ):
@@ -2649,8 +2673,21 @@ def matching_record_failure(
         recorded_ans = _argv_answer_option(argv)
         if recorded_ans is not None and recorded_ans.strip() != part_text.strip():
             _, _, part_str = ref.partition(":")
-            parsed = parse_numbered_answers(recorded_ans, 0)
-            if not (part_str.isdigit() and parsed and parsed.get(int(part_str)) == part_text.strip()):
+            matched_part = False
+            if part_str.isdigit():
+                num = int(part_str)
+                parsed = parse_numbered_answers(recorded_ans, 0)
+                if parsed and parsed.get(num) == part_text.strip():
+                    matched_part = True
+                else:
+                    raw_lines = [line.strip() for line in recorded_ans.splitlines() if line.strip()]
+                    expected_lines = [
+                        f"{num}: {part_text.strip()}",
+                        f"{num}: {num}: {part_text.strip()}",
+                    ]
+                    if any(line in expected_lines for line in raw_lines):
+                        matched_part = True
+            if not matched_part:
                 return None
     return recovery
 
@@ -2838,21 +2875,49 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
             if whole_held or not pending_items:
                 continue
             pending_refs = [ref for ref, _, _, _, _ in pending_items]
-            parsed_whole = (parse_numbered_answers(whole_answer or "", q_count)
-                            if whole and q_count > 1 and whole_answer else None)
+            eff_items: list[tuple[str, str, int | None, bool, str | None]] = []
             for ref, ans_text, number, is_whole_part, rep_str in pending_items:
-                if is_whole_part and number is not None and parsed_whole and number in parsed_whole:
-                    part_texts[ref] = parsed_whole[number]
-                else:
-                    part_texts[ref] = ans_text
+                eff_text = (extract_part_text(ans_text, number, q_count) or ans_text) if is_whole_part else ans_text
+                part_texts[ref] = eff_text
                 replaced_ats[ref] = rep_str
-            if q_count > 1 and not all(is_w for _, _, _, is_w, _ in pending_items):
-                answer_text = "\n".join(
-                    f"{number}: {ans_text}" if number is not None else ans_text
-                    for _, ans_text, number, _, _ in pending_items if ans_text
-                ).strip()
+                eff_items.append((ref, eff_text, number, is_whole_part, rep_str))
+            existing_failures = load_record_failures(state_path)
+            recovered_refs: list[str] = []
+            recovered_cmds: list[str] = []
+            send_items: list[tuple[str, str, int | None, bool, str | None]] = []
+            for item_tuple in eff_items:
+                ref = item_tuple[0]
+                rec_cmd = matching_record_failure(
+                    existing_failures, ask_id, ref, answer_entries,
+                    part_text=part_texts.get(ref), replaced_at=replaced_ats.get(ref),
+                )
+                if rec_cmd:
+                    recovered_refs.append(ref)
+                    recovered_cmds.append(rec_cmd)
+                else:
+                    send_items.append(item_tuple)
+            if recovered_refs:
+                target_preview, _ = ask_delivery_target(ask, items_for_ask)
+                cmds = " / ".join(dict.fromkeys(recovered_cmds))
+                notices.append(f"配達済み・記録のみ失敗（再送不要）（{target_preview or '-'} / ask {','.join(recovered_refs)}）: "
+                               f"記録だけを再試行してください: {cmds}")
+            if not send_items:
+                continue
+            pending_refs = [ref for ref, _, _, _, _ in send_items]
+            if q_count > 1:
+                if all(is_w for _, _, _, is_w, _ in send_items) and whole_answer and len(send_items) == q_count:
+                    parsed_w = parse_numbered_answers(whole_answer, q_count)
+                    answer_text = (
+                        "\n".join(f"{num}: {eff}" for _, eff, num, _, _ in send_items if eff).strip()
+                        if parsed_w else whole_answer.strip()
+                    )
+                else:
+                    answer_text = "\n".join(
+                        f"{number}: {eff}" if number is not None else eff
+                        for _, eff, number, _, _ in send_items if eff
+                    ).strip()
             else:
-                answer_text = "\n".join(dict.fromkeys(ans_text for _, ans_text, _, _, _ in pending_items if ans_text)).strip()
+                answer_text = "\n".join(dict.fromkeys(eff for _, eff, _, _, _ in send_items if eff)).strip()
         if not answer_text:
             continue
         target, environment = ask_delivery_target(ask, items_for_ask)
@@ -2860,19 +2925,20 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
             notices.append(f"配達に失敗しました（ask {','.join(pending_refs)}）: 送り先の作業場が不明です")
             continue
         digest = hashlib.sha256(answer_text.encode("utf-8")).hexdigest()[:8]
-        existing_failures = load_record_failures(state_path)
-        prior_recoveries = [
-            rec_cmd for ref in pending_refs
-            if (rec_cmd := matching_record_failure(
-                existing_failures, ask_id, ref, answer_entries,
-                part_text=part_texts.get(ref), replaced_at=replaced_ats.get(ref),
-            ))
-        ]
-        if prior_recoveries and len(prior_recoveries) == len(pending_refs):
-            cmds = " / ".join(dict.fromkeys(prior_recoveries))
-            notices.append(f"配達済み・記録のみ失敗（再送不要）（{target} / ask {','.join(pending_refs)}）: "
-                           f"記録だけを再試行してください: {cmds}")
-            continue
+        if ask_id in paired_ids:
+            existing_failures = load_record_failures(state_path)
+            prior_recoveries = [
+                rec_cmd for ref in pending_refs
+                if (rec_cmd := matching_record_failure(
+                    existing_failures, ask_id, ref, answer_entries,
+                    part_text=part_texts.get(ref), replaced_at=replaced_ats.get(ref),
+                ))
+            ]
+            if prior_recoveries and len(prior_recoveries) == len(pending_refs):
+                cmds = " / ".join(dict.fromkeys(prior_recoveries))
+                notices.append(f"配達済み・記録のみ失敗（再送不要）（{target} / ask {','.join(pending_refs)}）: "
+                               f"記録だけを再試行してください: {cmds}")
+                continue
         answer_path = state_path.parent / "answer-deliveries" / f"{ask_id[:12]}-{digest}.txt"
         try:
             answer_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2904,6 +2970,7 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
                 save_record_failure(
                     state_path, pending_refs, output,
                     part_texts=part_texts, revisions=revisions, replaced_ats=replaced_ats,
+                    records_len=len(answer_entries),
                 )
                 notices.append(f"配達済み・記録のみ失敗（再送不要）（{target} / ask {','.join(pending_refs)}）: {output}")
             else:

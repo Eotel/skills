@@ -1321,6 +1321,38 @@ class HandoffTests(unittest.TestCase):
         self.assertNotIn("send lane", proj604)
         self.assertNotIn("実行コマンド:", proj604)
 
+        # Duplicate Orca rows for the same checkout path consolidate into one destination and preserve tab info.
+        dup_orca = self.root / "dup-orca"
+        dup_orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [\n"
+            "        {'path': '/w/app/dup-lane', 'worktreeId': 'wt-d1', 'displayName': 'dup-lane', 'agents': []},\n"
+            "        {'path': '/w/app/dup-lane', 'worktreeId': 'wt-d2', 'displayName': 'dup-lane', "
+            "'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
+            "    ]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [\n"
+            "        {'worktreeId': 'wt-d2', 'handle': 'term_dup', 'connected': True, 'agentIdentity': 'claude'},\n"
+            "    ]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        dup_orca.chmod(0o755)
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-605 重複登録 | 2026/12/21 09:36 山田太郎 comment-6005「確認」 | 1分 | /w/app/dup-lane | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        res_dup = self.run_tool("--since", "0", "--orca", str(dup_orca), "--notify", str(notify_bin))
+        self.assertEqual(res_dup.returncode, 0, res_dup.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[-1], [
+            "/w/app/dup-lane",
+            "PROJ-605 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-605#comment-6005 を確認してください。",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

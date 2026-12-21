@@ -1225,15 +1225,18 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                         if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
                             note_reissued(ref, replacements)
                             continue
+                        part_num = int(ref.partition(":")[2]) if ":" in ref and ref.partition(":")[2].isdigit() else None
+                        part_expected = (hourly_state.extract_part_text(expected_answer, part_num, q_count)
+                                         if not parts else expected_answer)
                         if not hourly_state.ref_delivered(ask_id, ref, answer_entries,
                                                           after=required_at, answer_at=required_str,
-                                                          expected_answer=expected_answer, q_count=q_count):
+                                                          expected_answer=part_expected, q_count=q_count):
                             refs_list, items_list = missing.setdefault(ask_id, ([], []))
                             if ref not in refs_list:
                                 refs_list.append(ref)
                             if item not in items_list:
                                 items_list.append(item)
-                            missing_meta[ref] = (expected_answer, required_str)
+                            missing_meta[ref] = (part_expected, required_str)
         latest_recorded: dict[str, dict[str, Any]] = {}
         for record in answer_entries:
             if record.get("how") in inbox_read.SUBSTANTIVE_ANSWERS and isinstance(record.get("id"), str):
@@ -1264,13 +1267,16 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                 if replacements := hourly_state.reissued_ask_ids(target_ref, entries, asks_by_id):
                     note_reissued(target_ref, replacements)
                     continue
+                part_num = int(target_ref.partition(":")[2]) if ":" in target_ref and target_ref.partition(":")[2].isdigit() else None
+                part_expected = (hourly_state.extract_part_text(expected_answer, part_num, q_count)
+                                 if ref == ask_id else expected_answer)
                 if not hourly_state.ref_delivered(ask_id, target_ref, answer_entries,
                                                   after=required_at, answer_at=required_str,
-                                                  expected_answer=expected_answer, q_count=q_count):
+                                                  expected_answer=part_expected, q_count=q_count):
                     refs_list, _ = missing.setdefault(ask_id, ([], []))
                     if target_ref not in refs_list:
                         refs_list.append(target_ref)
-                    missing_meta.setdefault(target_ref, (expected_answer, required_str))
+                    missing_meta.setdefault(target_ref, (part_expected, required_str))
         for ask_id, pair_items in paired_to_check.items():
             q_count = len(inbox_read.questions_of(asks_by_id[ask_id]))
             pair_state = hourly_state.recorded_backlog_pair_state(answer_entries, ask_id)
@@ -1278,6 +1284,14 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
             for idx, ref in enumerate(target_refs):
                 if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
                     note_reissued(ref, replacements)
+                    continue
+                if pair_state == "ambiguous_whole_correction":
+                    refs_list, items_list = missing.setdefault(ask_id, ([], []))
+                    if ref not in refs_list:
+                        refs_list.append(ref)
+                    for item in pair_items:
+                        if item not in items_list:
+                            items_list.append(item)
                     continue
                 if isinstance(pair_state, tuple):
                     part_note, part_str = pair_state[idx]
@@ -1302,25 +1316,31 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
         details = []
         for ask_id, (refs_list, items_list) in missing.items():
             target, environment = hourly_state.ask_delivery_target(asks_by_id[ask_id], items_list)
-            recoveries = [
-                rec_cmd for ref in refs_list
-                if (rec_cmd := hourly_state.matching_record_failure(
+            recovered_refs: list[str] = []
+            recovered_cmds: list[str] = []
+            unsent_refs: list[str] = []
+            for ref in refs_list:
+                rec_cmd = hourly_state.matching_record_failure(
                     record_failures, ask_id, ref, answer_entries,
                     part_text=missing_meta.get(ref, (None, None))[0],
                     replaced_at=missing_meta.get(ref, (None, None))[1],
                     session_id=session_id,
-                ))
-            ]
-            if recoveries and len(recoveries) == len(refs_list):
-                cmds = " / ".join(dict.fromkeys(recoveries))
-                details.append(f"{target or '-'}（ask {','.join(refs_list)}、本文送信済み・記録のみ失敗）: "
+                )
+                if rec_cmd:
+                    recovered_refs.append(ref)
+                    recovered_cmds.append(rec_cmd)
+                else:
+                    unsent_refs.append(ref)
+            if recovered_refs:
+                cmds = " / ".join(dict.fromkeys(recovered_cmds))
+                details.append(f"{target or '-'}（ask {','.join(recovered_refs)}、本文送信済み・記録のみ失敗）: "
                                f"再送せず記録を再試行してください: {cmds}")
-                continue
-            command = [str(send_bin), target or "<作業場>", "--file", "<回答ファイル>",
-                       "--ask", ",".join(refs_list), "--answer-file", "<回答ファイル>"]
-            if environment:
-                command.extend(["--environment", environment])
-            details.append(f"{target or '-'}（ask {','.join(refs_list)}）: {shlex.join(command)}")
+            if unsent_refs:
+                command = [str(send_bin), target or "<作業場>", "--file", "<回答ファイル>",
+                           "--ask", ",".join(unsent_refs), "--answer-file", "<回答ファイル>"]
+                if environment:
+                    command.extend(["--environment", environment])
+                details.append(f"{target or '-'}（ask {','.join(unsent_refs)}）: {shlex.join(command)}")
         return ("このセッションで記録した回答に配達の記録がありません: " + " / ".join(details)
                 + "。担当の作業場へ配達または記録復旧してから turn を終了してください。")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
