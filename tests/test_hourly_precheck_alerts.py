@@ -103,7 +103,7 @@ class PrecheckFailureTests(unittest.TestCase):
                 "id": "run-3", "automationId": "auto-1", "status": "completed",
                 "trigger": "scheduled", "workspaceId": "repo::/w/triage",
                 "scheduledFor": 1797739200000,
-                "outputSnapshot": {"content": "定時報告です。別の作業場の Claude に `Login expired` が表示されています。"},
+                "outputSnapshot": {"content": "定時報告です。\n開発環境の Claude · Not logged in\n別の作業場の Claude に `Login expired` が表示されています。"},
             }
 
             code1, out1 = run_with([first_fail])
@@ -114,7 +114,12 @@ class PrecheckFailureTests(unittest.TestCase):
             self.assertEqual(code2, 0)
             self.assertIn("login-check: expired (first_run=run-1, count=2, already_notified ask=ask-login-1)", out2)
 
-            code3, out3 = run_with([recovered, second_fail, other_fail, first_fail])
+            # Even when run-1 scrolls out of Orca's 100-run retention window, keep ask-login-1 until normal completion.
+            code2b, out2b = run_with([second_fail, other_fail])
+            self.assertEqual(code2b, 0)
+            self.assertIn("already_notified ask=ask-login-1", out2b)
+
+            code3, out3 = run_with([recovered, second_fail, other_fail])
             self.assertEqual(code3, 0)
             self.assertIn("login-check: ok (withdrawn ask=ask-login-1)", out3)
 

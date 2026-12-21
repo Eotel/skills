@@ -19,8 +19,10 @@ import sys
 NOTIFY = "~/.local/share/eotel-harness/current/bin/triage-notify"
 LOGIN_ALERT_STATE = "~/.cache/orca-session-triage/precheck-login-alert.json"
 LOGIN_EXPIRED_LINE = re.compile(
-    r"^\s*(?:.*·\s*|[∷⚠⎿❌•❯]*\s*(?:(?:API\s+)?Error:\s*)?)(?:Login expired|Not logged in)"
-    r"(?:\s*·\s*(?:Please\s+)?run\s+/login)?\s*$"
+    r"^\s*(?:"
+    r"[∷⚠⎿❌•❯]*\s*(?:(?:API\s+)?Error:\s*)?(?:Login expired|Not logged in)(?:\s*·\s*(?:Please\s+)?run\s+/login)?"
+    r"|(?:[▐▝▜▛█▀▘]+\s+)?(?:Claude Code|Sonnet|Opus|Haiku)\b[^。\n]*·\s*(?:Login expired|Not logged in)"
+    r")\s*$"
 )
 
 
@@ -158,17 +160,19 @@ def check_login_expiry(runs: list[dict], workspace: str, state_path: Path, notif
     cwd = workspace if Path(workspace).is_dir() else None
     if is_login_expired_run(relevant[0]):
         outage_runs: list[dict] = []
+        saw_completed = False
         for run in relevant:
             if run.get("status") == "completed" and not is_login_expired_run(run):
+                saw_completed = True
                 break
             if is_login_expired_run(run):
                 outage_runs.append(run)
         first = outage_runs[-1]
         key = str(first.get("id") or first.get("scheduledFor") or first.get("startedAt") or "unknown")
         count = len(outage_runs)
-        if active_alert and active_alert.get("first_run_id") == key:
-            return f"login-check: expired (first_run={key}, count={count}, already_notified ask={active_alert.get('ask_id') or '-'})"
-        if active_alert and (stale_ask := active_alert.get("ask_id")):
+        if active_alert and (active_alert.get("first_run_id") == key or not saw_completed):
+            return f"login-check: expired (first_run={active_alert.get('first_run_id') or key}, count={count}, already_notified ask={active_alert.get('ask_id') or '-'})"
+        if active_alert and saw_completed and (stale_ask := active_alert.get("ask_id")):
             if error_detail := withdraw_login_ask(notify, stale_ask, cwd):
                 return f"login-check: expired (first_run={key}, count={count}, withdraw_failed ask={stale_ask}, error={error_detail})"
         when = run_time_label(first)

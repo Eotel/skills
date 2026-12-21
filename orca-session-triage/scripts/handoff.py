@@ -964,7 +964,9 @@ def lead_resumed_blocker(args: argparse.Namespace, read_dir: Path | None,
     now_at = scan_sessions.parse_time(now_final.get("at"))
     scan_at = scan_sessions.parse_time(scan_final.get("at"))
     now_text = str(now_final.get("text") or "").strip()
-    screen_recovered = now_at is None and bool(scan_lead.get("api_error")) and not current.get("api_error") and bool(now_text)
+    scan_text = str(scan_final.get("text") or "").strip()
+    screen_recovered = (now_at is None and bool(now_text)
+                        and (now_text != scan_text or (bool(scan_lead.get("api_error")) and not current.get("api_error"))))
     timestamp_advanced = now_at is not None and (scan_at is None or now_at > scan_at)
     if not timestamp_advanced and not screen_recovered:
         return [], current, False
@@ -1025,9 +1027,15 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     body = args.body_file.read_text(encoding="utf-8").strip()
     if not body:
         raise ValueError(f"empty handoff: {args.body_file}")
-    saved = saved_read(args.reads_dir.expanduser(), inbox, offset=args.since)
-    read_dir = saved[0] if saved is not None else None
-    since = args.since if args.since is not None else saved_read_offset(args.reads_dir.expanduser(), inbox)
+    explicit_read_dir = args.read_dir.expanduser() if args.read_dir is not None else None
+    saved = saved_read(args.reads_dir.expanduser(), inbox, offset=args.since) if explicit_read_dir is None else None
+    read_dir = explicit_read_dir if explicit_read_dir is not None else (saved[0] if saved is not None else None)
+    if args.since is not None:
+        since = args.since
+    elif explicit_read_dir is not None:
+        since = read_dir_offset(explicit_read_dir, inbox)
+    else:
+        since = saved_read_offset(args.reads_dir.expanduser(), inbox)
     before, after, end = inbox_around(inbox, since)
     blockers = []
     if settled:
@@ -1113,6 +1121,17 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     return 0
 
 
+def read_dir_offset(read_dir: Path, inbox: Path) -> int:
+    source = str(inbox.resolve())
+    try:
+        data = json.loads((read_dir / "inbox.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"--read-dir {read_dir} has no readable inbox.json: {error}") from error
+    if isinstance(data, dict) and data.get("inbox") == source and type(data.get("next_offset")) is int:
+        return data["next_offset"]
+    raise ValueError(f"--read-dir {read_dir} inbox.json does not match {inbox}; pass --since explicitly")
+
+
 def saved_read(reads: Path, inbox: Path, *, offset: int | None = None) -> tuple[Path, int] | None:
     pane = os.environ.get("ORCA_PANE_KEY")
     if pane:
@@ -1189,6 +1208,8 @@ def main(argv: list[str] | None = None) -> int:
                               help="the initial inbox read's NEXT_OFFSET (default: this pane's saved hourly read)")
     send_command.add_argument("--reads-dir", type=Path, default=Path("~/.cache/orca-session-triage/reads"),
                               help="the hourly_read.py --output-root to search when --since is omitted")
+    send_command.add_argument("--read-dir", type=Path,
+                              help="this handoff's specific hourly_read.py run directory (reads/<run>)")
     send_command.add_argument("--decision", action="append", default=[],
                               help="a handed-off question's key, as given to lead_decisions.py; repeat per question")
     send_command.add_argument("--decision-ask", action="append", default=[], metavar="KEY=ID",

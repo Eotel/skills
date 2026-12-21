@@ -1585,6 +1585,12 @@ def effective_parent_pid(ppid: int) -> int:
 
 def watch_process_info(pid: int) -> tuple[int, str] | None:
     try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    try:
         out = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)],
                              capture_output=True, text=True, timeout=2).stdout.strip()
         if not out:

@@ -771,13 +771,13 @@ class HandoffTests(unittest.TestCase):
         }))
         (first_read / "lead-state.json").write_text(json.dumps({
             "worktree": "/w/triage-lead",
-            "api_error": "You've hit your limit",
+            "api_error": None,
             "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
             "pending_questions": [],
-            "queued_input": [],
+            "queued_input": [{"enqueued_at": "2026-12-20T12:01:00+09:00", "text": "指示"}],
         }, ensure_ascii=False))
         (second_read / "inbox.json").write_text(json.dumps({
-            "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": len((first + second).encode()),
+            "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": first_offset,
         }))
         (second_read / "lead-state.json").write_text(json.dumps({
             "worktree": "/w/triage-lead",
@@ -817,7 +817,7 @@ class HandoffTests(unittest.TestCase):
             "    print(json.dumps({'automations': []}))\n"
         )
         orca.chmod(0o755)
-        common = ("--since", str(first_offset), "--reads-dir", str(self.root / "reads"),
+        common = ("--read-dir", str(first_read), "--reads-dir", str(self.root / "reads"),
                   "--lead-worktree", "/w/triage-lead", "--orca", str(orca))
         env = {"ORCA_PANE_KEY": "tab:leaf"}
 
