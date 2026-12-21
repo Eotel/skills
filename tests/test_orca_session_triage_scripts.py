@@ -12486,24 +12486,159 @@ class HourlyReadTests(unittest.TestCase):
 
     def test_customer_reply_candidates_include_assignee_checks_and_deadlines_due_in_japan(self) -> None:
         hourly = load_script("hourly_read")
+        long_answer = "2026/12/05 18:00 next「" + "あ" * 60 + "」"
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)
             backlog, tracker = path / "backlog-watch.stdout", path / "tracker-gaps.json"
-            backlog.write_text("返信 DEMO-1 返信\n担当確認 DEMO-2 担当\n返信不要 DEMO-5 除外\n")
-            tracker.write_text(json.dumps({"backlog_deadlines": [
-                {"key": "DEMO-2", "alerts": ["期限は今日 2026-12-06"]},
-                {"key": "DEMO-3", "alerts": ["期限超過 2026-12-05（1日超過）"]},
-                {"key": "DEMO-4", "alerts": ["期限間近 2026-12-07（あと1日）",
-                                               "期限変更 2026-12-05 → 2026-12-07"]}]}))
+            backlog.write_text(
+                f"返信 DEMO-1 インポート | エラー | 2026/12/05 10:00 顧客 comment-1「前回のログ: A | 答え を確認」 | 15時間00分 | repo/lane-1 | 答え {long_answer}\n"
+                "担当確認 DEMO-2 担当 | 処理済みで自分が担当 | 2026/12/04 09:00 | 40時間00分 | 担当なし | 答え 2026/12/04 12:00 next「A | B」\n"
+                "返信 DEMO-7 未登録 | 2026/12/05 11:00 顧客 comment-3「A | 答え を確認してください」 | 10時間00分 | repo/lane-7\n"
+                "返信不要 DEMO-5 除外 | 2026/12/03 09:00 顧客 comment-2「完了」 | 60時間00分 | 担当なし\n"
+            )
+            tracker.write_text(json.dumps({
+                "backlog_deadlines": [
+                    {"key": "DEMO-2", "alerts": ["期限は今日 2026-12-06"]},
+                    {"key": "DEMO-3", "alerts": ["期限超過 2026-12-05（1日超過）"]},
+                    {"key": "DEMO-4", "alerts": ["期限間近 2026-12-07（あと1日）",
+                                                 "期限変更 2026-12-05 → 2026-12-07"]},
+                ],
+                "gaps": [
+                    {"key": "backlog:DEMO-6", "kind": "backlog", "mine": 1, "need": "対応",
+                     "state": "未着手・開始日・期限日・予定時間が抜け → 書いた workspace なし（triage）",
+                     "since": "2026-12-05T04:00:00Z", "due": None},
+                ],
+            }))
             reads = {"backlog-watch": {"exit_code": 0, "stdout": str(backlog)},
                      "tracker-gaps": {"exit_code": 0, "result": str(tracker)}}
             lines: list[str] = []
             with patch.dict(os.environ, {"ORCA_PANE_KEY": "customer-pane"}):
                 hourly.report_customer_replies(reads, path, datetime.fromisoformat("2026-12-05T16:00:00+00:00"),
                                                lines.append)
-            self.assertEqual(json.loads((path / "customer-reply-candidates.json").read_text()),
-                             {"pane": "customer-pane", "keys": ["DEMO-1", "DEMO-2", "DEMO-3"]})
-            self.assertEqual(lines[1:], ["  DEMO-1", "  DEMO-2", "  DEMO-3"])
+            saved = json.loads((path / "customer-reply-candidates.json").read_text())
+            self.assertEqual(saved["pane"], "customer-pane")
+            self.assertEqual(saved["keys"], ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-6", "DEMO-7"])
+            rows_by_key = {row["key"]: row for row in saved["rows"]}
+            self.assertEqual(rows_by_key["DEMO-1"]["kind"], "返信")
+            self.assertEqual(rows_by_key["DEMO-1"]["owner"], "repo/lane-1")
+            self.assertLessEqual(len(rows_by_key["DEMO-1"]["answer"]), 60)
+            self.assertEqual(rows_by_key["DEMO-7"]["request"], "2026/12/05 11:00（10時間00分）")
+            self.assertEqual(rows_by_key["DEMO-7"]["owner"], "repo/lane-7")
+            self.assertEqual(rows_by_key["DEMO-7"]["answer"], "-")
+            self.assertEqual(rows_by_key["DEMO-2"]["kind"], "担当確認")
+            self.assertEqual(rows_by_key["DEMO-2"]["answer"], "2026/12/04 12:00 next「A | B」")
+            self.assertEqual(rows_by_key["DEMO-3"]["kind"], "期限")
+            self.assertIn("期限超過 2026-12-05", rows_by_key["DEMO-3"]["request"])
+            self.assertEqual(rows_by_key["DEMO-6"]["kind"], "担当なし（起票から 12 時間）")
+            self.assertIn("最終報告の『顧客への未返信』に書く課題キー 全 5 件"
+                          "（返信 2・期限 1・担当確認 1・担当なし 1）。"
+                          "担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する",
+                          lines[0])
+            self.assertEqual([line.split(" | ")[0].strip() for line in lines[1:]],
+                             ["DEMO-1", "DEMO-7", "DEMO-3", "DEMO-2", "DEMO-6"])
+            shown = list(hourly.saved_lines("customer-reply-candidates", path / "customer-reply-candidates.json"))
+            self.assertEqual([(key, section, state) for key, section, state, _, _ in shown], [
+                ("DEMO-1", "返信", "返信"),
+                ("DEMO-7", "返信", "返信"),
+                ("DEMO-3", "期限", "期限"),
+                ("DEMO-2", "担当確認", "担当確認"),
+                ("DEMO-6", "担当なし", "担当なし（起票から 12 時間）"),
+            ])
+            self.assertIn("期限超過 2026-12-05", shown[2][4])
+
+    def test_unowned_open_backlog_gap_stays_across_reads_until_ignored(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root)
+            decisions_log = parent / "lead-decisions.jsonl"
+            now = datetime.fromisoformat("2026-12-21T01:00:00+00:00")
+            base_gaps = [
+                {"key": "DEMO-10", "kind": "backlog", "mine": 1, "need": "対応",
+                 "state": "未着手・開始日・期限日・予定時間が抜け → 書いた workspace なし（triage）",
+                 "since": "2026-12-20T01:00:00Z", "due": None},
+                {"key": "DEMO-11", "kind": "backlog", "mine": 1, "need": "対応",
+                 "state": "対応中・期限日が抜け → 書いた workspace なし（triage）",
+                 "since": "2026-12-20T01:00:00Z", "due": None},
+                {"key": "DEMO-12", "kind": "backlog", "mine": 0, "need": "対応",
+                 "state": "未着手・開始日が抜け → 書いた workspace なし（triage）",
+                 "since": "2026-12-20T01:00:00Z", "due": None},
+                {"key": "DEMO-13", "kind": "backlog", "mine": 1, "need": "対応",
+                 "state": "未着手・期限日が抜け → repo/lane-1",
+                 "since": "2026-12-20T01:00:00Z", "due": None, "workspace": "repo/lane-1"},
+            ]
+
+            def run_read(name: str, history: list[tuple[Path, dict[str, dict]]]) -> tuple[dict, list[dict]]:
+                folder = parent / name
+                folder.mkdir()
+                backlog = folder / "backlog-watch.stdout"
+                tracker = folder / "tracker-gaps.json"
+                backlog.write_text("")
+                tracker.write_text(json.dumps({"gaps": json.loads(json.dumps(base_gaps)), "backlog_deadlines": []}))
+                records = [{"name": "tracker-gaps", "exit_code": 0, "result": str(tracker), "stdout": str(folder / "tg.stdout")}]
+                with patch.dict(os.environ, {"TRIAGE_LEAD_DECISIONS": str(decisions_log), "ORCA_PANE_KEY": "p1"}):
+                    hourly.compare_reads(records, history)
+                    hourly.report_customer_replies(
+                        {"backlog-watch": {"exit_code": 0, "stdout": str(backlog)}, "tracker-gaps": records[0]},
+                        folder, now, lambda _: None)
+                return json.loads((folder / "customer-reply-candidates.json").read_text()), records
+
+            first_cand, first_records = run_read("r1", [])
+            self.assertEqual(first_cand["keys"], ["DEMO-10"])
+            self.assertEqual(first_cand["rows"][0]["kind"], "担当なし（起票から 24 時間）")
+            history = [(parent / "r1", {"tracker-gaps": first_records[0]})]
+            second_cand, _ = run_read("r2", history)
+            self.assertEqual(second_cand["keys"], ["DEMO-10"])
+            write_jsonl(decisions_log, [{"id": "d1", "decision": "tracker:DEMO-10", "answer": "放置: 確認済み",
+                                         "decided_at": "2026-12-21T00:30:00+00:00"}])
+            third_cand, _ = run_read("r3", history)
+            self.assertEqual(third_cand["keys"], [])
+
+    def test_hourly_read_exits_3_without_running_reads_when_later_run_started(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root)
+            orca = parent / "fake-orca"
+            orca.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['automations', 'list']:\n"
+                "    print(json.dumps({'ok': True, 'result': {'automations': ["
+                "{'id': 'a1', 'prompt': '/orca-session-triage hourly', 'workspaceId': 'r::/w/triage'}]}}))\n"
+                "elif args[:2] == ['automations', 'runs']:\n"
+                "    print(json.dumps({'ok': True, 'result': {'runs': [\n"
+                "        {'status': 'dispatched', 'trigger': 'scheduled', 'terminalPaneKey': 'new-pane',\n"
+                "         'workspaceId': 'r::/w/triage', 'scheduledFor': 1797818400000, 'startedAt': 1797818400000},\n"
+                "        {'status': 'dispatched', 'trigger': 'scheduled', 'terminalPaneKey': 'old-pane',\n"
+                "         'workspaceId': 'r::/w/triage', 'scheduledFor': 1797814800000, 'startedAt': 1797814800000},\n"
+                "    ]}}))\n"
+            )
+            orca.chmod(0o755)
+            runs = parent / "reads"
+            with (patch.object(hourly, "run_command", side_effect=AssertionError("must not run")) as mocked_run,
+                  patch.dict(os.environ, {"ORCA_PANE_KEY": "old-pane", "ORCA_WORKTREE_ID": "r::/w/triage"}),
+                  redirect_stdout(io.StringIO()) as out):
+                code = hourly.main(["--workspace", "/w/triage", "--output-root", str(runs), "--orca", str(orca)])
+            self.assertEqual(code, 3)
+            self.assertEqual(mocked_run.call_count, 0)
+            self.assertFalse(runs.exists())
+            self.assertIn("注意: この回の後に", out.getvalue())
+            self.assertIn("この回は古い回です。読み取り・引き継ぎ・報告は後の回が行います。1 行で終えてください",
+                          out.getvalue())
+            called: list[list[str]] = []
+
+            def fail_fast(args: list[str], *, stdout: TextIO, stderr: TextIO, text: bool,
+                          timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                called.append(args)
+                return subprocess.CompletedProcess(args, 1)
+
+            with (patch.object(hourly, "run_command", side_effect=fail_fast),
+                  patch.dict(os.environ, {"ORCA_PANE_KEY": "old-pane", "ORCA_WORKTREE_ID": "r::/w/triage"}),
+                  redirect_stdout(io.StringIO())):
+                code = hourly.main(["--workspace", "/w/triage", "--output-root", str(runs),
+                                    "--orca", str(orca), "--force"])
+            self.assertEqual(code, 1)
+            self.assertTrue(called)
 
     def test_incomplete_pr_lookup_keeps_the_last_detected_issue_and_timestamp(self) -> None:
         hourly = load_script("hourly_read")
@@ -15327,6 +15462,108 @@ class StopCheckTests(unittest.TestCase):
                                                 "transcript_path": str(transcript)}, self.root, orca=orca))
             with patch.dict(os.environ, {"ORCA_PANE_KEY": "other-pane"}):
                 self.assertIsNone(stopcheck.decide(hook, self.root, orca=orca))
+
+    def test_customer_reply_passed_skips_recheck_for_same_read_but_not_interrupted_run(self) -> None:
+        started = datetime.fromisoformat("2026-12-06T02:00:00+00:00")
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
+            {"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "hourly-pane",
+             "workspaceId": "repo1::/w/triage", "scheduledFor": int(started.timestamp() * 1000),
+             "startedAt": int(started.timestamp() * 1000)}]})
+        reads = self.root / "reads"
+        folder = reads / "20261206T021000Z-hourly"
+        folder.mkdir(parents=True)
+        (folder / "customer-reply-candidates.json").write_text(json.dumps({"pane": "hourly-pane", "keys": ["DEMO-1", "DEMO-2"]}))
+        inbox = self.root / "inbox.jsonl"
+        cursor = self.root / "read.offset"
+        write_jsonl(inbox, [{"id": "ask-1", "kind": "ask", "worktree": "lane-1", "text": "確認"}])
+        cursor.write_text("0")
+        log = self.root / "lead-decisions.jsonl"
+        env = {"ORCA_PANE_KEY": "hourly-pane", "ORCA_WORKTREE_ID": "repo1::/w/triage",
+               "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor)}
+        with (patch.dict(os.environ, env),
+              patch.object(hourly_state, "DEFAULT_READS", reads),
+              patch.object(stopcheck.lead_decisions, "DEFAULT_LOG", log)):
+            # (a) Full report passes customer_reply_reason while unread ask blocks; follow-up after ask passes without keys.
+            transcript_a = self.root / "a.jsonl"
+            write_jsonl(transcript_a, [user("/orca-session-triage hourly"), assistant(text("DEMO-1 と DEMO-2"))])
+            blocked = stopcheck.decide({"session_id": "sa", "cwd": "/w/triage", "transcript_path": str(transcript_a)},
+                                       self.root, orca=orca)
+            self.assertEqual(blocked["decision"], "block")
+            self.assertIn("unread ask", blocked["reason"])
+            self.assertNotIn("DEMO-1", blocked["reason"])
+            cursor.write_text(str(inbox.stat().st_size))
+            write_jsonl(transcript_a, [user("/orca-session-triage hourly"), assistant(text("DEMO-1 と DEMO-2")),
+                                       assistant(text("ask を処理しました。"))])
+            self.assertIsNone(stopcheck.decide({"session_id": "sa", "cwd": "/w/triage",
+                                                "transcript_path": str(transcript_a), "stop_hook_active": True},
+                                               self.root, orca=orca))
+            # (b) Hourly turn passes, then a later prompt turn in the same session ends without keys.
+            transcript_b = self.root / "b.jsonl"
+            write_jsonl(transcript_b, [user("/orca-session-triage hourly"), assistant(text("DEMO-1 と DEMO-2"))])
+            self.assertIsNone(stopcheck.decide({"session_id": "sb", "cwd": "/w/triage", "transcript_path": str(transcript_b)},
+                                               self.root, orca=orca))
+            write_jsonl(transcript_b, [user("/orca-session-triage hourly"), assistant(text("DEMO-1 と DEMO-2")),
+                                       user("古い作業場を整理して"), assistant(text("整理しました。"))])
+            self.assertIsNone(stopcheck.decide({"session_id": "sb", "cwd": "/w/triage", "transcript_path": str(transcript_b)},
+                                               self.root, orca=orca))
+            # (c) Interrupted before reporting and resumed with continue still requires every key.
+            transcript_c = self.root / "c.jsonl"
+            write_jsonl(transcript_c, [user("/orca-session-triage hourly"), assistant(text("中断しました")),
+                                       user("continue"), assistant(text("再開しました。"))])
+            resumed = stopcheck.decide({"session_id": "sc", "cwd": "/w/triage", "transcript_path": str(transcript_c)},
+                                       self.root, orca=orca)
+            self.assertEqual(resumed["decision"], "block")
+            self.assertIn("DEMO-1", resumed["reason"])
+            # Keys mentioned only in another section (e.g. GitHub) do not pass or record customer-reply-passed.
+            for label, other_section in (
+                ("markdown", "## GitHub\n- DEMO-1・DEMO-2 の PR を確認\n\n## 顧客への未返信\nなし"),
+                ("mixed-bold", "## 顧客への未返信\nなし\n\n**GitHub**\n- DEMO-1・DEMO-2"),
+            ):
+                with self.subTest(section=label):
+                    blocked_other = stopcheck.decide({"session_id": f"sd-{label}", "cwd": "/w/triage",
+                                                      "last_assistant_message": other_section}, self.root, orca=orca)
+                    self.assertEqual(blocked_other["decision"], "block")
+                    self.assertIn("DEMO-1", blocked_other["reason"])
+                    self.assertFalse((self.root / f"sd-{label}" / "customer-reply-passed").exists())
+            # Mixed Markdown title + bold customer-reply section and bold category subheadings pass.
+            for label, report_ok in (
+                ("mixed", "# 定時報告\n\n**顧客への未返信**\n- DEMO-1・DEMO-2\n\n**GitHub**\n- 異常なし"),
+                ("bold-sub", "**顧客への未返信**\n\n**返信**\n- DEMO-1\n\n**担当確認**\n- DEMO-2\n\n**GitHub**\n- 異常なし"),
+            ):
+                with self.subTest(section=label):
+                    self.assertIsNone(stopcheck.decide({"session_id": f"sf-{label}", "cwd": "/w/triage",
+                                                        "last_assistant_message": report_ok}, self.root, orca=orca))
+            # Failing cursor_owner lookup must not skip verifying saved candidates.
+            with patch.object(stopcheck.hourly_runtime, "cursor_owner",
+                              side_effect=subprocess.TimeoutExpired(["orca"], 15)):
+                reason = stopcheck.customer_reply_reason({"session_id": "se", "cwd": "/w/triage",
+                                                          "last_assistant_message": "報告のみ"}, orca, self.root / "se")
+            self.assertIn("DEMO-1", reason or "")
+
+    def test_customer_reply_reason_skips_and_notifies_when_later_run_owns_cursor(self) -> None:
+        earlier = datetime.fromisoformat("2026-12-06T02:00:00+00:00")
+        later = datetime.fromisoformat("2026-12-06T03:00:00+00:00")
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
+            {"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "new-pane",
+             "workspaceId": "repo1::/w/triage", "scheduledFor": int(later.timestamp() * 1000),
+             "startedAt": int(later.timestamp() * 1000)},
+            {"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "old-pane",
+             "workspaceId": "repo1::/w/triage", "scheduledFor": int(earlier.timestamp() * 1000),
+             "startedAt": int(earlier.timestamp() * 1000)}]})
+        reads = self.root / "reads"
+        folder = reads / "20261206T021000Z-old"
+        folder.mkdir(parents=True)
+        (folder / "customer-reply-candidates.json").write_text(json.dumps({"pane": "old-pane", "keys": ["DEMO-1"]}))
+        notices: list[str] = []
+        hook = {"session_id": "s-old", "cwd": "/w/triage", "last_assistant_message": "古い回のため終了します。"}
+        with (patch.dict(os.environ, {"ORCA_PANE_KEY": "old-pane", "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
+              patch.object(hourly_state, "DEFAULT_READS", reads)):
+            self.assertIsNone(stopcheck.customer_reply_reason(hook, orca, self.root / "s-old", notices))
+            self.assertTrue(any("注意: この回の後に" in line for line in notices))
+            result = stopcheck.decide(hook, self.root, orca=orca)
+            self.assertIsNotNone(result)
+            self.assertNotIn("decision", result)
+            self.assertIn("注意: この回の後に", result["systemMessage"])
 
     def test_hourly_question_hook_rejects_questions_without_kana_or_kanji(self) -> None:
         orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
