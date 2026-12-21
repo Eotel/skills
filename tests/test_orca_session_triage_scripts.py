@@ -12857,7 +12857,9 @@ class HourlyReadTests(unittest.TestCase):
                     stdout.write('{"needs_owner":[],"closed_issues":[]}\n')
                 if "--close-finished" in args:
                     stdout.seek(0)
-                    stdout.write("merged: term_a: KEPT -> 未送信の入力\nmerged: term_b: CLOSED\n")
+                    stdout.write("merged: term_a: KEPT -> 未送信の入力\nmerged: term_b: CLOSED\n"
+                                 "deleted: WORKTREE REMOVED (in_orca=false, on_disk=false)\n"
+                                 "pending: WORKTREE UNCONFIRMED -> Orca=True\n")
                 if "--review-out" in args:
                     Path(args[args.index("--review-out") + 1]).write_text(json.dumps({"rows": [{"path": "/w/a"}]}))
                 return subprocess.CompletedProcess(args, 0)
@@ -12887,8 +12889,9 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(json.loads((run_dir / "tracker-gaps.json").read_text()), {"gaps": [], "new": [], "gone": []})
             self.assertIn("topic unavailable", (run_dir / "topic-check.stderr").read_text())
             self.assertIn("topic-check: exit 7", out.getvalue())
-            self.assertIn("close-finished: finished の作業場のタブ 閉じた 1 | 残した 1\nmerged: term_b: CLOSED\n",
-                          out.getvalue())
+            self.assertIn("close-finished: タブ 閉じた 1 | 残した 1\n"
+                          "close-finished: 作業場 削除 1 | 保持 0 | 削除未確認 1\n", out.getvalue())
+            self.assertIn("merged: term_b: CLOSED\n", out.getvalue())
             self.assertIn(str(run_dir), out.getvalue())
             self.assertIn(f"review queue: {run_dir.resolve() / 'review-queue.json'}（1 行）／分類: orca-row-classify {run_dir.resolve()}",
                           out.getvalue())

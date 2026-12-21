@@ -500,9 +500,17 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
             emit(line)
     if name == "close-finished" and result.get("stdout"):
         lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
-        closed = [line for line in lines if line.endswith(": CLOSED")]
-        emit(f"{name}: finished の作業場のタブ 閉じた {len(closed)} | 残した {len(lines) - len(closed)}")
-        print_preview(name, [*closed, *(line for line in lines if line not in closed)], Path(result["stdout"]), emit)
+        worktrees = [line for line in lines if ": WORKTREE " in line]
+        tabs = [line for line in lines if ": WORKTREE " not in line]
+        closed = [line for line in tabs if line.endswith(": CLOSED")]
+        removed = [line for line in worktrees if ": WORKTREE REMOVED " in line]
+        kept = sum(": WORKTREE KEPT -> " in line for line in worktrees)
+        unconfirmed = sum(": WORKTREE UNCONFIRMED -> " in line for line in worktrees)
+        emit(f"{name}: タブ 閉じた {len(closed)} | 残した {len(tabs) - len(closed)}")
+        if worktrees:
+            emit(f"{name}: 作業場 削除 {len(removed)} | 保持 {kept} | 削除未確認 {unconfirmed}")
+        done = {*closed, *removed}
+        print_preview(name, [*closed, *removed, *(line for line in lines if line not in done)], Path(result["stdout"]), emit)
     if result["exit_code"] != 0 or name not in ("open-asks", "stale-asks", "pr-followups"):
         return
     path = Path(result["result"])

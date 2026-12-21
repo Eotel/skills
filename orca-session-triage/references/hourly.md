@@ -708,8 +708,9 @@ cursors. After this change is merged and installed, run
 once, then `status-alerts` and inspect `~/.cache/orca-briefs/triage-alert.log`.
 Activation starts at the current complete inbox line; later arrivals are
 notified. Existing reports remain available to the hourly reader.
-The same service queues a new `done` report for a PR cleanup check six minutes
-after the report. It verifies the report's sender tab and the merged PR, then
+The same service saves new `done` reports in its cleanup queue and checks
+them six minutes after the report timestamp. It retries connection failures and
+retains the queue across service restarts. It verifies the sender tab and merged PR, then
 uses the checks in [Closing worktrees](cleanup.md). The worker logs its result
 to `triage-alert.log` while ask notifications continue. Restart the existing
 alert service after updating the skill so it loads the worker:

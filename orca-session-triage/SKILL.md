@@ -343,6 +343,9 @@ permitted cleanup, and any handoff in `references/hourly.md`.
   or requesting review, and giving an unstarted agent a task need the user's
   choice per item. These exceptions act first and report after:
   - A finished worktree with no meaningful tab that `rm_check.py` clears is removed.
+  - A worktree with a merged or closed PR is removed, including when its class
+    is `unsure`, after the checks in [Closing worktrees](references/cleanup.md)
+    clear the checkout and its tabs on the owning Mac.
   - 「agent がいなくて、手元の内容が PR と同じ（未 push・未変更が無い）作業場は、PR が Open でも聞かずに消す。」
   - A done card that leaves the user nothing to do has its tab closed.
   - A previous scheduled-run tab that `references/hourly.md` verifies as

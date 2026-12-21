@@ -5139,7 +5139,8 @@ def print_rows(args: argparse.Namespace, rows: list[dict], verdicts: dict) -> in
         host = close_tabs.OrcaTabs(args.orca)
         for row in rows:
             if pr_cleanup.completed_pr(row) or args.only:
-                pr_cleanup.cleanup(row, args, host)
+                if not pr_cleanup.cleanup(row, args, host) and args.done_handle:
+                    return 1
     elif args.close_finished:
         return close_finished(rows, args)
     elif args.wake:

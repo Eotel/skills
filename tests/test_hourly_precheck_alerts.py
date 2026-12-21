@@ -24,6 +24,28 @@ class PrecheckFailureTests(unittest.TestCase):
         self.assertEqual([item["handle"] for item in asks], ["term_ask"])
         self.assertEqual([item["handle"] for item in done], ["term_done"])
 
+    def test_done_receipt_is_saved_before_the_alert_cursor_advances(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inbox, cursor, queue = root / "inbox", root / "cursor", root / "queue"
+            report_id = "0dd4714f-34fe-45fe-a6db-141644443f65"
+            report = {"id": report_id, "kind": "done", "handle": "term_done"}
+            inbox.write_text(json.dumps(report) + "\n")
+            cursor.write_text("0")
+            inbox_alert.process(inbox, cursor, self.fail, lambda item: inbox_alert.queue_cleanup(queue, item))
+
+            self.assertEqual(int(cursor.read_text()), inbox.stat().st_size)
+            self.assertEqual(json.loads((queue / f"{report_id}.json").read_text()), report)
+
+    def test_remote_lookup_continues_after_an_unreachable_environment(self) -> None:
+        tabs = inbox_alert.OrcaTabs("orca", "local")
+        replies = [{"environments": [{"name": "offline"}, {"name": "online"}]},
+                   subprocess.TimeoutExpired("orca", 5), {"machineName": "remote"}]
+        with patch.object(inbox_alert.OrcaTabs, "result", side_effect=replies):
+            self.assertEqual(tabs.environment("remote.local"), "online")
+
     def test_import_failure_is_not_a_working_turn(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "precheck.py"

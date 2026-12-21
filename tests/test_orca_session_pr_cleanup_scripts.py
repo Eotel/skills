@@ -1,5 +1,5 @@
 import argparse
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -21,7 +21,7 @@ class CompletedPrCleanupTests(unittest.TestCase):
             root = Path(directory)
             args = argparse.Namespace(inbox=root / "inbox", claude_projects=root / "projects",
                                       state_file=root / "state", decisions_file=root / "decisions",
-                                      ask_answers=root / "answers", from_file=None)
+                                      ask_answers=root / "answers", from_file=None, cleanup_preview=False)
             path, handle, head = "/w/app/lane", "term_lane", "a" * 40
             identity = "wt2:remote:lane"
             row = {"path": path, "repo": "app", "environment": "paired", "orca_identity": identity,
@@ -39,23 +39,26 @@ class CompletedPrCleanupTests(unittest.TestCase):
                         "worktree": path, "gone": True, "in_orca": False, "on_disk": False
                     }, indent=2) + "\n", "")
                 self.assertIn("--base" if reopened else "--pr-head", str(kwargs["input"]))
-                result = {"worktree": path, "ok": not blocked,
+                result = {"worktree": path, "ok": not blocker,
                           "checkout": {"head": head, "unpushed": 0, "github": "acme/app"},
-                          "blockers": ["1 uncommitted changes"] if blocked else [], "processes": []}
-                return subprocess.CompletedProcess(command, int(blocked), json.dumps(result, indent=2) + "\n", "")
+                          "blockers": [blocker] if blocker else [], "processes": []}
+                return subprocess.CompletedProcess(command, int(bool(blocker)), json.dumps(result, indent=2) + "\n", "")
 
-            for blocked, draft, reopened, report_only in ((True, False, False, False), (False, True, False, False),
-                                                          (False, False, True, False), (False, False, False, False),
-                                                          (False, False, False, True)):
+            cases = (("1 uncommitted changes", False, False, False),
+                     ("Codex の外部イベント待ちの再開情報があります", False, False, False),
+                     ("", True, False, False), ("", False, True, False),
+                     ("", False, False, False), ("", False, False, True))
+            for blocker, draft, reopened, report_only in cases:
                 state = {"state": "CLOSED" if reopened else "MERGED", "headRefOid": head}
                 github = [state, {**state, "state": "OPEN"}] if reopened else [state]
                 cleanup_row = {**row, "pr": None, "git": {}} if report_only else row
                 args.done_handle = handle if report_only else None
                 args.done_pr = pr_cleanup.reported_pr("Merged https://github.com/Acme/app/pull/8", "Acme/app")
-                with (self.subTest(blocked=blocked, draft=draft, reopened=reopened, report_only=report_only),
+                with (self.subTest(blocker=blocker, draft=draft, reopened=reopened, report_only=report_only),
                       patch.object(pr_cleanup.merged_pr_head, "gh_json",
                                    side_effect=github),
                       patch.object(pr_cleanup.subprocess, "run", side_effect=batch),
+                      patch.object(pr_cleanup, "delivery_lock", return_value=nullcontext()),
                       patch.object(host, "agent_changes", return_value=[]),
                       patch.object(host, "terminals", side_effect=[[{"handle": handle}], [], []]),
                       patch.object(host, "run", return_value={"worktree": workspace}) as run,
@@ -63,7 +66,7 @@ class CompletedPrCleanupTests(unittest.TestCase):
                                                                          draft else "term_lane: CLOSED")) as close,
                       redirect_stdout(io.StringIO()) as out):
                     pr_cleanup.cleanup(cleanup_row, args, host)
-                if blocked or draft or reopened:
+                if blocker or draft or reopened:
                     self.assertIn("WORKTREE KEPT", out.getvalue())
                     self.assertEqual(close.call_count, int(draft or reopened))
                     if reopened:
