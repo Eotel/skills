@@ -98,18 +98,19 @@ def precheck_reason(record: dict[str, Any]) -> str:
     return f"exit {result.get('exitCode')}: {last}"
 
 
-def automation_runs(orca: str, automation: dict[str, Any]) -> list[dict[str, Any]]:
+def automation_runs(orca: str, automation: dict[str, Any], *, include_manual: bool = False) -> list[dict[str, Any]]:
     here = workspace_path(automation.get("workspaceId"))
     records = orca_result(orca, "automations", "runs", "--id", automation["id"])["runs"]
-    return [run for run in records if run.get("trigger") == "scheduled"
+    return [run for run in records if (include_manual or run.get("trigger") == "scheduled")
             and workspace_path(run.get("workspaceId")) == here]
 
 
-def scheduled_runs(orca: str, workspace: str) -> list[dict[str, Any]]:
-    """Newest first; skip unrelated automations and manually triggered runs."""
+def scheduled_runs(orca: str, workspace: str, *, include_manual: bool = False) -> list[dict[str, Any]]:
+    """Newest first; include manual starts only for matching transcript boundaries."""
     here = os.path.realpath(workspace)
     runs = [run for automation in hourly_automations(orca)
-            if workspace_path(automation.get("workspaceId")) == here for run in automation_runs(orca, automation)]
+            if workspace_path(automation.get("workspaceId")) == here
+            for run in automation_runs(orca, automation, include_manual=include_manual)]
     runs.sort(key=lambda run: run.get("scheduledFor") or run.get("startedAt") or 0, reverse=True)
     return runs
 

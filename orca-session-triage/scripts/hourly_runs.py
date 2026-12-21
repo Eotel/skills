@@ -123,10 +123,12 @@ def local_time(epoch_ms: object) -> str:
 
 
 def run_of(record: dict[str, Any], home: Path, sessions: dict[str, triage_providers.Session] | None = None, *,
-           resolve_transcript: bool = True) -> Run:
+           resolve_transcript: bool = True, schedule: triage_providers.RunSchedule | None = None) -> Run:
     sessions = sessions or {}
     session = (triage_providers.scheduled_session(record, home, sessions.get(record.get("terminalPaneKey") or ""),
-                                                  tuple(item.path for item in sessions.values()))
+                                                  tuple(item.path for item in sessions.values()),
+                                                  until=schedule.until(record) if schedule else None,
+                                                  schedule=schedule)
                if resolve_transcript else None)
     return Run(scheduled=local_time(record.get("scheduledFor")), status=str(record.get("status") or ""),
                started=local_time(record.get("startedAt")),
@@ -276,7 +278,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"hourly runs: {error}", file=sys.stderr)
         return 1
     try:
-        records = hourly_runtime.scheduled_runs(args.orca, args.workspace)[:args.limit]
+        history = hourly_runtime.scheduled_runs(args.orca, args.workspace, include_manual=True)
+        records = [row for row in history if row.get("trigger", "scheduled") == "scheduled"][:args.limit]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         print(f"hourly runs: could not read Orca's automation runs: {error}", file=sys.stderr)
         return 1
@@ -296,11 +299,12 @@ def main(argv: list[str] | None = None) -> int:
     runs = []
     conversations = []
     errors = []
+    schedule = triage_providers.RunSchedule(history)
     for record in records:
         found, error = None, None
         run = None
         try:
-            run = run_of(record, Path.home(), sessions)
+            run = run_of(record, Path.home(), sessions, schedule=schedule)
             if args.tail or args.questions:
                 if run.transcript:
                     found = conversation(Path(run.transcript), triage_providers.adapter(run.provider or "claude"))

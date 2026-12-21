@@ -463,7 +463,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.workspace:
         parser.error("--workspace or ORCA_WORKTREE_ID is required")
     try:
-        runs = hourly_runtime.scheduled_runs(args.orca, args.workspace)
+        history = hourly_runtime.scheduled_runs(args.orca, args.workspace, include_manual=True)
+        runs = [run for run in history if run.get("trigger", "scheduled") == "scheduled"]
         terminals = hourly_runtime.orca_result(args.orca, "terminal", "list")["terminals"]
         page = worktree_page(args.orca)
         worktrees, terminals = scan_sessions.one_per_path(page["worktrees"], terminals)
@@ -481,8 +482,14 @@ def main(argv: list[str] | None = None) -> int:
 
         sessions = saved_sessions(args.agent_status_file, args.workspace)
         recorded = [session.transcript for session in sessions.values() if session.transcript]
+        schedule = triage_providers.RunSchedule(history)
         for run, term in prior_tabs(runs, terminals, row.get("agents") or [], args.workspace, None,
                                     sessions):
+            tab = hourly_runtime.pane_key(term)
+            saved = sessions.get(tab)
+            if tab in schedule.manual_panes or (saved and saved.session_id in schedule.manual_ids):
+                print(f"keep: {term.get('handle')} belongs to a manual run")
+                continue
             if run is None:
                 close_unrecorded(args, term, protected)
                 continue
@@ -492,7 +499,12 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             saved = sessions.get(run["terminalPaneKey"])
             pane = saved.verified() if saved else None
-            session = triage_providers.scheduled_session(run, Path.home(), pane, tuple(recorded))
+            session = triage_providers.scheduled_session(
+                run, Path.home(), pane, tuple(recorded), until=schedule.until(run) if pane else None,
+                schedule=schedule)
+            if pane and session and pane.path.resolve() != session.path.resolve():
+                print(f"keep: {label} transcript differs from the current pane")
+                continue
             if session is None:
                 print(f"keep: {label} has no unique transcript")
                 continue

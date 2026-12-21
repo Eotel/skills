@@ -15,6 +15,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "orca-session-triage/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import hourly_runs  # noqa: E402
 import retro_evidence  # noqa: E402
 import retro_sources  # noqa: E402
 import scan_sessions  # noqa: E402
@@ -143,6 +144,64 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         patcher = patch.dict(os.environ, environment, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_delayed_hourly_prompt_belongs_to_the_previous_run_only(self) -> None:
+        workspace = str(Path(HOURLY).resolve())
+        project = scan_sessions.claude_project_dir(self.home / ".claude/projects", workspace)
+        project.mkdir(parents=True, exist_ok=True)
+        for name, minute in (("reserved", 8), ("delayed", 10), ("later", 12)):
+            (project / f"{name}.jsonl").write_text(json.dumps({
+                "type": "user", "timestamp": f"{DAY}T08:{minute:02}:09+09:00",
+                "message": {"content": "/orca-session-triage hourly"},
+            }) + "\n")
+        runs: list[dict] = [{"workspaceId": f"repo::{workspace}", "status": "completed", "startedAt": at}
+                for at in (ms(9), ms(8) + 87000, ms(7))]
+        runs[2]["usage"] = {"providerSessionId": "reserved", "provider": "claude"}
+        runs.append({"workspaceId": f"repo::{workspace}", "status": "skipped_precheck",
+                     "startedAt": ms(8) + 540000})
+        with patch.object(retro_sources, "automation_history", return_value=runs):
+            day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
+                                        lead=None, home=self.home, today=DAY)
+        self.assertEqual([row.session for row in day.sources], ["reserved", "delayed", ""])
+
+    def test_matching_excludes_manual_runs_midnight_and_hidden_owners(self) -> None:
+        workspace = str(Path(HOURLY).resolve())
+        project = scan_sessions.claude_project_dir(self.home / ".claude/projects", workspace)
+        project.mkdir(parents=True, exist_ok=True)
+        midnight = ms(0, DAY + timedelta(days=1))
+        runs: list[dict] = [{"workspaceId": f"repo::{workspace}", "status": "completed", "startedAt": at}
+                            for at in (midnight + 4000, ms(23), ms(10), ms(9), ms(8))]
+        runs[2]["trigger"] = "manual"
+        runs[4]["usage"] = {"providerSessionId": "older"}
+        for name, at in (("next", midnight + 1000), ("manual", ms(10) + 1000), ("older", ms(9) + 600000)):
+            stamp = datetime.fromtimestamp(at / 1000, JST).isoformat()
+            (project / f"{name}.jsonl").write_text(json.dumps({
+                "type": "user", "timestamp": stamp, "message": {"content": "/orca-session-triage hourly"},
+            }) + "\n")
+        with patch.object(retro_sources, "automation_history", return_value=runs):
+            day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
+                                        lead=None, home=self.home, today=DAY)
+        self.assertEqual([row.session for row in day.sources], ["older", "", ""])
+        with patch.object(hourly_runs.hourly_runtime, "scheduled_runs", return_value=runs[2:]), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(hourly_runs.main(["--workspace", workspace, "--limit", "1", "--json"]), 0)
+        self.assertEqual([row["transcript"] for row in json.loads(out.getvalue())], [""])
+
+    def test_failed_dispatch_does_not_own_a_prompt_before_an_identified_successor(self) -> None:
+        workspace = str(Path(HOURLY).resolve())
+        project = scan_sessions.claude_project_dir(self.home / ".claude/projects", workspace)
+        project.mkdir(parents=True, exist_ok=True)
+        (project / "late.jsonl").write_text(json.dumps({
+            "type": "user", "timestamp": f"{DAY}T09:59:58+09:00",
+            "message": {"content": "/orca-session-triage hourly"},
+        }))
+        base = {"workspaceId": f"repo::{workspace}", "status": "completed"}
+        runs = [{**base, "startedAt": ms(10), "usage": {"providerSessionId": "next"}},
+                {**base, "startedAt": ms(9), "status": "dispatch_failed"},
+                {**base, "startedAt": ms(8)}]
+        with patch.object(retro_sources, "automation_history", return_value=runs):
+            day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
+                                        lead=None, home=self.home, today=DAY)
+        self.assertEqual([row.session for row in day.sources], ["late", "next"])
 
     def run_cli(self, *args: str) -> tuple[int, str]:
         out = io.StringIO()
