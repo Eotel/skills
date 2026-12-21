@@ -72,8 +72,10 @@ GH_READS = {"scan", "backlog-watch", "asana99-status", "topic-check", "requests-
 REPLY_ROW = re.compile(r"^(返信|担当確認) ([A-Z][A-Z0-9_]*-\d+)\b")
 CURRENT_DEADLINE = re.compile(r"^期限(?:超過|は今日|間近) (\d{4}-\d{2}-\d{2})\b")
 CANDIDATE_KINDS = ("返信", "期限", "担当確認", "担当なし")
-REQUEST_TIME = re.compile(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2})(?:\s|$)")
-REQUEST_ELAPSED = re.compile(r"^(?:\d+時間)?\d+分$")
+ANSWER_SEGMENT = re.compile(r" \| 答え (\d{4}/\d{2}/\d{2} \d{2}:\d{2} .*)$")
+REPLY_COMMENT_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2}) .*?comment-\d+「.*」 \| ((?:\d+時間)?\d+分)(?: \| (.*))?$")
+TIME_ELAPSED_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2})(?: [^|]*)? \| ((?:\d+時間)?\d+分)(?: \| (.*))?$")
+STATUS_OWNER_SEGMENT = re.compile(r" \| ([^|]+で自分が担当)(?: \| (.*))?$")
 NON_OWNER_PARTS = ("報告 ", "PR ", "issue ", "答え ", "担当へ未送達", "話題を取れなかった")
 CUSTOMER_ANSWER_LIMIT = 60
 
@@ -392,25 +394,30 @@ def truncate_text(text: str, limit: int) -> str:
     return compact if len(compact) <= limit else compact[:limit - 1] + "…"
 
 
+def first_owner(tail: str | None) -> str:
+    if not tail:
+        return "-"
+    candidate = tail.split(" | ", 1)[0].strip()
+    return candidate if candidate and not candidate.startswith(NON_OWNER_PARTS) else "-"
+
+
 def backlog_reply_row(kind: str, key: str, line: str) -> dict[str, str]:
-    _, *parts = line.split(" | ")
+    body = line.removesuffix(" | 担当へ未送達")
+    answer = "-"
+    if answer_match := ANSWER_SEGMENT.search(body):
+        answer = truncate_text(answer_match[1], CUSTOMER_ANSWER_LIMIT) or "-"
+        body = body[:answer_match.start()]
+    elif " | 答え " in body:
+        body, _, raw_answer = body.rpartition(" | 答え ")
+        answer = truncate_text(raw_answer, CUSTOMER_ANSWER_LIMIT) or "-"
     when = ""
     elapsed = ""
     status_note = ""
     owner = "-"
-    answer = "-"
-    for part in parts:
-        text = part.strip()
-        if text.startswith("答え "):
-            answer = truncate_text(text.removeprefix("答え "), CUSTOMER_ANSWER_LIMIT) or "-"
-        elif not when and (time_match := REQUEST_TIME.match(text)):
-            when = time_match[1]
-        elif not elapsed and REQUEST_ELAPSED.fullmatch(text):
-            elapsed = text
-        elif not status_note and text.endswith("で自分が担当"):
-            status_note = text
-        elif owner == "-" and text and not text.startswith(NON_OWNER_PARTS):
-            owner = text
+    if match := (REPLY_COMMENT_SEGMENT.search(body) or TIME_ELAPSED_SEGMENT.search(body)):
+        when, elapsed, owner = match[1], match[2], first_owner(match[3])
+    elif status_match := STATUS_OWNER_SEGMENT.search(body):
+        status_note, owner = status_match[1], first_owner(status_match[2])
     if when and elapsed:
         request = f"{when}（{elapsed}）"
     elif when:
@@ -452,8 +459,9 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
             due_alerts = [alert for alert in row.get("alerts") or []
                           if (match := CURRENT_DEADLINE.match(alert)) and date.fromisoformat(match[1]) <= today]
             if due_alerts and isinstance(key := row.get("key"), str) and key not in rows:
+                owner = str(row.get("workspace") or gap_owners.get(key) or "-")
                 rows[key] = {"key": key, "kind": "期限", "request": " / ".join(due_alerts),
-                             "owner": gap_owners.get(key) or "-", "answer": "-"}
+                             "owner": owner, "answer": "-"}
         for row in gaps:
             if not is_unowned_open_backlog_gap(row) or row["key"] in rows:
                 continue

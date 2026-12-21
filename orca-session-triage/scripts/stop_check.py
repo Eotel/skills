@@ -1017,6 +1017,42 @@ def reported_keys(report: str, expected: list[str]) -> set[str]:
     return found
 
 
+HEADING_LINE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
+BOLD_HEADING_LINE = re.compile(r"^\s*\*\*([^*]+)\*\*\s*$")
+
+
+def customer_reply_section(report: str) -> str:
+    lines = report.splitlines()
+    if any(HEADING_LINE.match(line) for line in lines):
+        collected: list[str] = []
+        active_level: int | None = None
+        for line in lines:
+            if match := HEADING_LINE.match(line):
+                level = len(match[1])
+                if "未返信" in match[2]:
+                    active_level = level
+                    collected.append(line)
+                elif active_level is not None and level <= active_level:
+                    active_level = None
+                elif active_level is not None:
+                    collected.append(line)
+            elif active_level is not None:
+                collected.append(line)
+        return "\n".join(collected)
+    if any((match := BOLD_HEADING_LINE.match(line)) and "未返信" in match[1] for line in lines):
+        collected = []
+        active = False
+        for line in lines:
+            if match := BOLD_HEADING_LINE.match(line):
+                active = "未返信" in match[1]
+                if active:
+                    collected.append(line)
+            elif active:
+                collected.append(line)
+        return "\n".join(collected)
+    return report
+
+
 def passed_customer_reply_reads(session: Path | None) -> set[str]:
     if session is None:
         return set()
@@ -1066,6 +1102,9 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
         read_started = datetime.strptime(read_name.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
         if read_started.timestamp() + 1 < started_ms / 1000:
             return None
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+    try:
         mine, owner = hourly_runtime.cursor_owner(orca)
         if not mine and owner and owner in hourly_runtime.later_runs(orca):
             note = hourly_runtime.later_run_note(owner)
@@ -1073,7 +1112,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
                 notices.append(note)
             return None
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-        return None
+        pass
     report = hook_input.get("last_assistant_message")
     if not isinstance(report, str):
         report = ""
@@ -1089,7 +1128,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
                         if report.strip():
                             break
     required = set(keys)
-    reported = reported_keys(report, keys)
+    reported = reported_keys(customer_reply_section(report), keys)
     missing = required - reported
     if not missing:
         record_customer_reply_passed(session, read_name, passed)

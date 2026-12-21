@@ -12433,8 +12433,8 @@ class HourlyReadTests(unittest.TestCase):
             path = Path(root)
             backlog, tracker = path / "backlog-watch.stdout", path / "tracker-gaps.json"
             backlog.write_text(
-                f"返信 DEMO-1 要返信 | 2026/12/05 10:00 顧客 comment-1「確認」 | 15時間00分 | lane-1 | 答え {long_answer}\n"
-                "担当確認 DEMO-2 担当 | 処理済みで自分が担当 | 2026/12/04 09:00 | 40時間00分 | 担当なし\n"
+                f"返信 DEMO-1 インポート | エラー | 2026/12/05 10:00 顧客 comment-1「本文 | 補足」 | 15時間00分 | repo/lane-1 | 答え {long_answer}\n"
+                "担当確認 DEMO-2 担当 | 処理済みで自分が担当 | 2026/12/04 09:00 | 40時間00分 | 担当なし | 答え 2026/12/04 12:00 next「A | B」\n"
                 "返信不要 DEMO-5 除外 | 2026/12/03 09:00 顧客 comment-2「完了」 | 60時間00分 | 担当なし\n"
             )
             tracker.write_text(json.dumps({
@@ -12461,9 +12461,10 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(saved["keys"], ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-6"])
             rows_by_key = {row["key"]: row for row in saved["rows"]}
             self.assertEqual(rows_by_key["DEMO-1"]["kind"], "返信")
-            self.assertEqual(rows_by_key["DEMO-1"]["owner"], "lane-1")
+            self.assertEqual(rows_by_key["DEMO-1"]["owner"], "repo/lane-1")
             self.assertLessEqual(len(rows_by_key["DEMO-1"]["answer"]), 60)
             self.assertEqual(rows_by_key["DEMO-2"]["kind"], "担当確認")
+            self.assertEqual(rows_by_key["DEMO-2"]["answer"], "2026/12/04 12:00 next「A | B」")
             self.assertEqual(rows_by_key["DEMO-3"]["kind"], "期限")
             self.assertIn("期限超過 2026-12-05", rows_by_key["DEMO-3"]["request"])
             self.assertEqual(rows_by_key["DEMO-6"]["kind"], "担当なし（起票から 12 時間）")
@@ -15373,6 +15374,19 @@ class StopCheckTests(unittest.TestCase):
                                        self.root, orca=orca)
             self.assertEqual(resumed["decision"], "block")
             self.assertIn("DEMO-1", resumed["reason"])
+            # Keys mentioned only in another section (e.g. GitHub) do not pass or record customer-reply-passed.
+            other_section = "## GitHub\n- DEMO-1・DEMO-2 の PR を確認\n\n## 顧客への未返信\nなし"
+            blocked_other = stopcheck.decide({"session_id": "sd", "cwd": "/w/triage",
+                                              "last_assistant_message": other_section}, self.root, orca=orca)
+            self.assertEqual(blocked_other["decision"], "block")
+            self.assertIn("DEMO-1", blocked_other["reason"])
+            self.assertFalse((self.root / "sd" / "customer-reply-passed").exists())
+            # Failing cursor_owner lookup must not skip verifying saved candidates.
+            with patch.object(stopcheck.hourly_runtime, "cursor_owner",
+                              side_effect=subprocess.TimeoutExpired(["orca"], 15)):
+                reason = stopcheck.customer_reply_reason({"session_id": "se", "cwd": "/w/triage",
+                                                          "last_assistant_message": "報告のみ"}, orca, self.root / "se")
+            self.assertIn("DEMO-1", reason or "")
 
     def test_customer_reply_reason_skips_and_notifies_when_later_run_owns_cursor(self) -> None:
         earlier = datetime.fromisoformat("2026-12-06T02:00:00+00:00")
