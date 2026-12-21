@@ -2090,6 +2090,23 @@ assert writer is not None and writer.wait(timeout=10) == 0
                                        {"id": self.ASK + ":1", "by": "/w/lead", "ts": self.AT}])
         self.assertEqual(self.hook().stdout, "")
 
+    def test_conflicting_answer_blocks_manual_delivery(self) -> None:
+        self.write_lines(self.answers, [{
+            "id": f"{self.ASK}:1", "ts": self.AT, "how": "hourly_state.py answered", "note": "待つ",
+            "sender": {"worktree": "/w/hourly", "session": "hourly-session"},
+        }])
+        question = self.ask()
+        answer = self.root / "answer.txt"
+        answer.write_text("公開する", encoding="utf-8")
+        held = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                             "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/false")
+        self.assertIn("一致しないため自動配達を保留", held.stderr)
+        hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        reason = json.loads(self.run_tool("stop_check.py", stdin=json.dumps(hook)).stdout)["reason"]
+        self.assertNotIn("--answer-file", reason)
+        self.assertIn("待つ", reason)
+        self.assertIn("--replace-reason-file", reason)
+
     def test_answered_delivers_lane_ask_and_stop_hook_blocks_until_delivered(self) -> None:
         fake_bin = self.root / "bin"
         fake_bin.mkdir()

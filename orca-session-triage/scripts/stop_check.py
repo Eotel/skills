@@ -1192,6 +1192,8 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
         questions = document.get("questions", {}) if isinstance(document, dict) else {}
         paired_to_check: dict[str, list[dict[str, Any]]] = {}
         missing_meta: dict[str, tuple[str | None, str | None]] = {}
+        conflicts: dict[str, str] = {}
+        recorded = inbox_read.current_answers(answer_entries)
         if isinstance(questions, dict):
             for item in questions.values():
                 if (not isinstance(item, dict) or item.get("answer") is None or item.get("withdrawn_at")
@@ -1237,6 +1239,11 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                             if item not in items_list:
                                 items_list.append(item)
                             missing_meta[ref] = (part_expected, required_str)
+                            matches, notice = hourly_state.recorded_answer_matches(
+                                ask_id, part_num, q_count, expected_answer or "", recorded, is_whole=not parts,
+                            )
+                            if not matches:
+                                conflicts[ref] = notice
         latest_recorded: dict[str, dict[str, Any]] = {}
         for record in answer_entries:
             if record.get("how") in inbox_read.SUBSTANTIVE_ANSWERS and isinstance(record.get("id"), str):
@@ -1329,6 +1336,8 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                 if rec_cmd:
                     recovered_refs.append(ref)
                     recovered_cmds.append(rec_cmd)
+                elif ref in conflicts:
+                    details.append(f"{target or '-'} {conflicts[ref]}。登録済みの回答を確認してください")
                 else:
                     unsent_refs.append(ref)
             if recovered_refs:
@@ -1336,8 +1345,8 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                 details.append(f"{target or '-'}（ask {','.join(recovered_refs)}、本文送信済み・記録のみ失敗）: "
                                f"再送せず記録を再試行してください: {cmds}")
             if unsent_refs:
-                command = [str(send_bin), target or "<作業場>", "--file", "<回答ファイル>",
-                           "--ask", ",".join(unsent_refs), "--answer-file", "<回答ファイル>"]
+                command = [str(send_bin), target or "<作業場>", "--file", "<登録済みの回答ファイル>",
+                           "--ask", ",".join(unsent_refs), "--answer-file", "<登録済みの回答ファイル>"]
                 if environment:
                     command.extend(["--environment", environment])
                 details.append(f"{target or '-'}（ask {','.join(unsent_refs)}）: {shlex.join(command)}")
