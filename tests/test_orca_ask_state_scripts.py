@@ -903,9 +903,9 @@ assert writer is not None and writer.wait(timeout=10) == 0
                                        "questions": [self.question, self.question]}])
         question = self.ask()
         answer = self.root / "answer.txt"
-        answer.write_text("  1: 待つ\n  2: 確認する\n  3: 取り消す")
+        answer.write_text("  1: 待つ\n  3: 取り消す\n  2: 確認する")
         result = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
-                               "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/true")
+                               "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/echo")
         self.assertIn("自動配達を保留", result.stderr)
         self.assertFalse((self.root / "answer-deliveries").exists())
 
