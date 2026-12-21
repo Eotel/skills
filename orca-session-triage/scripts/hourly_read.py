@@ -49,7 +49,7 @@ SAVED_RESULTS = {
     "stale-asks": "list / id・state・since・question",
     "pending": "dict / 区分ごとの id・state・since・question",
     "asana99-status": "list / url・github.state・task",
-    "customer-reply-candidates": "dict / keys",
+    "customer-reply-candidates": "dict / keys・rows",
     "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
 }
 LOAD_TIMEOUT_FACTOR = 2.5
@@ -69,8 +69,13 @@ BACKLOG_READ_FAILURE = re.compile(r"backlog API.{0,30}(?:fail|失敗|取得で�
 ISSUE_LINK = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
 GH_READS = {"scan", "backlog-watch", "asana99-status", "topic-check", "requests-needing-owner", "pr-followups",
             "close-finished", "rm-check-batch"}
-REPLY_ROW = re.compile(r"^(?:返信|担当確認) ([A-Z][A-Z0-9_]*-\d+)\b")
+REPLY_ROW = re.compile(r"^(返信|担当確認) ([A-Z][A-Z0-9_]*-\d+)\b")
 CURRENT_DEADLINE = re.compile(r"^期限(?:超過|は今日|間近) (\d{4}-\d{2}-\d{2})\b")
+CANDIDATE_KINDS = ("返信", "期限", "担当確認", "担当なし")
+REQUEST_TIME = re.compile(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2})(?:\s|$)")
+REQUEST_ELAPSED = re.compile(r"^(?:\d+時間)?\d+分$")
+NON_OWNER_PARTS = ("報告 ", "PR ", "issue ", "答え ", "担当へ未送達", "話題を取れなかった")
+CUSTOMER_ANSWER_LIMIT = 60
 
 
 @dataclass(frozen=True)
@@ -250,8 +255,13 @@ def comparison_data(path: Path, name: str) -> dict[str, dict | str]:
 def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | None, str]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if name == "customer-reply-candidates":
-        for key in data["keys"]:
-            yield key, "keys", "candidate", "-", key
+        if isinstance(data.get("rows"), list):
+            for row in data["rows"]:
+                kind = str(row.get("kind") or "candidate")
+                yield row["key"], candidate_base_kind(kind), kind, "-", str(row.get("request") or row["key"])
+        else:
+            for key in data["keys"]:
+                yield key, "keys", "candidate", "-", key
     elif name == "asana99-status":
         for item in data:
             github = item.get("github") or {}
@@ -373,24 +383,99 @@ def print_preview(name: str, lines: list[str], path: Path, emit: Callable[[str],
         emit(line)
 
 
+def candidate_base_kind(kind: str) -> str:
+    return kind.split("（", 1)[0]
+
+
+def truncate_text(text: str, limit: int) -> str:
+    compact = " ".join(text.split())
+    return compact if len(compact) <= limit else compact[:limit - 1] + "…"
+
+
+def backlog_reply_row(kind: str, key: str, line: str) -> dict[str, str]:
+    _, *parts = line.split(" | ")
+    when = ""
+    elapsed = ""
+    status_note = ""
+    owner = "-"
+    answer = "-"
+    for part in parts:
+        text = part.strip()
+        if text.startswith("答え "):
+            answer = truncate_text(text.removeprefix("答え "), CUSTOMER_ANSWER_LIMIT) or "-"
+        elif not when and (time_match := REQUEST_TIME.match(text)):
+            when = time_match[1]
+        elif not elapsed and REQUEST_ELAPSED.fullmatch(text):
+            elapsed = text
+        elif not status_note and text.endswith("で自分が担当"):
+            status_note = text
+        elif owner == "-" and text and not text.startswith(NON_OWNER_PARTS):
+            owner = text
+    if when and elapsed:
+        request = f"{when}（{elapsed}）"
+    elif when:
+        request = when
+    elif status_note:
+        request = status_note
+    else:
+        request = "-"
+    return {"key": key, "kind": kind, "request": request, "owner": owner, "answer": answer}
+
+
+def is_unowned_open_backlog_gap(row: object) -> bool:
+    if not isinstance(row, dict):
+        return False
+    if (row.get("kind") != "backlog" or row.get("mine") != 1 or row.get("need") != "対応"
+            or row.get("ignored") or row.get("closed_at") or not isinstance(row.get("key"), str)):
+        return False
+    state = str(row.get("state") or "")
+    status = str(row.get("status") or "")
+    unstarted = state.split("・", 1)[0] in ("未着手", "未対応") or status == "未対応"
+    return unstarted and "書いた workspace なし" in state
+
+
 def report_customer_replies(reads: dict[str, dict], directory: Path, now: datetime,
                             emit: Callable[[str], None]) -> None:
-    keys: set[str] = set()
+    rows: dict[str, dict[str, str]] = {}
     backlog, tracker = reads["backlog-watch"], reads["tracker-gaps"]
     if backlog["exit_code"] == 0:
-        keys.update(match[1] for line in Path(backlog["stdout"]).read_text(encoding="utf-8").splitlines()
-                    if (match := REPLY_ROW.match(line)))
+        for line in Path(backlog["stdout"]).read_text(encoding="utf-8").splitlines():
+            if (match := REPLY_ROW.match(line)) and match[2] not in rows:
+                rows[match[2]] = backlog_reply_row(match[1], match[2], line)
     if tracker["exit_code"] == 0:
         document = json.loads(Path(tracker["result"]).read_text(encoding="utf-8"))
+        gaps = document.get("gaps", []) if isinstance(document, dict) else []
+        gap_owners = {row["key"]: str(row["workspace"]) for row in gaps
+                      if isinstance(row, dict) and isinstance(row.get("key"), str) and row.get("workspace")}
         today = now.astimezone(lead_decisions.JST).date()
-        keys.update(row["key"] for row in document.get("backlog_deadlines", [])
-                    if any((match := CURRENT_DEADLINE.match(alert)) and date.fromisoformat(match[1]) <= today
-                           for alert in row["alerts"]))
+        for row in document.get("backlog_deadlines", []) if isinstance(document, dict) else []:
+            due_alerts = [alert for alert in row.get("alerts") or []
+                          if (match := CURRENT_DEADLINE.match(alert)) and date.fromisoformat(match[1]) <= today]
+            if due_alerts and isinstance(key := row.get("key"), str) and key not in rows:
+                rows[key] = {"key": key, "kind": "期限", "request": " / ".join(due_alerts),
+                             "owner": gap_owners.get(key) or "-", "answer": "-"}
+        for row in gaps:
+            if not is_unowned_open_backlog_gap(row) or row["key"] in rows:
+                continue
+            since = scan_sessions.parse_time(row.get("since"))
+            if since is not None:
+                hours = max(0, int((now - since).total_seconds() // 3600))
+                kind = f"担当なし（起票から {hours} 時間）"
+                request = f"起票 {since.astimezone(lead_decisions.JST).strftime('%Y/%m/%d %H:%M')}（{hours}時間）"
+            else:
+                kind = "担当なし"
+                request = truncate_text(str(row.get("title") or ""), CUSTOMER_ANSWER_LIMIT) or "-"
+            rows[row["key"]] = {"key": row["key"], "kind": kind, "request": request,
+                                "owner": "担当なし", "answer": "-"}
+    ordered = sorted(rows.values(), key=lambda item: (CANDIDATE_KINDS.index(candidate_base_kind(item["kind"])), item["key"]))
     destination = directory / "customer-reply-candidates.json"
-    json_output.emit({"pane": os.environ.get("ORCA_PANE_KEY"), "keys": sorted(keys)}, destination)
-    emit(f"顧客への未返信の候補 {len(keys)} 件 | {destination}")
-    for key in sorted(keys):
-        emit(f"  {key}")
+    json_output.emit({"pane": os.environ.get("ORCA_PANE_KEY"), "keys": sorted(rows), "rows": ordered}, destination)
+    counts = {kind: sum(1 for item in ordered if candidate_base_kind(item["kind"]) == kind) for kind in CANDIDATE_KINDS}
+    breakdown = "・".join(f"{kind} {counts[kind]}" for kind in CANDIDATE_KINDS)
+    emit(f"最終報告の『顧客への未返信』に書く課題キー 全 {len(ordered)} 件（{breakdown}）。"
+         f"担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する | {destination}")
+    for item in ordered:
+        emit(f"  {item['key']} | {item['kind']} | {item['request']} | {item['owner']} | {item['answer']}")
 
 
 def print_topic_drift(outputs: dict[Path, list[str]], emit: Callable[[str], None]) -> None:
@@ -704,6 +789,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bin-dir", type=Path, default=Path("~/.local/share/eotel-harness/current/bin"),
                         help="installed backlog-watch, asana99_status.py, topic and project-status commands")
     parser.add_argument("--timeout", type=float, default=600, help="seconds per command (default: %(default)s)")
+    parser.add_argument("--force", action="store_true",
+                        help="run reads even when a later scheduled run already began")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scan-prs", type=Path, metavar="SCAN_JSON",
                       help="read stale or unowned PRs referenced by assigned open issues, using these scanned worktrees")
@@ -727,6 +814,15 @@ def main(argv: list[str] | None = None) -> int:
             json_output.emit(pr_followups(scan_sessions.saved_rows(str(args.scan_prs.expanduser())),
                                           datetime.now(timezone.utc)))
             return 0
+        if not args.force:
+            later = inbox_read.later_runs(args.orca, "hourly-read")
+            if any(run.get("status") != "skipped_precheck" for run in later):
+                for run in later:
+                    print(hourly_runtime.later_run_note(run))
+                print("この回は古い回です。読み取り・引き継ぎ・報告は後の回が行います。1 行で終えてください")
+                return 3
+            for run in later:
+                print(hourly_runtime.later_run_note(run), file=sys.stderr)
         root = args.output_root.expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
         history = earlier_reads(root)

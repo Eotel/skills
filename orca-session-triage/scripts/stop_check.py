@@ -61,6 +61,7 @@ HOURLY_STATE = hourly_state.DEFAULT_STATE
 TRIAGE_PROMPT = "/orca-session-triage"
 # Kept in the session's state directory: how far the transcript was read and which artifacts are still watched.
 WATCH_STATE = "artifact-watches.json"
+CUSTOMER_REPLY_PASSED = "customer-reply-passed"
 # `liveSubscription` of an Artifact publish result that leaves a live watch running.
 LIVE_SUBSCRIPTIONS = ("arming", "connected")
 # Claude Code's notice that a watch ended on its own (connection lost, artifact not found).
@@ -975,10 +976,11 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
     """
     if not hook_input.get("session_id"):
         return None
+    session = Path(state_dir) / hook_input["session_id"]
     notices: list[str] = []
     pending = [reason for reason in (unread_ask_reason(hook_input.get("cwd"), orca, notices),
                                     hourly_shells.stop_reason(orca, hook_input["session_id"]),
-                                    customer_reply_reason(hook_input, orca)) if reason]
+                                    customer_reply_reason(hook_input, orca, session, notices)) if reason]
     message = {"systemMessage": "\n".join(notices)} if notices else {}
     if hook_input.get("stop_hook_active"):
         try:
@@ -988,7 +990,6 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
         except Exception:
             pass
         return {"decision": "block", "reason": "\n".join(pending), **message} if pending else message or None
-    session = Path(state_dir) / hook_input["session_id"]
     # Review and live-watch notices block once; pending checks also run on repeated stops.
     reasons = [*pending, watched(session, hook_input.get("transcript_path"))]
     queue = read_json(session / "review-queue.json")
@@ -1016,7 +1017,25 @@ def reported_keys(report: str, expected: list[str]) -> set[str]:
     return found
 
 
-def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
+def passed_customer_reply_reads(session: Path | None) -> set[str]:
+    if session is None:
+        return set()
+    with suppress(OSError):
+        return {line.strip() for line in (session / CUSTOMER_REPLY_PASSED).read_text(encoding="utf-8").splitlines()
+                if line.strip()}
+    return set()
+
+
+def record_customer_reply_passed(session: Path | None, read_name: str, passed: set[str]) -> None:
+    if session is None or read_name in passed:
+        return
+    with suppress(OSError):
+        session.mkdir(parents=True, exist_ok=True)
+        retro.atomic_text(session / CUSTOMER_REPLY_PASSED, "\n".join(sorted(passed | {read_name})) + "\n")
+
+
+def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = None,
+                          notices: list[str] | None = None) -> str | None:
     pane = os.environ.get("ORCA_PANE_KEY")
     if not pane:
         return None
@@ -1035,13 +1054,23 @@ def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
         return None
     if not keys:
         return None
+    read_name = path.parent.name
+    passed = passed_customer_reply_reads(session)
+    if read_name in passed:
+        return None
     try:
         run = hourly_runtime.own_run(orca) or {}
         started_ms = run.get("startedAt") or run.get("scheduledFor")
         if not isinstance(started_ms, (int, float)):
             return None
-        read_started = datetime.strptime(path.parent.name.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        read_started = datetime.strptime(read_name.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
         if read_started.timestamp() + 1 < started_ms / 1000:
+            return None
+        mine, owner = hourly_runtime.cursor_owner(orca)
+        if not mine and owner and owner in hourly_runtime.later_runs(orca):
+            note = hourly_runtime.later_run_note(owner)
+            if notices is not None and note not in notices:
+                notices.append(note)
             return None
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return None
@@ -1063,6 +1092,7 @@ def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
     reported = reported_keys(report, keys)
     missing = required - reported
     if not missing:
+        record_customer_reply_passed(session, read_name, passed)
         return None
     try:
         decisions = lead_decisions.latest(lead_decisions.records(lead_decisions.DEFAULT_LOG.expanduser()))
@@ -1078,6 +1108,7 @@ def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
         return ("最終報告を1つの発言として書き直してください。"
                 f"「顧客への未返信」に必要な全{len(required)}件: {'、'.join(sorted(required))}。"
                 f"今回の不足: {'、'.join(sorted(missing))}。")
+    record_customer_reply_passed(session, read_name, passed)
     return None
 
 
