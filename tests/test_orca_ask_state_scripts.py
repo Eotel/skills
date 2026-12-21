@@ -898,6 +898,17 @@ assert writer is not None and writer.wait(timeout=10) == 0
         receipts = [r for r in map(json.loads, self.answers.read_text().splitlines()) if r["how"] == "send"]
         self.assertEqual([r["note"] for r in receipts], ["待つ\n\n  10: 項目", "確認する"])
 
+    def test_extra_question_at_the_same_indent_holds_delivery(self) -> None:
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "worktree": "worker",
+                                       "questions": [self.question, self.question]}])
+        question = self.ask()
+        answer = self.root / "answer.txt"
+        answer.write_text("  1: 待つ\n  2: 確認する\n  3: 取り消す")
+        result = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                               "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/true")
+        self.assertIn("自動配達を保留", result.stderr)
+        self.assertFalse((self.root / "answer-deliveries").exists())
+
     def test_numbered_deliveries_leave_other_questions_open_and_complete_a_whole_ask(self) -> None:
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
         whole = self.ask()
