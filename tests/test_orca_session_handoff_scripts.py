@@ -1293,9 +1293,33 @@ class HandoffTests(unittest.TestCase):
         proj601 = next(text for text in asks if "PROJ-601" in text)
         self.assertIn("/w/repo-a/lane", proj601)
         self.assertIn("/w/repo-b/lane", proj601)
+        self.assertIn("環境: ローカル", proj601)
         self.assertNotIn("--reopen", proj601)
+        self.assertNotIn("send lane", proj601)
+        self.assertNotIn("実行コマンド:", proj601)
         proj602 = next(text for text in asks if "PROJ-602" in text)
         self.assertIn("#comment-123", proj602)
+
+        # Ambiguous owner across local + remote environments in scan.json lists each environment and omits bare command.
+        read_dir = self.root / "read-ambig"
+        read_dir.mkdir()
+        (read_dir / "scan.json").write_text(json.dumps([
+            {"path": "/local/app/lane", "displayName": "lane", "worktreeId": "wt-loc"},
+            {"path": "/remote/app/lane", "displayName": "lane", "worktreeId": "wt-rem", "environment": "mac-b"},
+        ], ensure_ascii=False), encoding="utf-8")
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-604 環境跨ぎ同名 | 2026/12/21 09:35 山田太郎 comment-6004「確認」 | 2分 | lane | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        res_scan = self.run_tool("--since", "0", "--read-dir", str(read_dir), "--orca", str(orca), "--notify", str(notify_bin))
+        self.assertEqual(res_scan.returncode, 0, res_scan.stderr)
+        notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
+        proj604 = next(args[-1] for args in notified if "--waits-on" in args and "PROJ-604" in args[-1])
+        self.assertIn("環境: ローカル / 作業場: /local/app/lane", proj604)
+        self.assertIn("環境: mac-b / 作業場: /remote/app/lane", proj604)
+        self.assertNotIn("send lane", proj604)
+        self.assertNotIn("実行コマンド:", proj604)
 
 
 if __name__ == "__main__":

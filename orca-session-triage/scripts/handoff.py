@@ -122,7 +122,7 @@ class LanePresence:
     has_agent_tab: bool | None
     terminal_handles: frozenset[str] = frozenset()
     worktree_id: str | None = None
-    ambiguous_candidates: tuple[str, ...] = ()
+    ambiguous_candidates: tuple[tuple[str | None, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1131,7 +1131,10 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
             scan_rows = []
     scan_matches = [row for row in scan_rows if worktree_matches(row, owner)]
     if len(scan_matches) > 1:
-        candidates = tuple(str(row.get("path") or row.get("worktreeId") or "") for row in scan_matches)
+        candidates = tuple(
+            (str(row.get("environment") or "") or None, str(row.get("path") or row.get("worktreeId") or ""))
+            for row in scan_matches
+        )
         return LanePresence(owner, None, False, ambiguous_candidates=candidates)
     scan_match = scan_matches[0] if scan_matches else None
     environment = str(scan_match.get("environment") or "") or None if scan_match else (
@@ -1152,7 +1155,10 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
         return LanePresence(target, environment, None)
     live_matches = [row for row in worktrees if worktree_matches(row, owner, default_env=environment)]
     if len(live_matches) > 1:
-        candidates = tuple(str(row.get("path") or row.get("worktreeId") or "") for row in live_matches)
+        candidates = tuple(
+            (str(row.get("environment") or "") or environment, str(row.get("path") or row.get("worktreeId") or ""))
+            for row in live_matches
+        )
         target = owner.partition("::")[2] if "::" in owner else owner
         return LanePresence(target, environment, False, ambiguous_candidates=candidates)
     live_match = live_matches[0] if live_matches else None
@@ -1312,7 +1318,8 @@ def deliver_backlog_comments(body: str, args: argparse.Namespace, read_dir: Path
         with lock_path.open("a+") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
             if presence.ambiguous_candidates:
-                reason = f"作業場名 {item.owner} が複数一致します（{'、'.join(presence.ambiguous_candidates)}）"
+                labels = [f"{cand_path}（環境: {cand_env or 'ローカル'}）" for cand_env, cand_path in presence.ambiguous_candidates]
+                reason = f"作業場名 {item.owner} が複数一致します（{'、'.join(labels)}）"
                 use_reopen = False
             elif prior := prior_backlog_delivery(handoffs_dir, board, entries, item, presence):
                 hhmm, was_limited = prior
@@ -1353,20 +1360,34 @@ def deliver_backlog_comments(body: str, args: argparse.Namespace, read_dir: Path
             continue
         if open_escalation_exists(entries, item.key, item.url):
             continue
-        runnable_parts = [str(send_bin), presence.target, message]
-        if presence.environment:
-            runnable_parts.extend(["--environment", presence.environment])
-        elif use_reopen:
-            runnable_parts.append("--reopen")
-        ask_body = (
-            f"{item.key} の社外コメントを担当へ送達できませんでした（{reason}）。\n"
-            f"課題キー: {item.key}\n"
-            f"コメント時刻: {item.comment_time}\n"
-            f"コメント URL: {item.url}\n"
-            f"作業場: {presence.target}"
-            + (f"（環境: {presence.environment}）" if presence.environment else "")
-            + f"\n実行コマンド:\n{shlex.join(runnable_parts)}"
-        )
+        if presence.ambiguous_candidates:
+            candidate_lines = "\n".join(
+                f"- 環境: {cand_env or 'ローカル'} / 作業場: {cand_path}"
+                for cand_env, cand_path in presence.ambiguous_candidates
+            )
+            ask_body = (
+                f"{item.key} の社外コメントを担当へ送達できませんでした（{reason}）。\n"
+                f"課題キー: {item.key}\n"
+                f"コメント時刻: {item.comment_time}\n"
+                f"コメント URL: {item.url}\n"
+                f"候補:\n{candidate_lines}\n"
+                "宛先の作業場を 1 つ選び、フルパス（別環境は --environment 付き）で send を実行してください。"
+            )
+        else:
+            runnable_parts = [str(send_bin), presence.target, message]
+            if presence.environment:
+                runnable_parts.extend(["--environment", presence.environment])
+            elif use_reopen:
+                runnable_parts.append("--reopen")
+            ask_body = (
+                f"{item.key} の社外コメントを担当へ送達できませんでした（{reason}）。\n"
+                f"課題キー: {item.key}\n"
+                f"コメント時刻: {item.comment_time}\n"
+                f"コメント URL: {item.url}\n"
+                f"作業場: {presence.target}"
+                + (f"（環境: {presence.environment}）" if presence.environment else "")
+                + f"\n実行コマンド:\n{shlex.join(runnable_parts)}"
+            )
         escalations.append(BacklogEscalation(item.key, item.url, ask_body))
     return "\n".join(lines), escalations
 
