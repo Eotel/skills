@@ -1540,11 +1540,14 @@ def main(handoffs_dir: Path | None = None) -> int:
     orca = os.environ.get("ORCA_CLI_COMMAND", "orca")
     if hook_input.get("hook_event_name") == "PostToolUse":
         try:
-            entries = (hourly_state.inbox_entries() if hook_input.get("tool_name") == "AskUserQuestion"
-                       and (hook_input.get("tool_response") or {}).get("answers") else [])
-        except (OSError, AttributeError):
-            entries = []
-        decision = record_valid_answers(hook_input, entries)
+            if hook_input.get("tool_name") == "AskUserQuestion" and (hook_input.get("tool_response") or {}).get("answers"):
+                with retro.locked(hourly_state.delivery_lock_path()):
+                    decision = record_valid_answers(hook_input, hourly_state.inbox_entries())
+            else:
+                decision = record_valid_answers(hook_input, [])
+        except (OSError, AttributeError) as error:
+            print(f"stop_check: 回答を記録できません: {error}", file=sys.stderr)
+            return 0
         if decision:
             json.dump(decision, sys.stdout, ensure_ascii=False)
         return 0
