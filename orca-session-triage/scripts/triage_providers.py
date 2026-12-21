@@ -207,24 +207,50 @@ def transcript_paths(provider: Provider, workspace: Path, home: Path) -> list[Pa
     return list({path.resolve(): path for path in [*saved, *provider.paths(workspace, home, None)]}.values())
 
 
+def never_dispatched(run: dict[str, Any]) -> bool:
+    return run.get("status") == "skipped_precheck" or (
+        run.get("status") == "dispatch_failed" and not run.get("dispatchedAt")
+        and not run.get("terminalPaneKey") and not (run.get("usage") or {}).get("providerSessionId")
+    )
+
+
 class RunSchedule:
     def __init__(self, runs: Iterable[dict[str, Any]], cached: Iterable[object] = ()) -> None:
-        self.starts: dict[str, set[float]] = {}
+        from hourly_runtime import workspace_path
+
+        self.starts: dict[str, dict[float, bool]] = {}
         self.claimed = {session.id for session in cached if isinstance(session, Session)}
+        self.manual_ids: set[str] = set()
+        self.manual_panes: set[str] = set()
+        saved: dict[str, dict[str, Session]] = {}
         for run in runs:
-            if run.get("status") == "skipped_precheck":
+            if never_dispatched(run):
                 continue
-            if identifier := (run.get("usage") or {}).get("providerSessionId"):
+            identifier = (run.get("usage") or {}).get("providerSessionId")
+            workspace = run.get("workspaceId", "")
+            if run.get("trigger", "scheduled") != "scheduled":
                 if isinstance(identifier, str):
-                    self.claimed.add(identifier)
+                    self.manual_ids.add(identifier)
+                if pane := run.get("terminalPaneKey"):
+                    self.manual_panes.add(pane)
+                    if workspace not in saved and (path := workspace_path(workspace)):
+                        saved[workspace] = agent_sessions(Path(path))
+                    if session := saved.get(workspace, {}).get(pane):
+                        self.manual_ids.add(session.id)
+            if isinstance(identifier, str) and identifier:
+                self.claimed.add(identifier)
             if isinstance(started := run.get("startedAt"), (int, float)):
-                self.starts.setdefault(run.get("workspaceId", ""), set()).add(started)
+                starts = self.starts.setdefault(workspace, {})
+                starts[started] = starts.get(started, True) and bool(identifier)
 
     def until(self, run: dict[str, Any]) -> float | None:
         if not isinstance(started := run.get("startedAt"), (int, float)):
             return None
-        starts = self.starts.get(run.get("workspaceId", ""), set())
-        return min((at - 5000 for at in starts if at > started), default=time.time() * 1000)
+        starts = self.starts.get(run.get("workspaceId", ""), {})
+        following = min((at for at in starts if at > started), default=None)
+        if following is None:
+            return time.time() * 1000
+        return following if starts[following] else following - 5000
 
 
 def hourly_prompt_at(provider: Provider, path: Path) -> float | None:
@@ -240,14 +266,16 @@ def hourly_prompt_at(provider: Provider, path: Path) -> float | None:
 
 def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = None,
                       recorded: tuple[Path, ...] = (), *, until: float | None = None,
-                      claimed: set[str] | None = None) -> Session | None:
+                      schedule: RunSchedule | None = None) -> Session | None:
     from hourly_runtime import workspace_path
 
-    if run.get("status") == "skipped_precheck":
+    if run.get("status") == "skipped_precheck" or (schedule and never_dispatched(run)):
         return None
     usage = run.get("usage") or {}
     identifier, agent_id = usage.get("providerSessionId"), usage.get("provider")
     if identifier and (not isinstance(identifier, str) or not identifier.replace("-", "").replace("_", "").isalnum()):
+        return None
+    if schedule and (identifier in schedule.manual_ids or (pane and pane.id in schedule.manual_ids)):
         return None
     if pane and identifier and pane.id == identifier and agent_id in (None, pane.provider.agent_id):
         return pane
@@ -260,8 +288,8 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
             return None
         if pane and (at := hourly_prompt_at(pane.provider, pane.path)) is not None:
             if -5000 <= at - started_at <= 300000:
-                if claimed is not None:
-                    claimed.add(pane.id)
+                if schedule:
+                    schedule.claimed.add(pane.id)
                 return pane
         since = started_at / 1000 - 5
     choices: dict[Path, Session] = {}
@@ -285,9 +313,11 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
                 if at is None or at < run["startedAt"] - 5000:
                     continue
                 session = Session(provider, provider.session_id(path), path)
+                if schedule and session.id in schedule.manual_ids:
+                    continue
                 if at <= run["startedAt"] + 300000:
                     choices[path.resolve()] = session
-                elif until is not None and at < until and (claimed is None or session.id not in claimed):
+                elif until is not None and at < until and (not schedule or session.id not in schedule.claimed):
                     delayed[path.resolve()] = at, session
             except (OSError, UnicodeError):
                 if path in named:
@@ -298,6 +328,6 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
     if len(choices) != 1:
         return None
     session = next(iter(choices.values()))
-    if claimed is not None:
-        claimed.add(session.id)
+    if schedule:
+        schedule.claimed.add(session.id)
     return session

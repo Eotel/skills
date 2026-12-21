@@ -128,7 +128,7 @@ def run_of(record: dict[str, Any], home: Path, sessions: dict[str, triage_provid
     session = (triage_providers.scheduled_session(record, home, sessions.get(record.get("terminalPaneKey") or ""),
                                                   tuple(item.path for item in sessions.values()),
                                                   until=schedule.until(record) if schedule else None,
-                                                  claimed=schedule.claimed if schedule else None)
+                                                  schedule=schedule)
                if resolve_transcript else None)
     return Run(scheduled=local_time(record.get("scheduledFor")), status=str(record.get("status") or ""),
                started=local_time(record.get("startedAt")),

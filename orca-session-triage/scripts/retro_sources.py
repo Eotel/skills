@@ -214,7 +214,7 @@ def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, ho
             if key not in sessions:
                 try:
                     sessions[key] = triage_providers.scheduled_session(
-                        run, home, until=schedule.until(run), claimed=schedule.claimed)
+                        run, home, until=schedule.until(run), schedule=schedule)
                 except (OSError, UnicodeError, ValueError):
                     sessions[key] = UNREADABLE
             unreadable = sessions[key] is UNREADABLE

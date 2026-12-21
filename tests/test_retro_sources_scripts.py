@@ -186,6 +186,23 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
             self.assertEqual(hourly_runs.main(["--workspace", workspace, "--limit", "1", "--json"]), 0)
         self.assertEqual([row["transcript"] for row in json.loads(out.getvalue())], [""])
 
+    def test_failed_dispatch_does_not_own_a_prompt_before_an_identified_successor(self) -> None:
+        workspace = str(Path(HOURLY).resolve())
+        project = scan_sessions.claude_project_dir(self.home / ".claude/projects", workspace)
+        project.mkdir(parents=True, exist_ok=True)
+        (project / "late.jsonl").write_text(json.dumps({
+            "type": "user", "timestamp": f"{DAY}T09:59:58+09:00",
+            "message": {"content": "/orca-session-triage hourly"},
+        }))
+        base = {"workspaceId": f"repo::{workspace}", "status": "completed"}
+        runs = [{**base, "startedAt": ms(10), "usage": {"providerSessionId": "next"}},
+                {**base, "startedAt": ms(9), "status": "dispatch_failed"},
+                {**base, "startedAt": ms(8)}]
+        with patch.object(retro_sources, "automation_history", return_value=runs):
+            day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
+                                        lead=None, home=self.home, today=DAY)
+        self.assertEqual([row.session for row in day.sources], ["late", "next"])
+
     def run_cli(self, *args: str) -> tuple[int, str]:
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(io.StringIO()):

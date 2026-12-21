@@ -465,8 +465,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         history = hourly_runtime.scheduled_runs(args.orca, args.workspace, include_manual=True)
         runs = [run for run in history if run.get("trigger", "scheduled") == "scheduled"]
-        manual = {run["terminalPaneKey"] for run in history
-                  if run.get("trigger", "scheduled") != "scheduled" and run.get("terminalPaneKey")}
         terminals = hourly_runtime.orca_result(args.orca, "terminal", "list")["terminals"]
         page = worktree_page(args.orca)
         worktrees, terminals = scan_sessions.one_per_path(page["worktrees"], terminals)
@@ -487,7 +485,9 @@ def main(argv: list[str] | None = None) -> int:
         schedule = triage_providers.RunSchedule(history)
         for run, term in prior_tabs(runs, terminals, row.get("agents") or [], args.workspace, None,
                                     sessions):
-            if hourly_runtime.pane_key(term) in manual:
+            tab = hourly_runtime.pane_key(term)
+            saved = sessions.get(tab)
+            if tab in schedule.manual_panes or (saved and saved.session_id in schedule.manual_ids):
                 print(f"keep: {term.get('handle')} belongs to a manual run")
                 continue
             if run is None:
@@ -501,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
             pane = saved.verified() if saved else None
             session = triage_providers.scheduled_session(
                 run, Path.home(), pane, tuple(recorded), until=schedule.until(run) if pane else None,
-                claimed=schedule.claimed)
+                schedule=schedule)
             if pane and session and pane.path.resolve() != session.path.resolve():
                 print(f"keep: {label} transcript differs from the current pane")
                 continue
