@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
-import importlib
 import json
+import importlib
 import os
 from pathlib import Path
 import selectors
@@ -24,6 +24,8 @@ import scan_sessions
 from worktree_notes import keep_note
 
 IDLE = timedelta(minutes=5)
+REMOTE_PYTHON = ("uv", "run", "--offline", "--no-project", "--no-config", "--python", ">=3.12", "python")
+Owner = Callable[[dict], None]
 
 
 def completed_pr(row: dict) -> bool:
@@ -84,43 +86,67 @@ def ssh_command(environment: str, remote_command: str) -> list[str]:
 
 
 @contextmanager
-def delivery_lock(row: dict) -> Generator[None, None, None]:
-    bin_dir = Path(os.environ.get("ORCA_BRIEFS_BIN") or "~/.local/share/eotel-harness/current/bin").expanduser()
-    sys.path.insert(0, str(bin_dir))
-    try:
-        lane_guard = importlib.import_module("lane_guard")
-    finally:
-        sys.path.pop(0)
-    environment = row.get("environment")
-    with lane_guard.delivery_lock(row["path"], environment):
-        if not environment:
-            yield
-            return
-        script = ("import json, sys; from pathlib import Path\n"
-                  "sys.path.insert(0, str(Path.home() / '.local/share/eotel-harness/current/bin'))\n"
-                  "from lane_guard import delivery_lock\n"
-                  "with delivery_lock(json.loads(sys.stdin.readline())):\n"
-                  " print('orca cleanup lock ready', flush=True)\n"
-                  " sys.stdin.read()\n")
-        remote = "exec " + shlex.join(["python3", "-c", script])
-        command = ssh_command(environment, "zsh -lc " + shlex.quote(remote))
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
-            assert process.stdin is not None and process.stdout is not None
+def hold_delivery(command: list[str], row: dict, lock_environment: str | None,
+                  orca: str) -> Generator[Owner, None, None]:
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        incoming, outgoing = process.stdin, process.stdout
+        assert incoming is not None and outgoing is not None
+
+        def read(timeout: int) -> dict:
+            with selectors.DefaultSelector() as ready:
+                ready.register(outgoing, selectors.EVENT_READ)
+                if ready.select(timeout):
+                    reply = outgoing.readline()
+                    if reply:
+                        return json.loads(reply)
+            raise RuntimeError("配信ロックを保持するプロセスから応答がない")
+
+        def send(request: dict) -> None:
+            incoming.write((json.dumps(request) + "\n").encode())
+            incoming.flush()
+
+        def request(operation: dict) -> None:
+            send(operation)
+            reply = read(330 if operation.get("action") == "remove" else 75)
+            if reply.get("ok") is not True:
+                raise ValueError(reply.get("error") or "対象 Mac の操作を確認できない")
+
+        try:
+            send({"row": row, "lock_environment": lock_environment, "orca": orca})
+            if read(30).get("ready") is not True:
+                raise RuntimeError("配信ロックを確認できない")
+            yield request
+        finally:
             try:
-                process.stdin.write((json.dumps(row["path"]) + "\n").encode())
-                process.stdin.flush()
-                with selectors.DefaultSelector() as ready:
-                    ready.register(process.stdout, selectors.EVENT_READ)
-                    if not ready.select(timeout=30) or process.stdout.readline().strip() != b"orca cleanup lock ready":
-                        raise ValueError("対象 Mac の配信ロックを確認できない")
-                yield
-            finally:
-                process.stdin.close()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                incoming.close()
+            except BrokenPipeError:
+                pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+@contextmanager
+def delivery_lock(row: dict, orca: str) -> Generator[Owner, None, None]:
+    environment = row.get("environment")
+    target = {key: row[key] for key in ("path", "orca_identity", "scanned_at")}
+    with ExitStack() as locks:
+        local = locks.enter_context(hold_delivery([sys.executable, __file__], target, environment, orca))
+        if environment:
+            remote = ("exec " + shlex.join(REMOTE_PYTHON)
+                      + ' "$HOME/.agents/skills/orca-session-triage/scripts/pr_cleanup.py"')
+            command = ssh_command(environment, "zsh -lc " + shlex.quote(remote))
+            paired = locks.enter_context(hold_delivery(command, target, None, "orca"))
+
+            def request(operation: dict) -> None:
+                local({"action": "ping"})
+                paired(operation)
+
+            yield request
+        else:
+            yield local
 
 
 def run_check(row: dict, *options: str) -> dict:
@@ -128,8 +154,8 @@ def run_check(row: dict, *options: str) -> dict:
     check = ["--worktree", path, *options]
     if environment := row.get("environment"):
         command = ssh_command(environment, "zsh -l -s")
-        script = ('exec python3 "$HOME/.agents/skills/orca-session-triage/scripts/rm_check.py" '
-                  + shlex.join(check) + "\n")
+        script = ("exec " + shlex.join(REMOTE_PYTHON)
+                  + ' "$HOME/.agents/skills/orca-session-triage/scripts/rm_check.py" ' + shlex.join(check) + "\n")
         output = subprocess.run(command, input=script, capture_output=True, text=True, timeout=240)
     else:
         output = subprocess.run([sys.executable, rm_check.__file__, *check],
@@ -170,26 +196,32 @@ def check_checkout(row: dict, pr: dict, handles: set[str], expected_repo: str | 
 
 
 def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs) -> bool:
+    """Check the worktree and return whether its done report can be acknowledged."""
     try:
         if args.cleanup_preview:
             return cleanup_locked(row, args, host)
         if reason := pending(row, getattr(args, "done_handle", None)):
             print(f"{scan_sessions.row_name(row)}: WORKTREE KEPT -> {reason}", flush=True)
             return True
-        with delivery_lock(row):
-            return cleanup_locked(row, args, host)
-    except (ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
+        with delivery_lock(row, host.orca) as owner:
+            return cleanup_locked(row, args, host, owner)
+    except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"{scan_sessions.row_name(row)}: WORKTREE KEPT -> {error}", flush=True)
         return False
 
 
-def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs) -> bool:
+def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, owner: Owner | None = None) -> bool:
     name = scan_sessions.row_name(row)
     environment, path = row.get("environment"), row["path"]
     inbox, projects = Path(args.inbox).expanduser(), Path(args.claude_projects).expanduser()
     caller = close_tabs.Caller.from_environment()
     done_handle = getattr(args, "done_handle", None)
     preview = getattr(args, "cleanup_preview", False)
+    receipt = getattr(args, "done_cleanup_receipt", None)
+
+    def close(handle: str) -> None:
+        assert owner is not None
+        owner({"action": "close", "handle": handle})
 
     def check_pending() -> dict:
         fresh, = scan_sessions.with_cleanup_constraints(
@@ -276,33 +308,46 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
                 if not dry_run:
                     check_closed_pr()
                 ok, message = close_tabs.close_one([tab_row], handle, host, projects, inbox, caller,
-                                                   args.state_file.expanduser(), unattended=True, preview=dry_run)
+                                                   args.state_file.expanduser(), unattended=True, preview=dry_run,
+                                                   close=close if owner else None)
                 if not ok:
-                    raise ValueError(message.partition(" -> ")[2] or message)
+                    reason = message.partition(" -> ")[2] or message
+                    if reason.startswith(scan_sessions.RUN_LOOKUP_FAILED) or ": NOT CLOSED -> " in message:
+                        raise RuntimeError(reason)
+                    raise ValueError(reason)
                 if not dry_run:
                     print(f"{name}: {message}", flush=True)
         if preview:
             print(f"{name}: WORKTREE READY", flush=True)
             return True
-        if host.terminals(environment, path):
-            raise ValueError("端末が残っている")
-        checked = check_checkout(row, pr, set(), expected_repo)
-        if head is not None and checked != head:
-            raise ValueError("走査後に HEAD が変わった")
         check_pending()
         check_closed_pr()
-        if workspace().get("head") != checked or host.terminals(environment, path):
+        current_head = workspace().get("head")
+        if (head is not None and current_head != head) or host.terminals(environment, path):
             raise ValueError("HEAD が変わったか端末が残っている")
+        assert owner is not None
+        if receipt:
+            scan_sessions.write_json_atomically(receipt, {"path": path, "environment": environment})
         try:
-            host.run(environment, "worktree", "rm", "--worktree", selector)
-        except subprocess.TimeoutExpired:
-            pass
+            owner({"action": "remove", "pr": pr, "head": current_head, "expected_repo": expected_repo})
+        except ValueError as error:
+            if receipt:
+                receipt.unlink(missing_ok=True)
+            raise error
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"{name}: WORKTREE UNCONFIRMED -> {error}", flush=True)
+            return False
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError) as error:
         detail = getattr(error, "stderr", None) or str(error)
         print(f"{name}: WORKTREE KEPT -> {' '.join(str(detail).split())[:600]}", flush=True)
         return isinstance(error, (ValueError, KeyError, TypeError)) and not isinstance(error, json.JSONDecodeError)
+    return confirm_removal(row, host.orca)
+
+
+def confirm_removal(row: dict, orca: str) -> bool:
+    name = scan_sessions.row_name(row)
     try:
-        where = () if environment else ("--orca", host.orca)
+        where = () if row.get("environment") else ("--orca", orca)
         result = run_check(row, "--confirm-gone", *where)
         if result.get("gone") is not True or result.get("in_orca") is not False or result.get("on_disk") is not False:
             raise ValueError(f"Orca={result.get('in_orca')}, ディスク={result.get('on_disk')}")
@@ -311,3 +356,68 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"{name}: WORKTREE UNCONFIRMED -> {error}", flush=True)
         return False
+
+
+def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation: dict) -> None:
+    path = row["path"]
+    checked = check_checkout(row, operation["pr"], set(), operation.get("expected_repo"))
+    if checked != operation["head"] or host.terminals(None, path):
+        raise ValueError("HEAD が変わったか端末が残っている")
+    status = rm_check.git(path, "status", "--porcelain", "-z")
+    if status.returncode or any(entry for entry in status.stdout.split("\0") if entry
+                                and (not entry.startswith("?? ")
+                                     or not rm_check.holds_only_bytecode(Path(path) / entry[3:]))):
+        raise ValueError("削除直前に Git の変更を検出した")
+    if rm_check.git(path, "rev-parse", "HEAD").stdout.strip() != checked:
+        raise ValueError("削除直前に HEAD が変わった")
+    try:
+        host.run(None, "worktree", "rm", "--worktree", selector)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        pass
+
+
+def serve() -> None:
+    configuration = json.loads(sys.stdin.readline())
+    row = configuration["row"]
+    path = row["path"]
+    selector = f"identity:{row['orca_identity']}"
+    host = close_tabs.OrcaTabs(configuration["orca"])
+    bin_dir = Path(os.environ.get("ORCA_BRIEFS_BIN") or "~/.local/share/eotel-harness/current/bin").expanduser()
+    sys.path.insert(0, str(bin_dir))
+    importlib.import_module("release_context").configure()
+    os.environ["ORCA_ENVIRONMENT"] = "local"
+    lane_guard = importlib.import_module("lane_guard")
+    record = importlib.import_module("orchestration_record")
+    with lane_guard.delivery_lock(path, configuration["lock_environment"]):
+        print(json.dumps({"ready": True}), flush=True)
+        for line in sys.stdin:
+            operation = json.loads(line)
+            try:
+                action = operation["action"]
+                if action == "ping":
+                    print(json.dumps({"ok": True}), flush=True)
+                    continue
+                if record.worktree_has_paused_hold(path):
+                    raise ValueError("Codex の外部イベント待ちの再開情報があります")
+                current = host.run(None, "worktree", "show", "--worktree", selector)["worktree"]
+                if (current.get("path") != path or current.get("isMainWorktree") or keep_note(current.get("comment"))
+                        or (current.get("identity") or {}).get("key") != row["orca_identity"]):
+                    raise ValueError("作業場の識別子または保持指定が変わった")
+                handles = {item.get("handle") for item in host.terminals(None, path)}
+                if action == "close":
+                    if operation["handle"] not in handles:
+                        raise ValueError("端末が走査時と一致しない")
+                    host.close(None, operation["handle"])
+                elif action == "remove":
+                    if handles or current.get("head") != operation["head"]:
+                        raise ValueError("HEAD が変わったか端末が残っている")
+                    remove_locked(row, host, selector, operation)
+                else:
+                    raise ValueError("不明な片付け操作")
+                print(json.dumps({"ok": True}), flush=True)
+            except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+                print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    serve()

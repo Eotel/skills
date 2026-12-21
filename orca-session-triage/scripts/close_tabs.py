@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -287,7 +287,8 @@ ACTIVE_SCREEN = ("esc to interrupt", "working (", "enter to select", "enter to c
 
 def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, inbox: Path,
               caller: Caller, state_file: Path = scan_sessions.HOURLY_STATE, *,
-              unattended: bool = False, preview: bool = False) -> tuple[bool, str]:
+              unattended: bool = False, preview: bool = False,
+              close: Callable[[str], None] | None = None) -> tuple[bool, str]:
     row = row_of(rows, handle)
     if row is None:
         return False, f"{handle}: KEPT -> not a tab of any row in the scan"
@@ -367,7 +368,10 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
             return False, f"{handle}: KEPT -> 保留中のタブ"
         if preview:
             return True, f"{handle}: READY"
-        host.close(row.get("environment"), handle)
+        if close:
+            close(handle)
+        else:
+            host.close(row.get("environment"), handle)
     except (OSError, sqlite3.Error, subprocess.SubprocessError, RuntimeError, ValueError, KeyError) as error:
         return False, f"{handle}: NOT CLOSED -> {error}"
     return True, f"{handle}: CLOSED"

@@ -46,6 +46,26 @@ class PrecheckFailureTests(unittest.TestCase):
         with patch.object(inbox_alert.OrcaTabs, "result", side_effect=replies):
             self.assertEqual(tabs.environment("remote.local"), "online")
 
+    def test_an_unconfirmed_removal_resumes_at_confirmation(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / "done.receipt"
+            row = {"path": "/worktrees/lane", "environment": "paired"}
+            receipt.write_text(json.dumps(row))
+            report = {"repo": "project", "worktree": "lane", "handle": "term_done", "host": "paired",
+                      "ts": (datetime.now(timezone.utc) - timedelta(minutes=7)).isoformat()}
+            tabs = inbox_alert.OrcaTabs("fixture-orca", "local")
+            with (patch("pr_cleanup.confirm_removal", side_effect=[False, True]) as check,
+                  patch.object(inbox_alert.subprocess, "run") as process):
+                self.assertFalse(inbox_alert.cleanup_report(report, tabs, root / "inbox", 360, receipt))
+                self.assertTrue(inbox_alert.cleanup_report(report, tabs, root / "inbox", 360, receipt))
+            self.assertEqual(check.call_count, 2)
+            check.assert_called_with(row, "fixture-orca")
+            process.assert_not_called()
+
     def test_import_failure_is_not_a_working_turn(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "precheck.py"

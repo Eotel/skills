@@ -12889,7 +12889,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(json.loads((run_dir / "tracker-gaps.json").read_text()), {"gaps": [], "new": [], "gone": []})
             self.assertIn("topic unavailable", (run_dir / "topic-check.stderr").read_text())
             self.assertIn("topic-check: exit 7", out.getvalue())
-            self.assertIn("close-finished: タブ 閉じた 1 | 残した 1\n"
+            self.assertIn("close-finished: 個別に確認したタブ 閉じた 1 | 残した 1\n"
                           "close-finished: 作業場 削除 1 | 保持 0 | 削除未確認 1\n", out.getvalue())
             self.assertIn("merged: term_b: CLOSED\n", out.getvalue())
             self.assertIn(str(run_dir), out.getvalue())

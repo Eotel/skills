@@ -2412,6 +2412,7 @@ def print_check(result: dict, summary: bool) -> None:
 def paused_hold_blocker(worktree: str) -> str | None:
     bin_dir = Path(os.environ.get("ORCA_BRIEFS_BIN") or "~/.local/share/eotel-harness/current/bin").expanduser()
     script = ("import sys; sys.path.insert(0, sys.argv[1]); "
+              "from release_context import configure; configure(); "
               "from orchestration_record import worktree_has_paused_hold; "
               "print(int(worktree_has_paused_hold(sys.argv[2])))")
     try:

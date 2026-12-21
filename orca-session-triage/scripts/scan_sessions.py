@@ -4033,6 +4033,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cleanup-preview", action="store_true", help="check --cleanup-pr without closing anything")
     parser.add_argument("--done-handle", help="with --cleanup-pr --only, require the sender's done tab and a merged PR")
     parser.add_argument("--done-pr", help="PR URL from the sender's done report when Orca does not link the PR")
+    parser.add_argument("--done-cleanup-receipt", type=Path, help=argparse.SUPPRESS)
     views.add_argument("--close-finished", action="store_true",
                        help="with --from, close the closable tabs of every finished row (the verdict's class, else "
                             "the scan's) through close_tabs.py, which reads each tab again just before closing it, "
@@ -4088,6 +4089,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--done-handle needs --only")
     if args.done_pr and not args.done_handle:
         parser.error("--done-pr needs --done-handle")
+    if args.done_cleanup_receipt and not args.done_handle:
+        parser.error("--done-cleanup-receipt needs --done-handle")
     if args.recheck and (not args.from_file or args.row or args.only or args.ps_json or args.terminals_json):
         parser.error("--recheck needs --from without --row, --only, --ps-json or --terminals-json")
     if args.classes and not args.rows:

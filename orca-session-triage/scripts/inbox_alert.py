@@ -209,7 +209,7 @@ def queue_cleanup(directory: Path, item: dict[str, object]) -> None:
         report_id = UUID(str(item["id"]))
     except (ValueError, KeyError):
         return
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     scan_sessions.write_json_atomically(directory / f"{report_id}.json", item)
 
 
@@ -225,16 +225,20 @@ def cleanup_reports(directory: Path, tabs: OrcaTabs, inbox: Path) -> None:
                 item = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(item, dict):
                     raise ValueError("done report must be an object")
-                if cleanup_report(item, tabs, inbox, pr_cleanup.IDLE.total_seconds() + 60):
+                receipt = path.with_suffix(".receipt")
+                if cleanup_report(item, tabs, inbox, pr_cleanup.IDLE.total_seconds() + 60, receipt):
                     path.unlink(missing_ok=True)
+                    receipt.unlink(missing_ok=True)
                     retry.pop(path, None)
+                elif receipt.exists():
+                    retry[path] = time.monotonic() + 60
             except (OSError, ValueError, LookupError, subprocess.SubprocessError) as error:
                 print(f"done cleanup: {path.stem}: {error}", file=sys.stderr, flush=True)
                 retry[path] = time.monotonic() + 60
         time.sleep(2)
 
 
-def cleanup_report(item: dict[str, object], tabs: OrcaTabs, inbox: Path, delay: float) -> bool:
+def cleanup_report(item: Mapping[str, object], tabs: OrcaTabs, inbox: Path, delay: float, receipt: Path) -> bool:
     import pr_cleanup
     import scan_sessions
 
@@ -245,16 +249,22 @@ def cleanup_report(item: dict[str, object], tabs: OrcaTabs, inbox: Path, delay: 
             or item.get("follow_up_due") or item.get("follow_up_after") or item.get("waits_on")):
         return True
     age = (datetime.now(timezone.utc) - reported).total_seconds()
+    if receipt.exists() and pr_cleanup.confirm_removal(json.loads(receipt.read_text()), tabs.orca):
+        return True
     if age < delay:
         return False
     if age >= 1800:
+        print(f"done cleanup: {repo}/{lane}: 確認期限を過ぎました", file=sys.stderr, flush=True)
         return True
+    if receipt.exists():
+        return False
     environment = tabs.environment(str(machine))
     name = f"{environment}::{repo}/{lane}" if environment else f"{repo}/{lane}"
     pr = pr_cleanup.reported_pr(item.get("text"), item.get("repo_slug"))
     scan = Path(__file__).with_name("scan_sessions.py")
     subprocess.run([sys.executable, str(scan), "--orca", tabs.orca, "--inbox", str(inbox),
-                    "--cleanup-pr", "--only", name, "--done-handle", str(handle), *(["--done-pr", pr] if pr else [])],
+                    "--cleanup-pr", "--only", name, "--done-handle", str(handle), "--done-cleanup-receipt", str(receipt),
+                    *(["--done-pr", pr] if pr else [])],
                    stdin=subprocess.DEVNULL, check=True, timeout=600)
     return True
 

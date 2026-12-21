@@ -506,7 +506,7 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
         removed = [line for line in worktrees if ": WORKTREE REMOVED " in line]
         kept = sum(": WORKTREE KEPT -> " in line for line in worktrees)
         unconfirmed = sum(": WORKTREE UNCONFIRMED -> " in line for line in worktrees)
-        emit(f"{name}: タブ 閉じた {len(closed)} | 残した {len(tabs) - len(closed)}")
+        emit(f"{name}: 個別に確認したタブ 閉じた {len(closed)} | 残した {len(tabs) - len(closed)}")
         if worktrees:
             emit(f"{name}: 作業場 削除 {len(removed)} | 保持 {kept} | 削除未確認 {unconfirmed}")
         done = {*closed, *removed}
