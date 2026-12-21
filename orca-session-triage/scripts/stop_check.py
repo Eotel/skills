@@ -982,7 +982,7 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
     pending = [reason for reason in (unread_ask_reason(hook_input.get("cwd"), orca, notices),
                                     hourly_shells.stop_reason(orca, hook_input["session_id"]),
                                     customer_reply_reason(hook_input, orca, session, notices),
-                                    undelivered_answer_reason(hook_input)) if reason]
+                                    undelivered_answer_reason(hook_input, notices)) if reason]
     message = {"systemMessage": "\n".join(notices)} if notices else {}
     if hook_input.get("stop_hook_active"):
         try:
@@ -1154,7 +1154,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
     return None
 
 
-def undelivered_answer_reason(hook_input: dict[str, Any]) -> str | None:
+def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | None = None) -> str | None:
     session_id = hook_input.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return None
@@ -1178,6 +1178,15 @@ def undelivered_answer_reason(hook_input: dict[str, Any]) -> str | None:
                                               lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser())
                                               if item.ask_id)
         missing: dict[str, tuple[list[str], list[dict[str, Any]]]] = {}
+        reissued_seen: set[str] = set()
+
+        def note_reissued(ref: str, replacements: list[str]) -> None:
+            if notices is None or ref in reissued_seen:
+                return
+            reissued_seen.add(ref)
+            notices.append(f"ask {ref} には後続 ask（{'・'.join(replacements)}）があるため、"
+                           "旧 ask への配達要求を解除しました。後続 ask を確認してください。")
+
         state_path = Path(os.environ.get("TRIAGE_HOURLY_STATE") or HOURLY_STATE).expanduser()
         document = read_json(state_path)
         questions = document.get("questions", {}) if isinstance(document, dict) else {}
@@ -1190,6 +1199,7 @@ def undelivered_answer_reason(hook_input: dict[str, Any]) -> str | None:
                 replaced = item.get("replaced") or []
                 required_str = replaced[-1].get("replaced_at") if replaced and isinstance(replaced[-1], dict) else None
                 required_at = scan_sessions.parse_time(required_str) if isinstance(required_str, str) else None
+                expected_answer = str(item.get("answer") or "").strip() or None
                 for ask_id, parts in ask_state.references(item, entries, bindings=bindings):
                     if (ask_id not in asks_by_id or ask_id in withdrawn or ask_id in closed_backlog
                             or inbox_read.backlog_approval_for(sending, ask_id)
@@ -1210,8 +1220,12 @@ def undelivered_answer_reason(hook_input: dict[str, Any]) -> str | None:
                     else:
                         target_refs = [ask_id]
                     for ref in target_refs:
+                        if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
+                            note_reissued(ref, replacements)
+                            continue
                         if not hourly_state.ref_delivered(ask_id, ref, answer_entries,
-                                                          after=required_at, answer_at=required_str):
+                                                          after=required_at, answer_at=required_str,
+                                                          expected_answer=expected_answer, q_count=q_count):
                             refs_list, items_list = missing.setdefault(ask_id, ([], []))
                             if ref not in refs_list:
                                 refs_list.append(ref)
@@ -1234,12 +1248,17 @@ def undelivered_answer_reason(hook_input: dict[str, Any]) -> str | None:
             is_correction = record.get("how") == inbox_read.HOURLY_CORRECTION
             required_str = str(record.get("ts") or "") if is_correction else None
             required_at = scan_sessions.parse_time(required_str) if required_str else None
+            expected_answer = str(record.get("note") or "").strip() or None
             q_count = len(inbox_read.questions_of(asks_by_id[ask_id]))
             expanded = ([f"{ask_id}:{number}" for number in range(1, q_count + 1)
                          if f"{ask_id}:{number}" not in withdrawn] if ref == ask_id and q_count > 0 else [ref])
             for target_ref in expanded:
+                if replacements := hourly_state.reissued_ask_ids(target_ref, entries, asks_by_id):
+                    note_reissued(target_ref, replacements)
+                    continue
                 if not hourly_state.ref_delivered(ask_id, target_ref, answer_entries,
-                                                  after=required_at, answer_at=required_str, q_count=q_count):
+                                                  after=required_at, answer_at=required_str,
+                                                  expected_answer=expected_answer, q_count=q_count):
                     refs_list, _ = missing.setdefault(ask_id, ([], []))
                     if target_ref not in refs_list:
                         refs_list.append(target_ref)

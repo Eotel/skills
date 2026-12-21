@@ -60,6 +60,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -116,6 +117,7 @@ class LanePresence:
     target: str
     environment: str | None
     has_agent_tab: bool | None
+    terminal_handles: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1019,7 +1021,8 @@ def lead_resumed_blocker(args: argparse.Namespace, read_dir: Path | None,
 
 
 def parse_backlog_owner(line: str) -> str:
-    cleaned = line.strip().lstrip("-*").strip().strip("`")
+    unquoted = re.sub(r"「[^」]*」", "「」", line)
+    cleaned = unquoted.strip().lstrip("-*").strip().strip("`")
     parts = [part.strip() for part in cleaned.split("|")]
     for index, part in enumerate(parts[1:], start=1):
         if BACKLOG_ELAPSED_PART.fullmatch(part) and index + 1 < len(parts):
@@ -1046,37 +1049,51 @@ def parse_backlog_undelivered(body: str) -> list[tuple[int, BacklogReplyTarget]]
         owner = parse_backlog_owner(line)
         if not owner:
             continue
-        comment_match = BACKLOG_COMMENT_ID.search(line)
+        unquoted = re.sub(r"「[^」]*」", "「」", line)
+        comment_match = BACKLOG_COMMENT_ID.search(unquoted)
         comment_id = comment_match[1] if comment_match else None
-        url_match = BACKLOG_URL_RE.search(line)
+        key_url_re = re.compile(
+            rf"https?://[^\s<>()（）「」、。`]+/view/{re.escape(key)}(?:#comment-(\d+))?"
+        )
+        url_match = key_url_re.search(unquoted)
         space = os.environ.get("BACKLOG_SPACE") or BACKLOG_SPACE
-        if url_match:
+        if url_match and (comment_id is None or url_match[1] == comment_id):
             url = url_match[0]
         elif comment_id:
             url = f"https://{space}/view/{key}#comment-{comment_id}"
         else:
             url = f"https://{space}/view/{key}"
-        time_match = BACKLOG_TIME_RE.search(line)
+        time_match = BACKLOG_TIME_RE.search(unquoted)
         comment_time = time_match[1] if time_match else "-"
         found.append((index, BacklogReplyTarget(key, comment_id, comment_time, url, owner)))
     return found
 
 
-def worktree_matches(row: dict, owner: str) -> bool:
+def worktree_matches(row: dict, owner: str, *, default_env: str | None = None) -> bool:
     path_value = str(row.get("path") or "")
-    env, _, raw_owner = owner.rpartition("::")
-    if env and row.get("environment") != env:
+    env, sep, raw_owner = owner.rpartition("::")
+    row_env = row.get("environment") or default_env
+    if sep and env != (row_env or ""):
         return False
-    target = raw_owner if env else owner
+    target = raw_owner if sep else owner
     if not target:
         return False
-    candidates = {path_value, str(row.get("displayName") or ""), str(row.get("branch") or "")}
+    candidates = {path_value, str(row.get("worktreeId") or ""), str(row.get("displayName") or ""),
+                  str(row.get("branch") or "")}
     if path_value:
         loc = Path(path_value)
         candidates.add(loc.name)
         if loc.parent.name:
             candidates.add(f"{loc.parent.name}/{loc.name}")
     return target in candidates
+
+
+def worktree_terminal_handles(row: dict, terminals: list[dict]) -> frozenset[str]:
+    worktree_id = row.get("worktreeId")
+    handles = {str(term["handle"]) for term in terminals
+               if worktree_id and term.get("worktreeId") == worktree_id and term.get("handle")}
+    handles.update(str(term["handle"]) for term in row.get("terminals") or [] if isinstance(term, dict) and term.get("handle"))
+    return frozenset(handles)
 
 
 def worktree_has_tab(row: dict, terminals: list[dict]) -> bool:
@@ -1107,27 +1124,34 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
     )
     extra = ["--environment", environment] if environment else []
     try:
-        worktrees = scan_sessions.orca_payload(orca, ["worktree", "ps", *extra]).get("worktrees") or []
-        terminals = scan_sessions.orca_payload(orca, ["terminal", "list", *extra]).get("terminals") or []
+        raw_worktrees = scan_sessions.orca_payload(orca, ["worktree", "ps", *extra]).get("worktrees") or []
+        worktrees = [{"environment": environment, **row} for row in raw_worktrees if isinstance(row, dict)]
+        terminals = [term for term in (scan_sessions.orca_payload(orca, ["terminal", "list", *extra]).get("terminals") or [])
+                     if isinstance(term, dict)]
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         if scan_match is not None:
             return LanePresence(str(scan_match.get("path") or owner), environment,
-                                worktree_has_tab(scan_match, []))
+                                worktree_has_tab(scan_match, []), worktree_terminal_handles(scan_match, []))
         target = owner.partition("::")[2] if "::" in owner else owner
         return LanePresence(target, environment, None)
-    live_match = next((row for row in worktrees if isinstance(row, dict) and worktree_matches(row, owner)), None)
+    live_match = next((row for row in worktrees if worktree_matches(row, owner, default_env=environment)), None)
     if live_match is not None:
         return LanePresence(str(live_match.get("path") or owner), environment,
-                            worktree_has_tab(live_match, [t for t in terminals if isinstance(t, dict)]))
+                            worktree_has_tab(live_match, terminals), worktree_terminal_handles(live_match, terminals))
     if scan_match is not None:
-        return LanePresence(str(scan_match.get("path") or owner), environment, False)
+        return LanePresence(str(scan_match.get("path") or owner), environment, False,
+                            worktree_terminal_handles(scan_match, []))
     target = owner.partition("::")[2] if "::" in owner else owner
     return LanePresence(target, environment, False)
 
 
+def destination_key(target: str, environment: str | None) -> str:
+    return f"{environment}::{target}" if environment else target
+
+
 def prior_backlog_delivery(handoffs_dir: Path, board: list[dict], target: BacklogReplyTarget,
-                           worktree_target: str) -> tuple[str, bool] | None:
-    leaf = Path(worktree_target).name
+                           presence: LanePresence) -> tuple[str, bool] | None:
+    dest = destination_key(presence.target, presence.environment)
     log_path = handoffs_dir / BACKLOG_DELIVERIES_LOG
     if log_path.is_file():
         try:
@@ -1135,25 +1159,35 @@ def prior_backlog_delivery(handoffs_dir: Path, board: list[dict], target: Backlo
                 if not raw.strip():
                     continue
                 item = json.loads(raw)
-                if (isinstance(item, dict) and item.get("kind") == "send"
-                        and item.get("key") == target.key and item.get("url") == target.url
-                        and item.get("worktree") in (leaf, target.owner)):
+                if not (isinstance(item, dict) and item.get("kind") == "send"
+                        and item.get("key") == target.key and item.get("url") == target.url):
+                    continue
+                recorded_dest = item.get("destination") or destination_key(
+                    str(item.get("target") or ""), item.get("environment") or None
+                )
+                if recorded_dest == dest:
                     at = scan_sessions.parse_time(item.get("delivered_at"))
                     if at is not None:
                         return f"{at.astimezone(scan_sessions.JST):%H:%M}", bool(item.get("limited"))
         except (OSError, ValueError):
             pass
+    valid_targets = {presence.target, dest, *presence.terminal_handles}
     for event in reversed(board):
-        if (event.get("type") == "send" and event.get("source") == "send"
-                and target.url in str(event.get("text") or "")
-                and Path(str(event.get("to") or "")).name in (leaf, target.owner)):
+        if event.get("type") != "send" or event.get("source") != "send":
+            continue
+        if target.url not in str(event.get("text") or ""):
+            continue
+        event_env = event.get("environment") or None
+        if event_env != presence.environment:
+            continue
+        if str(event.get("to") or "") in valid_targets:
             at = scan_sessions.parse_time(event.get("ts"))
             if at is not None:
                 return f"{at.astimezone(scan_sessions.JST):%H:%M}", False
     return None
 
 
-def record_backlog_delivery(handoffs_dir: Path, target: BacklogReplyTarget, worktree_target: str,
+def record_backlog_delivery(handoffs_dir: Path, target: BacklogReplyTarget, presence: LanePresence,
                             delivered_at: datetime, *, limited: bool = False) -> None:
     handoffs_dir.mkdir(parents=True, exist_ok=True)
     log_path = handoffs_dir / BACKLOG_DELIVERIES_LOG
@@ -1161,8 +1195,10 @@ def record_backlog_delivery(handoffs_dir: Path, target: BacklogReplyTarget, work
         "key": target.key,
         "comment_id": target.comment_id,
         "url": target.url,
-        "worktree": Path(worktree_target).name,
-        "target": worktree_target,
+        "worktree": Path(presence.target).name,
+        "target": presence.target,
+        "environment": presence.environment,
+        "destination": destination_key(presence.target, presence.environment),
         "delivered_at": delivered_at.astimezone(scan_sessions.JST).isoformat(timespec="seconds"),
         "kind": "send",
         **({"limited": True} if limited else {}),
@@ -1189,6 +1225,8 @@ def deliver_backlog_comments(body: str, args: argparse.Namespace, read_dir: Path
     send_bin = (args.send.expanduser() if getattr(args, "send", None) is not None
                 else Path(args.notify).expanduser().with_name("send"))
     handoffs_dir = args.handoffs_dir.expanduser()
+    handoffs_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = handoffs_dir / f"{BACKLOG_DELIVERIES_LOG}.lock"
     lines = body.splitlines()
     grouped: dict[tuple[str, str, str], tuple[BacklogReplyTarget, list[int]]] = {}
     for line_index, item in matched:
@@ -1199,46 +1237,49 @@ def deliver_backlog_comments(body: str, args: argparse.Namespace, read_dir: Path
     escalations: list[BacklogEscalation] = []
     for item, line_indices in grouped.values():
         presence = resolve_lane_presence(item.owner, read_dir, args.orca)
-        if prior := prior_backlog_delivery(handoffs_dir, board, item, presence.target):
-            hhmm, was_limited = prior
-            mark = f"担当へ送達（{hhmm}・利用上限で処理停止中）" if was_limited else f"担当へ送達（{hhmm}）"
-            for idx in line_indices:
-                lines[idx] = lines[idx].replace(BACKLOG_UNDELIVERED, mark)
-            continue
         message = f"{item.key} に社外からコメントがありました。{item.url} を確認してください。"
         reason = ""
         use_reopen = False
-        if presence.has_agent_tab is False:
-            reason = "担当のタブなし"
-            use_reopen = presence.environment is None
-        else:
-            command = [str(send_bin), presence.target, message]
-            if presence.environment:
-                command.extend(["--environment", presence.environment])
-            try:
-                completed = subprocess.run(command, capture_output=True, text=True, timeout=60)
-                stdout_stripped = (completed.stdout or "").lstrip()
-                output = (completed.stdout or "").strip() or (completed.stderr or "").strip()
-                is_failed = stdout_stripped.startswith("FAILED:")
-                is_limited = completed.returncode == 3 or stdout_stripped.startswith("LIMITED:")
-                if not is_failed and (completed.returncode == 0 or is_limited):
-                    now_jst = datetime.now(scan_sessions.JST)
-                    try:
-                        record_backlog_delivery(handoffs_dir, item, presence.target, now_jst, limited=is_limited)
-                    except OSError as error:
-                        print(f"handoff: 社外コメント送達記録を保存できません: {error}", file=sys.stderr)
-                    mark = (f"担当へ送達（{now_jst:%H:%M}・利用上限で処理停止中）"
-                            if is_limited else f"担当へ送達（{now_jst:%H:%M}）")
-                    if is_limited:
-                        print(f"handoff: {item.key} は到達済みですが利用上限で処理停止中です（再送不要）: {output}",
-                              file=sys.stderr)
-                    for idx in line_indices:
-                        lines[idx] = lines[idx].replace(BACKLOG_UNDELIVERED, mark)
-                    continue
-                reason = output or f"send exit {completed.returncode}"
-                use_reopen = presence.environment is None and "担当は閉じている" in reason
-            except (OSError, subprocess.TimeoutExpired) as error:
-                reason = str(error)
+        delivered_mark: str | None = None
+        with lock_path.open("a+") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            if prior := prior_backlog_delivery(handoffs_dir, board, item, presence):
+                hhmm, was_limited = prior
+                delivered_mark = (f"担当へ送達（{hhmm}・利用上限で処理停止中）"
+                                  if was_limited else f"担当へ送達（{hhmm}）")
+            elif presence.has_agent_tab is False:
+                reason = "担当のタブなし"
+                use_reopen = presence.environment is None
+            else:
+                command = [str(send_bin), presence.target, message]
+                if presence.environment:
+                    command.extend(["--environment", presence.environment])
+                try:
+                    completed = subprocess.run(command, capture_output=True, text=True, timeout=60)
+                    stdout_stripped = (completed.stdout or "").lstrip()
+                    output = (completed.stdout or "").strip() or (completed.stderr or "").strip()
+                    is_failed = stdout_stripped.startswith("FAILED:")
+                    is_limited = completed.returncode == 3 or stdout_stripped.startswith("LIMITED:")
+                    if not is_failed and (completed.returncode == 0 or is_limited):
+                        now_jst = datetime.now(scan_sessions.JST)
+                        try:
+                            record_backlog_delivery(handoffs_dir, item, presence, now_jst, limited=is_limited)
+                        except OSError as error:
+                            print(f"handoff: 社外コメント送達記録を保存できません: {error}", file=sys.stderr)
+                        delivered_mark = (f"担当へ送達（{now_jst:%H:%M}・利用上限で処理停止中）"
+                                          if is_limited else f"担当へ送達（{now_jst:%H:%M}）")
+                        if is_limited:
+                            print(f"handoff: {item.key} は到達済みですが利用上限で処理停止中です（再送不要）: {output}",
+                                  file=sys.stderr)
+                    else:
+                        reason = output or f"send exit {completed.returncode}"
+                        use_reopen = presence.environment is None and "担当は閉じている" in reason
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    reason = str(error)
+        if delivered_mark is not None:
+            for idx in line_indices:
+                lines[idx] = lines[idx].replace(BACKLOG_UNDELIVERED, delivered_mark)
+            continue
         if open_escalation_exists(entries, item.key, item.url):
             continue
         runnable_parts = [str(send_bin), presence.target, message]
@@ -1388,9 +1429,18 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
         print(f"handoff: sent, but the inbox could not be read again, so NEXT_OFFSET stays before "
               f"this handoff: {error}", file=sys.stderr)
     notify_bin = Path(args.notify).expanduser()
+    escalation_errors: list[str] = []
     for escalation in escalations:
-        subprocess.run([str(notify_bin), "--kind", "ask", "--waits-on", "指揮", escalation.body],
-                       check=True, capture_output=True, text=True, timeout=60)
+        notify_cmd = [str(notify_bin), "--kind", "ask", "--waits-on", "指揮", escalation.body]
+        try:
+            subprocess.run(notify_cmd, check=True, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as error:
+            detail = (getattr(error, "stderr", None) or str(error)).strip()
+            escalation_errors.append(
+                f"handoff: {escalation.key} の指揮あて ask 送信に失敗しました: {detail}。"
+                f"引き継ぎ本体は送信済みです。この課題だけ再送: {shlex.join(notify_cmd)}"
+            )
+            continue
         try:
             expected_text = escalation.body.strip()
             end = inbox_read.end_past(inbox, end, lambda item: item.get("kind") == "ask"
@@ -1406,7 +1456,9 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     print(f"handoff: 送信済み（{sent.isoformat(timespec='seconds')}）", file=sys.stderr)
     if lead_now:
         print(lead_now, file=sys.stderr)
-    return 0
+    for error_line in escalation_errors:
+        print(error_line, file=sys.stderr)
+    return 1 if escalation_errors else 0
 
 
 def read_dir_offset(read_dir: Path, inbox: Path) -> int:
