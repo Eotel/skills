@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -2292,6 +2293,186 @@ def change(data: dict, args: argparse.Namespace, selected_rows: list[dict] | Non
     raise ValueError(args.action)
 
 
+def default_send_bin() -> Path:
+    return Path(os.environ.get("ORCA_BRIEFS_BIN") or "~/.local/share/eotel-harness/current/bin").expanduser() / "send"
+
+
+def host_environment(host: object) -> str | None:
+    if not isinstance(host, str) or not host:
+        return None
+    local = os.environ.get("TRIAGE_HOST") or socket.gethostname()
+    if host == local:
+        return None
+    config = Path(os.environ.get("TRIAGE_PULL_CONFIG") or "~/.cache/orca-briefs/remote-inboxes.json").expanduser()
+    try:
+        hosts = json.loads(config.read_text(encoding="utf-8")).get("hosts", {})
+    except (OSError, ValueError, AttributeError):
+        hosts = {}
+    if isinstance(hosts, dict):
+        for env, info in hosts.items():
+            if env == host or (isinstance(info, dict) and info.get("report_host") == host):
+                return str(env)
+    return host
+
+
+def ask_delivery_target(ask: Mapping[str, Any], items: list[dict[str, Any]]) -> tuple[str, str | None]:
+    ask_worktree = str(ask.get("worktree") or "")
+    ask_env = host_environment(ask.get("host"))
+    for item in items:
+        row = str(item.get("row") or "")
+        if not row:
+            continue
+        row_env, sep, row_path = row.rpartition("::")
+        env = row_env or None if sep else None
+        path_str = row_path if sep else row
+        if path_str and (not ask_worktree or Path(path_str).name == ask_worktree) and env == ask_env:
+            return path_str, env
+    repo = str(ask.get("repo") or "")
+    target = f"{repo}/{ask_worktree}" if repo and ask_worktree else ask_worktree or str(ask.get("handle") or "")
+    return target, ask_env
+
+
+def ref_delivered(ask_id: str, ref: str, records: list[dict[str, Any]], *,
+                  after: datetime | None = None, answer_at: str | None = None, q_count: int = 0) -> bool:
+    def single_delivered(target_id: str) -> bool:
+        for rec in records:
+            if rec.get("how") not in inbox_read.DELIVERY_ANSWERS | inbox_read.LANE_ANSWERS:
+                continue
+            if rec.get("id") not in (target_id, ask_id):
+                continue
+            if after is None:
+                return True
+            if answer_at and rec.get("answer_at") == answer_at:
+                return True
+            at = scan_sessions.parse_time(rec.get("ts"))
+            if at is not None and at >= after:
+                return True
+        return False
+
+    if single_delivered(ref):
+        return True
+    if ref == ask_id and q_count > 0:
+        return all(single_delivered(f"{ask_id}:{number}") for number in range(1, q_count + 1))
+    return False
+
+
+def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], state_path: Path,
+                          send_bin: Path, notices: list[str]) -> None:
+    entries = inbox_entries()
+    if not entries:
+        return
+    answers_path = inbox_read.answers_path()
+    answer_entries = list(inbox_read.answer_entries(answers_path))
+    withdrawn = inbox_read.withdrawal_times(entries)
+    closed_backlog = backlog_closures(entries)
+    sending = inbox_read.backlog_sends_in_progress(entries)
+    posted = inbox_read.posted_backlog_approvals(entries, withdrawn)
+    bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                          lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id)
+    asks_by_id = {str(entry["id"]): entry for entry in entries
+                  if entry.get("kind") == "ask" and entry.get("id") and not inbox_read.is_handoff(entry)}
+    paired_ids = {key for key, value in asks_by_id.items() if inbox_read.backlog_confirmation_pair(value)}
+    paired_ok = inbox_read.recorded_backlog_pairs(answer_entries, paired_ids)
+    grouped: dict[str, tuple[list[dict[str, Any]], set[int], bool, list[str]]] = {}
+    for item in items:
+        if item.get("withdrawn_at") or item.get("state") == "already_recorded" or not item.get("answer"):
+            continue
+        replaced = item.get("replaced") or []
+        replaced_at = replaced[-1].get("replaced_at") if replaced and isinstance(replaced[-1], dict) else None
+        for ask_id, parts in ask_state.references(item, entries, bindings=bindings):
+            if ask_id not in asks_by_id:
+                continue
+            bucket = grouped.setdefault(ask_id, ([], set(), False, []))
+            if item not in bucket[0]:
+                bucket[0].append(item)
+            if parts:
+                bucket[1].update(parts)
+            else:
+                grouped[ask_id] = (bucket[0], bucket[1], True, bucket[3])
+            if isinstance(replaced_at, str) and replaced_at:
+                grouped[ask_id][3].append(replaced_at)
+    for ask_id, (items_for_ask, parts_set, whole, replaced_ats) in grouped.items():
+        if (ask_id in withdrawn or ask_id in closed_backlog
+                or inbox_read.backlog_approval_for(sending, ask_id)
+                or inbox_read.backlog_approval_for(posted, ask_id)):
+            continue
+        ask = asks_by_id[ask_id]
+        q_count = len(inbox_read.questions_of(ask))
+        if ask_id in paired_ids:
+            if ask_id not in paired_ok:
+                notices.append(f"確認 {ask_id[:8]} は承認・補足の組の記録が無いため自動配達しません")
+                continue
+            has_open_sibling = any(
+                q.get("answer") is None and not q.get("withdrawn_at")
+                and any(ref_id == ask_id for ref_id, _ in ask_state.references(q, entries, bindings=bindings))
+                for q in data.get("questions", {}).values()
+            )
+            if has_open_sibling:
+                continue
+            target_refs = [f"{ask_id}:1", f"{ask_id}:2"]
+        elif parts_set and not whole:
+            target_refs = [f"{ask_id}:{number}" for number in sorted(parts_set)
+                           if f"{ask_id}:{number}" not in withdrawn]
+        elif q_count > 0:
+            target_refs = [f"{ask_id}:{number}" for number in range(1, q_count + 1)
+                           if f"{ask_id}:{number}" not in withdrawn]
+        else:
+            target_refs = [ask_id]
+        if not target_refs:
+            continue
+        latest_replaced_str = max(replaced_ats, key=datetime.fromisoformat) if replaced_ats else None
+        latest_replaced = scan_sessions.parse_time(latest_replaced_str) if latest_replaced_str else None
+        if all(ref_delivered(ask_id, ref, answer_entries, after=latest_replaced, answer_at=latest_replaced_str)
+               for ref in target_refs):
+            continue
+        answer_parts = [str(item["answer"]) for item in items_for_ask if item.get("answer")]
+        if ask_id in paired_ids and not whole and parts_set != {1, 2}:
+            by_id = inbox_read.answer_records(answers_path)
+            pair_notes = [str(rec["note"]) for ref in target_refs if (rec := by_id.get(ref)) and rec.get("note")]
+            if pair_notes:
+                answer_parts = pair_notes
+        answer_text = "\n".join(dict.fromkeys(answer_parts)).strip()
+        if not answer_text:
+            continue
+        target, environment = ask_delivery_target(ask, items_for_ask)
+        if not target:
+            notices.append(f"配達に失敗しました（ask {','.join(target_refs)}）: 送り先の作業場が不明です")
+            continue
+        digest = hashlib.sha256(answer_text.encode("utf-8")).hexdigest()[:8]
+        answer_path = state_path.parent / "answer-deliveries" / f"{ask_id[:12]}-{digest}.txt"
+        try:
+            answer_path.parent.mkdir(parents=True, exist_ok=True)
+            retro.atomic_text(answer_path, answer_text + "\n")
+        except OSError as error:
+            notices.append(f"配達に失敗しました（{target} / ask {','.join(target_refs)}）: 回答ファイルを保存できません: {error}")
+            continue
+        command = [str(send_bin), target, "--file", str(answer_path),
+                   "--ask", ",".join(target_refs), "--answer-file", str(answer_path)]
+        if environment:
+            command.extend(["--environment", environment])
+        if not send_bin.is_file():
+            notices.append(f"配達に失敗しました（{target} / ask {','.join(target_refs)}）: "
+                           f"send が見つかりません（{send_bin}）。再実行: {shlex.join(command)}")
+            continue
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            stdout_stripped = (completed.stdout or "").lstrip()
+            output = (completed.stdout or "").strip() or (completed.stderr or "").strip()
+            is_failed = stdout_stripped.startswith("FAILED:")
+            is_limited = completed.returncode == 3 or stdout_stripped.startswith("LIMITED:")
+            if is_limited and not is_failed:
+                notices.append(f"配達結果（到達済み・利用上限で処理停止中・再送不要）"
+                               f"（{target} / ask {','.join(target_refs)}）: {output}")
+            elif completed.returncode == 0 and not is_failed:
+                notices.append(f"配達結果（{target} / ask {','.join(target_refs)}）: {output or 'sent'}")
+            else:
+                notices.append(f"配達に失敗しました（{target} / ask {','.join(target_refs)}）: "
+                               f"{output or f'exit {completed.returncode}'}。再実行: {shlex.join(command)}")
+        except (OSError, subprocess.TimeoutExpired) as error:
+            notices.append(f"配達に失敗しました（{target} / ask {','.join(target_refs)}）: "
+                           f"{error}。再実行: {shlex.join(command)}")
+
+
 def reissue_notices(items: list[dict]) -> list[str]:
     """Set `reissued_by` on each answered question whose ask later asks of its lane withdrew or name
     (inbox_read.reissues), and name each: on 2026-11-11 an answer to an ask withdrawn and asked again with other
@@ -2714,6 +2895,9 @@ def main(argv: list[str] | None = None) -> int:
                              help="Orca CLI that writes the comment (default: $ORCA_CLI_COMMAND or orca); answered "
                                   "and withdraw rewrite the comment of the workspace the question was asked in, "
                                   "once this script has written it")
+    for command in (answered, answered_many):
+        command.add_argument("--send", type=Path,
+                             help="send executable for automatic answer delivery (default: $ORCA_BRIEFS_BIN/send)")
     for command in commands.choices.values():
         command.add_argument("--json", action="store_true", help="print JSON (the default output format)")
     args = parser.parse_args(argv)
@@ -3013,6 +3197,9 @@ def main(argv: list[str] | None = None) -> int:
                            + "。問いがまだ成り立つかを確かめてから伺ってください"
                            for item in items for found in item.get("merged_after_basis") or []]
         if args.action in ("answered", "answered-many"):
+            if sync_answers:
+                send_bin = args.send.expanduser() if getattr(args, "send", None) is not None else default_send_bin()
+                deliver_answered_asks(items, data, path, send_bin, notices)
             notices.extend(reissue_notices(items))
         if args.action in ("asked", "asked-many", "answered", "answered-many"):
             for item in items:
