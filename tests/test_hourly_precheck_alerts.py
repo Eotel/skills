@@ -12,6 +12,18 @@ import inbox_alert
 
 
 class PrecheckFailureTests(unittest.TestCase):
+    def test_inbox_routes_done_and_ask_to_their_respective_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            inbox, cursor = (Path(directory) / name for name in ("inbox", "cursor"))
+            inbox.write_text('{"kind":"done","handle":"term_done"}\n{"kind":"ask","handle":"term_ask"}\n')
+            cursor.write_text("0")
+            asks: list[dict[str, object]] = []
+            done: list[dict[str, object]] = []
+            self.assertEqual(inbox_alert.process(inbox, cursor, asks.append, done.append), inbox.stat().st_size)
+            inbox_alert.process(inbox, cursor, asks.append, done.append)
+        self.assertEqual([item["handle"] for item in asks], ["term_ask"])
+        self.assertEqual([item["handle"] for item in done], ["term_done"])
+
     def test_import_failure_is_not_a_working_turn(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "precheck.py"

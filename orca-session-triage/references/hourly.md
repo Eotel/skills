@@ -708,6 +708,12 @@ cursors. After this change is merged and installed, run
 once, then `status-alerts` and inspect `~/.cache/orca-briefs/triage-alert.log`.
 Activation starts at the current complete inbox line; later arrivals are
 notified. Existing reports remain available to the hourly reader.
+The same service queues a new `done` report for a PR cleanup check six minutes
+after the report. It verifies the report's sender tab and the merged PR, then
+uses the checks in [Closing worktrees](cleanup.md). The worker logs its result
+to `triage-alert.log` while ask notifications continue. Restart the existing
+alert service after updating the skill so it loads the worker:
+`launchctl kickstart -k "gui/$(id -u)/com.eotel.orca-session-triage.alert"`.
 
 With terminal-notifier 3.x (nix-config installs it through zerobrew), pressing
 the notification runs `orca terminal switch` for the sender's agent tab, adding

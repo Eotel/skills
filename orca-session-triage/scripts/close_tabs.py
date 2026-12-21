@@ -97,6 +97,12 @@ class OrcaTabs:
     def close(self, environment: str | None, handle: str) -> None:
         self.run(environment, "terminal", "close", "--terminal", handle)
 
+    def terminals(self, environment: str | None, path: str) -> list[dict]:
+        result = self.run(environment, "terminal", "list", "--worktree", f"path:{path}", "--limit", "10000")
+        if result.get("truncated") is not False or not isinstance(result.get("terminals"), list):
+            raise ValueError("端末一覧を確認できない")
+        return result["terminals"]
+
 
 @dataclass(frozen=True)
 class Activity:
@@ -274,8 +280,14 @@ def row_of(rows: Sequence[dict], handle: str) -> dict | None:
                  or any(tab.get("handle") == handle for tab in row.get("terminals") or [])), None)
 
 
+SPINNERS = "◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✻✽✢·"
+ACTIVE_SCREEN = ("esc to interrupt", "working (", "enter to select", "enter to confirm", "esc to cancel",
+                 "enter select", "esc back", "↑/↓ navigate", "esc dismiss", "alt+m to send immediately")
+
+
 def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, inbox: Path,
-              caller: Caller, state_file: Path = scan_sessions.HOURLY_STATE) -> tuple[bool, str]:
+              caller: Caller, state_file: Path = scan_sessions.HOURLY_STATE, *,
+              unattended: bool = False, preview: bool = False) -> tuple[bool, str]:
     row = row_of(rows, handle)
     if row is None:
         return False, f"{handle}: KEPT -> not a tab of any row in the scan"
@@ -304,20 +316,28 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
     try:
         environment = row.get("environment")
         disconnected = False
+        if isinstance(host, OrcaTabs) and unattended:
+            terminal = next((item for item in host.terminals(environment, row["path"])
+                             if item.get("handle") == handle), None)
+            if terminal is None:
+                return False, f"{handle}: KEPT -> 端末が走査時と一致しない"
+            title = str(terminal.get("title") or "")
+            if scan_sessions.service_coordinator(terminal) or (title and title[0] in SPINNERS):
+                return False, f"{handle}: KEPT -> タイトルが示す実行中の端末"
+            observed = terminal.get("lastOutputAt")
+            if isinstance(observed, (int, float)) and observed / 1000 > datetime.fromisoformat(row["scanned_at"]).timestamp():
+                return False, f"{handle}: KEPT -> 直近に端末出力がある"
         if isinstance(host, OrcaTabs) and not scheduled_pane and any(
                 tab.get("handle") == handle and tab.get("disconnected") for tab in row.get("terminals") or []):
-            inventory = host.run(environment, "terminal", "list", "--worktree", f"path:{row['path']}",
-                                 "--limit", "10000")
-            matching = [term for term in inventory.get("terminals", []) if term.get("handle") == handle]
-            disconnected = (inventory.get("truncated") is False and len(matching) == 1
-                            and matching[0].get("verdict") == "exited"
+            matching = [term for term in host.terminals(environment, row["path"]) if term.get("handle") == handle]
+            disconnected = (len(matching) == 1 and matching[0].get("verdict") == "exited"
                             and matching[0].get("connected") is False and matching[0].get("writable") is False)
             if not disconnected:
                 return False, f"{handle}: KEPT -> 端末の終了を確認できない"
         agents = [tab.get("agent") for source in ("terminals", "done_cards") for tab in row.get(source) or []
                   if tab.get("handle") == handle and tab.get("agent")]
         shell = not agents and any(tab.get("handle") == handle for tab in row.get("terminals") or [])
-        if isinstance(host, OrcaTabs) and shell:
+        if isinstance(host, OrcaTabs) and (shell or unattended):
             if blocker := scan_sessions.coordinator_close_blocker(host.orca, environment, handle):
                 return False, f"{handle}: KEPT -> {blocker}"
         if isinstance(host, OrcaTabs) and (agents or shell) and not disconnected:
@@ -329,6 +349,8 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
             lines = [line.strip() for line in scan_sessions.screen_lines(frame) if line.strip()]
             agent = "codex" if "codex" in agents else (agents or [None])[0]
             empty = scan_sessions.composer_empty(frame, agent) if agent else None
+            if unattended and any(marker in "\n".join(lines[-15:]).casefold() for marker in ACTIVE_SCREEN):
+                return False, f"{handle}: KEPT -> 実行中または選択肢が表示されている"
             if scheduled_pane:
                 import cleanup_hourly_tabs
                 if (empty is not True or cleanup_hourly_tabs.screen_blockers({}, frame)
@@ -339,10 +361,12 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
                 return False, f"{handle}: KEPT -> シェルがプロンプトで止まっていない（走査の後の入力か実行）"
             if agent and (scan_sessions.has_draft(frame) or empty is False):
                 return False, f"{handle}: KEPT -> 未送信の入力"
-            if agent == "codex" and empty is None:
+            if agent and (agent == "codex" or unattended) and empty is None:
                 return False, f"{handle}: KEPT -> 入力欄を確認できない"
         if (row.get("environment"), handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
             return False, f"{handle}: KEPT -> 保留中のタブ"
+        if preview:
+            return True, f"{handle}: READY"
         host.close(row.get("environment"), handle)
     except (OSError, sqlite3.Error, subprocess.SubprocessError, RuntimeError, ValueError, KeyError) as error:
         return False, f"{handle}: NOT CLOSED -> {error}"

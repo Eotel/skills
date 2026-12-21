@@ -1501,6 +1501,9 @@ def process_cwds(pids: Collection[int]) -> dict[int, str] | None:
 # runs nothing: `orca worktree rm` stops it with the worktree.
 ORCA_TERMINAL_HOSTS = ("orca-terminal-host", "/daemon-entry.js")
 LOGIN_SHELL = re.compile(r"-?(?:\S*/)?(?:zsh|bash|sh|fish)(?: -l| --login)?")
+CHECK_SHELL = re.compile(r"^(?:\S*/)?(?:zsh|bash|sh) -[a-z]*c\s+.*(?:[/\s'\"()])(?:rm-check-batch|rm_check\.py)(?=\s|['\"])",
+                         re.DOTALL)
+TAB_PROCESS_BLOCKER = "Orca のタブで作業場を使うプロセスがあります。"
 SETUP_WAITS = ("direnv export ", "direnv exec ", "setup-runner.sh")
 TERMINAL_HANDLE = re.compile(r"\bORCA_TERMINAL_HANDLE=(term_[0-9A-Za-z-]+)")
 
@@ -1657,6 +1660,17 @@ class UsingProcess(TypedDict):
     lock: NotRequired[str]
 
 
+def check_wrapper(pid: int, command: str) -> bool:
+    if not CHECK_SHELL.match(command):
+        return False
+    try:
+        return os.getpgid(pid) == os.getpgrp()
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+
 def processes_using(worktree: str, processes: dict[int, tuple[int, str]], cwds: dict[int, str],
                     readers: set[int], locks: dict[int, str] | None = None) -> list[UsingProcess]:
     """The processes of one table whose command names the worktree, whose current directory is inside it, or
@@ -1665,7 +1679,7 @@ def processes_using(worktree: str, processes: dict[int, tuple[int, str]], cwds: 
     path = re.compile(r"(?<![\w./-])" + re.escape(worktree) + r"(?=$|[/\s'\";,):])")
     locks = locks or {}
     ancestors = set()
-    pid = os.getpid()
+    pid = os.getpid() if os.getpid() in processes else os.getppid()
     while pid in processes and pid not in ancestors:
         ancestors.add(pid)
         pid = processes[pid][0]
@@ -1673,7 +1687,8 @@ def processes_using(worktree: str, processes: dict[int, tuple[int, str]], cwds: 
     for pid, (_, command) in processes.items():
         cwd = cwds.get(pid)
         inside = cwd == worktree or (cwd or "").startswith(worktree + os.sep)
-        if pid not in ancestors and pid not in readers and (path.search(command) or inside or pid in locks):
+        shares_check = cwd is not None and not inside and pid not in locks and check_wrapper(pid, command)
+        if pid not in ancestors and pid not in readers and not shares_check and (path.search(command) or inside or pid in locks):
             found.append({"pid": pid, "command": command[:160], **({"cwd": cwd} if inside else {}),
                           **({"lock": locks[pid]} if pid in locks else {})})
     return found
@@ -1911,7 +1926,7 @@ def check(worktree: str | Path, main: str | Path, base: str | None, compose_proj
             closes = sorted({shlex.join([str(CLOSE_TABS), "--from", str(scan_file) if scan_file else "SCAN_JSON", item["tab"]])
                              for item in busy if item["tab"]})
             unknown = [str(item["pid"]) for item in busy if not item["tab"]]
-            blockers.append("Orca のタブで作業場を使うプロセスがあります。scan の closable にあるタブなら、保存した走査の "
+            blockers.append(TAB_PROCESS_BLOCKER + "scan の closable にあるタブなら、保存した走査の "
                             + ("JSON を SCAN_JSON に渡して" if scan_file is None else "JSON を使って")
                             + "閉じてから（走査の後に動いたタブは閉じません）、"
                             "rm_check をやり直してください: " + "; ".join(closes)
@@ -3175,6 +3190,11 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
         result["removal_stamps"] = checked_stamps
     if automation_blockers:
         result["automation_blocker"] = "; ".join(automation_blockers)
+    head = git(worktree, "rev-parse", "HEAD")
+    unpushed = git(worktree, "rev-list", "--count", "HEAD", "--not", "--remotes")
+    result["checkout"] = {"head": head.stdout.strip() if head.returncode == 0 else None,
+                          "unpushed": int(unpushed.stdout) if unpushed.returncode == 0
+                          and unpushed.stdout.strip().isdigit() else None}
     print_check({"worktree": worktree, "main": main, "base": base, "ok": result["ok"], "reasons": reasons(result),
                  **result}, args.summary)
     return 0 if result["ok"] else 1

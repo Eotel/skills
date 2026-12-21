@@ -1,5 +1,5 @@
 #!/usr/bin/env -S uv run --no-project --no-config --python >=3.12
-"""Show a macOS notification for each new ask in the triage inbox.
+"""Show macOS notifications for new asks and check completed PR reports for cleanup.
 
 Pressing the notification brings the sender's agent tab forward when
 terminal-notifier is installed and the agent host can still find that tab;
@@ -15,6 +15,7 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import shlex
 import shutil
 import socket
@@ -166,7 +167,8 @@ def notify(item: Item, tabs: SenderTabs, notifier: Notifier) -> None:
     print(f"ask alert: {lane}", flush=True)
 
 
-def process(inbox: Path, cursor: Path, send: Callable[[dict[str, object]], None]) -> int:
+def process(inbox: Path, cursor: Path, send: Callable[[dict[str, object]], None],
+            done: Callable[[dict[str, object]], None] | None = None) -> int:
     start = int(cursor.read_text().strip())
     with inbox.open("rb") as stream:
         stream.seek(0, os.SEEK_END)
@@ -182,13 +184,48 @@ def process(inbox: Path, cursor: Path, send: Callable[[dict[str, object]], None]
             item = json.loads(raw)
         except ValueError:
             item = None
-        if isinstance(item, dict) and item.get("kind") == "ask":
-            send(item)
+        if isinstance(item, dict):
+            if item.get("kind") == "ask":
+                send(item)
+            elif item.get("kind") == "done" and done:
+                done(item)
         position += len(raw)
         temporary = cursor.with_name(cursor.name + ".tmp")
         temporary.write_text(str(position))
         temporary.replace(cursor)
     return position
+
+
+def cleanup_reports(reports: SimpleQueue[dict[str, object]], tabs: OrcaTabs, inbox: Path) -> None:
+    from datetime import datetime, timezone
+
+    import pr_cleanup
+    import scan_sessions
+
+    scan = Path(__file__).with_name("scan_sessions.py")
+    while True:
+        item = reports.get()
+        repo, lane, handle, machine = (item.get(key) for key in ("repo", "worktree", "handle", "host"))
+        if not all(isinstance(value, str) and value for value in (repo, lane, handle, machine)):
+            continue
+        if item.get("follow_up_due") or item.get("follow_up_after") or item.get("waits_on"):
+            continue
+        timestamp = item.get("ts")
+        reported = scan_sessions.parse_time(timestamp) if isinstance(timestamp, str) else None
+        if reported is None:
+            continue
+        age = (datetime.now(timezone.utc) - reported).total_seconds()
+        if not 0 <= age < 1800:
+            continue
+        time.sleep(max(0, pr_cleanup.IDLE.total_seconds() + 60 - age))
+        try:
+            environment = tabs.environment(str(machine))
+            name = f"{environment}::{repo}/{lane}" if environment else f"{repo}/{lane}"
+            subprocess.run([sys.executable, str(scan), "--orca", tabs.orca, "--inbox", str(inbox),
+                            "--cleanup-pr", "--only", name, "--done-handle", str(handle)],
+                           stdin=subprocess.DEVNULL, check=True, timeout=600)
+        except (OSError, ValueError, LookupError, subprocess.SubprocessError) as error:
+            print(f"done cleanup: {repo}/{lane}: {error}", file=sys.stderr, flush=True)
 
 
 def check_prechecks(records: list[dict], marker: Path, workspace: Path) -> None:
@@ -231,13 +268,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--once", action="store_true", help="read available records once, then exit")
     args = parser.parse_args(argv)
     tabs = OrcaTabs(shutil.which("orca") or "orca", socket.gethostname())
+    reports: SimpleQueue[dict[str, object]] = SimpleQueue()
+    done = None
     if not args.once and args.inbox == parser.get_default("inbox") and args.cursor == parser.get_default("cursor"):
         Thread(target=watch_prechecks, args=(tabs.orca, args.cursor.parent), daemon=True).start()
+        Thread(target=cleanup_reports, args=(reports, OrcaTabs(tabs.orca, tabs.local_host), args.inbox),
+               daemon=True).start()
+        done = reports.put
     path = shutil.which("terminal-notifier")
     notifier: Notifier = TerminalNotifier(path) if path else AppleScript()
     try:
         while True:
-            process(args.inbox, args.cursor, partial(notify, tabs=tabs, notifier=notifier))
+            process(args.inbox, args.cursor, partial(notify, tabs=tabs, notifier=notifier), done)
             if args.once:
                 return 0
             time.sleep(2)

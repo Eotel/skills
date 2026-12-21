@@ -3334,8 +3334,9 @@ class ScanCommandTests(unittest.TestCase):
                     "closable": closable, "meaningful_tabs": [h for h, _ in tabs if h not in closable], **extra}
 
         saved.write_text(json.dumps([
-            row("merged", "finished", ["term_shell", "term_busy"], ("term_shell", None), ("term_busy", None),
-                ("term_draft", "claude"), draft_tabs=["term_draft"]),
+            row("merged", "finished", ["term_busy"], ("term_shell", None), ("term_busy", None),
+                ("term_draft", "claude"), draft_tabs=["term_draft"],
+                run_close_blockers={"term_shell": "端末が担当する Run を照合できない"}),
             row("kept", "finished", ["term_kept"], ("term_kept", None)),
             row("asking", "waiting", ["term_idle"], ("term_idle", None)),
             row("daily", "finished", ["term_auto"], ("term_auto", None), automation_blocker="自動実行『日報』の作業場"),
@@ -5531,6 +5532,16 @@ class RmCheckTests(unittest.TestCase):
         result = json.loads(completed.stdout)
         self.assertTrue(result["ok"])
         self.assertEqual(result["processes"], [])
+
+    def test_check_excludes_its_shell_in_the_job_but_keeps_another_job(self) -> None:
+        worktree = str(self.wt.resolve())
+        cmd = f"/bin/zsh -lc python3 {rmcheck.__file__} --worktree {worktree}"
+        processes = {9001: (1, cmd), 9002: (1, cmd), 9003: (1, cmd)}
+        cwds = {9001: str(self.main), 9002: str(self.main), 9003: worktree}
+        with (patch.object(rmcheck.os, "getpgrp", return_value=9000),
+              patch.object(rmcheck.os, "getpgid", side_effect={9001: 9000, 9002: 9100, 9003: 9000}.__getitem__)):
+            found = rmcheck.processes_using(worktree, processes, cwds, set())
+        self.assertEqual([item["pid"] for item in found], [9002, 9003])
 
     def test_process_in_a_sibling_with_the_same_name_prefix_does_not_block(self) -> None:
         sibling = self.wt.with_name(self.wt.name + "-other")
