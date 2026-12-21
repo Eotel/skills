@@ -1043,11 +1043,12 @@ def customer_reply_section(report: str) -> str:
             if "未返信" in title:
                 active_level = level
                 collected.append(line)
-            elif active_level is not None and (level <= active_level or level == 7 and not any(
-                    word in title for word in CUSTOMER_REPLY_SUBHEADING)):
-                active_level = None
             elif active_level is not None:
-                collected.append(line)
+                is_sub = level == 7 and any(word in title for word in CUSTOMER_REPLY_SUBHEADING)
+                if is_sub or (level > active_level and level < 7):
+                    collected.append(line)
+                else:
+                    active_level = None
         elif active_level is not None:
             collected.append(line)
     return "\n".join(collected)

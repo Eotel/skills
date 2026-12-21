@@ -12446,7 +12446,7 @@ class HourlyReadTests(unittest.TestCase):
                                                  "期限変更 2026-12-05 → 2026-12-07"]},
                 ],
                 "gaps": [
-                    {"key": "DEMO-6", "kind": "backlog", "mine": 1, "need": "対応",
+                    {"key": "backlog:DEMO-6", "kind": "backlog", "mine": 1, "need": "対応",
                      "state": "未着手・開始日・期限日・予定時間が抜け → 書いた workspace なし（triage）",
                      "since": "2026-12-05T04:00:00Z", "due": None},
                 ],
@@ -15390,10 +15390,14 @@ class StopCheckTests(unittest.TestCase):
                     self.assertEqual(blocked_other["decision"], "block")
                     self.assertIn("DEMO-1", blocked_other["reason"])
                     self.assertFalse((self.root / f"sd-{label}" / "customer-reply-passed").exists())
-            # Mixed Markdown title + bold customer-reply section passes when all keys are in that section.
-            mixed_ok = "# 定時報告\n\n**顧客への未返信**\n- DEMO-1・DEMO-2\n\n**GitHub**\n- 異常なし"
-            self.assertIsNone(stopcheck.decide({"session_id": "sf", "cwd": "/w/triage",
-                                                "last_assistant_message": mixed_ok}, self.root, orca=orca))
+            # Mixed Markdown title + bold customer-reply section and bold category subheadings pass.
+            for label, report_ok in (
+                ("mixed", "# 定時報告\n\n**顧客への未返信**\n- DEMO-1・DEMO-2\n\n**GitHub**\n- 異常なし"),
+                ("bold-sub", "**顧客への未返信**\n\n**返信**\n- DEMO-1\n\n**担当確認**\n- DEMO-2\n\n**GitHub**\n- 異常なし"),
+            ):
+                with self.subTest(section=label):
+                    self.assertIsNone(stopcheck.decide({"session_id": f"sf-{label}", "cwd": "/w/triage",
+                                                        "last_assistant_message": report_ok}, self.root, orca=orca))
             # Failing cursor_owner lookup must not skip verifying saved candidates.
             with patch.object(stopcheck.hourly_runtime, "cursor_owner",
                               side_effect=subprocess.TimeoutExpired(["orca"], 15)):

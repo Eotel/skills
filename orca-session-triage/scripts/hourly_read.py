@@ -70,6 +70,7 @@ ISSUE_LINK = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
 GH_READS = {"scan", "backlog-watch", "asana99-status", "topic-check", "requests-needing-owner", "pr-followups",
             "close-finished", "rm-check-batch"}
 REPLY_ROW = re.compile(r"^(返信|担当確認) ([A-Z][A-Z0-9_]*-\d+)\b")
+BACKLOG_KEY = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
 CURRENT_DEADLINE = re.compile(r"^期限(?:超過|は今日|間近) (\d{4}-\d{2}-\d{2})\b")
 CANDIDATE_KINDS = ("返信", "期限", "担当確認", "担当なし")
 ANSWER_SEGMENT = re.compile(r" \| 答え (\d{4}/\d{2}/\d{2} \d{2}:\d{2} .*)$")
@@ -464,7 +465,10 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
                 rows[key] = {"key": key, "kind": "期限", "request": " / ".join(due_alerts),
                              "owner": owner, "answer": "-"}
         for row in gaps:
-            if not is_unowned_open_backlog_gap(row) or row["key"] in rows:
+            if not is_unowned_open_backlog_gap(row):
+                continue
+            key = row["key"].removeprefix("backlog:")
+            if not BACKLOG_KEY.fullmatch(key) or key in rows:
                 continue
             since = scan_sessions.parse_time(row.get("since"))
             if since is not None:
@@ -474,8 +478,8 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
             else:
                 kind = "担当なし"
                 request = truncate_text(str(row.get("title") or ""), CUSTOMER_ANSWER_LIMIT) or "-"
-            rows[row["key"]] = {"key": row["key"], "kind": kind, "request": request,
-                                "owner": "担当なし", "answer": "-"}
+            rows[key] = {"key": key, "kind": kind, "request": request,
+                         "owner": "担当なし", "answer": "-"}
     ordered = sorted(rows.values(), key=lambda item: (CANDIDATE_KINDS.index(candidate_base_kind(item["kind"])), item["key"]))
     destination = directory / "customer-reply-candidates.json"
     json_output.emit({"pane": os.environ.get("ORCA_PANE_KEY"), "keys": sorted(rows), "rows": ordered}, destination)
