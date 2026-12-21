@@ -1217,6 +1217,86 @@ class HandoffTests(unittest.TestCase):
             "PROJ-501 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-501#comment-987654 を確認してください。",
         ])
 
+    def test_ambiguous_bare_owner_escalates_and_comment_id_prefix_does_not_suppress(self) -> None:
+        self.inbox.write_text(json.dumps({
+            "id": "ask-open-1", "ts": "2026-12-21T09:33:00+09:00", "kind": "ask", "waits_on": "指揮",
+            "text": "PROJ-602 の社外コメント https://spindd.backlog.com/view/PROJ-602#comment-1234",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.board.write_text(json.dumps({
+            "type": "send", "source": "send", "to": "term_lane", "ts": "2026-12-21T09:34:00+09:00",
+            "text": "PROJ-603 に社外からコメントがありました。"
+                    "https://spindd.backlog.com/view/PROJ-603#comment-1234 を確認してください。",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-601 同名作業場 | 2026/12/21 09:30 山田太郎 comment-6001「確認」 | 5分 | lane | 担当へ未送達\n"
+            "返信 PROJ-602 桁違い通知 | 2026/12/21 09:31 山田太郎 comment-123「確認」 | 4分 | no-tab | 担当へ未送達\n"
+            "返信 PROJ-603 桁違い送達 | 2026/12/21 09:32 山田太郎 comment-123「確認」 | 3分 | unique-lane | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        send_log = self.root / "ambig-send.jsonl"
+        fake_send = self.root / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        notify_log = self.root / "ambig-notify.jsonl"
+        notify_bin = self.root / "ambig-notify"
+        notify_bin.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if '--check-only' in args:\n"
+            "    sys.exit(0)\n"
+            "if '--appendix-file' in args:\n"
+            "    at = args.index('--appendix-file')\n"
+            "    del args[at:at + 2]\n"
+            f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(args, ensure_ascii=False) + '\\n')\n",
+            encoding="utf-8",
+        )
+        notify_bin.chmod(0o755)
+        orca = self.root / "ambig-orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [\n"
+            "        {'path': '/w/repo-a/lane', 'worktreeId': 'wt-a', 'displayName': 'lane', 'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
+            "        {'path': '/w/repo-b/lane', 'worktreeId': 'wt-b', 'displayName': 'lane', 'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
+            "        {'path': '/w/repo-a/unique-lane', 'worktreeId': 'wt-u', 'displayName': 'unique-lane', 'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
+            "    ]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [\n"
+            "        {'worktreeId': 'wt-a', 'handle': 'term_a', 'connected': True, 'agentIdentity': 'claude'},\n"
+            "        {'worktreeId': 'wt-b', 'handle': 'term_b', 'connected': True, 'agentIdentity': 'claude'},\n"
+            "        {'worktreeId': 'wt-u', 'handle': 'term_lane', 'connected': True, 'agentIdentity': 'claude'},\n"
+            "    ]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        result = self.run_tool("--since", "0", "--orca", str(orca), "--notify", str(notify_bin))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls, [[
+            "/w/repo-a/unique-lane",
+            "PROJ-603 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-603#comment-123 を確認してください。",
+        ]])
+        notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
+        asks = [args[-1] for args in notified if "--waits-on" in args]
+        self.assertEqual(len(asks), 2, asks)
+        proj601 = next(text for text in asks if "PROJ-601" in text)
+        self.assertIn("/w/repo-a/lane", proj601)
+        self.assertIn("/w/repo-b/lane", proj601)
+        self.assertNotIn("--reopen", proj601)
+        proj602 = next(text for text in asks if "PROJ-602" in text)
+        self.assertIn("#comment-123", proj602)
+
 
 if __name__ == "__main__":
     unittest.main()

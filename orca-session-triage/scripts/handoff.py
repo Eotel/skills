@@ -122,6 +122,7 @@ class LanePresence:
     has_agent_tab: bool | None
     terminal_handles: frozenset[str] = frozenset()
     worktree_id: str | None = None
+    ambiguous_candidates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1115,6 +1116,10 @@ def worktree_has_tab(row: dict, terminals: list[dict]) -> bool:
                for agent in row.get("agents") or [])
 
 
+def url_in_text(url: str, text: str) -> bool:
+    return bool(re.search(rf"{re.escape(url)}(?![0-9A-Za-z_-])", text))
+
+
 def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LanePresence:
     scan_rows: list[dict] = []
     if read_dir is not None and (scan_file := read_dir / "scan.json").is_file():
@@ -1124,7 +1129,11 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
                 scan_rows = [row for row in loaded if isinstance(row, dict)]
         except (OSError, ValueError):
             scan_rows = []
-    scan_match = next((row for row in scan_rows if worktree_matches(row, owner)), None)
+    scan_matches = [row for row in scan_rows if worktree_matches(row, owner)]
+    if len(scan_matches) > 1:
+        candidates = tuple(str(row.get("path") or row.get("worktreeId") or "") for row in scan_matches)
+        return LanePresence(owner, None, False, ambiguous_candidates=candidates)
+    scan_match = scan_matches[0] if scan_matches else None
     environment = str(scan_match.get("environment") or "") or None if scan_match else (
         owner.partition("::")[0] if "::" in owner else None
     )
@@ -1141,7 +1150,12 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
                                 str(scan_match.get("worktreeId") or "") or None)
         target = owner.partition("::")[2] if "::" in owner else owner
         return LanePresence(target, environment, None)
-    live_match = next((row for row in worktrees if worktree_matches(row, owner, default_env=environment)), None)
+    live_matches = [row for row in worktrees if worktree_matches(row, owner, default_env=environment)]
+    if len(live_matches) > 1:
+        candidates = tuple(str(row.get("path") or row.get("worktreeId") or "") for row in live_matches)
+        target = owner.partition("::")[2] if "::" in owner else owner
+        return LanePresence(target, environment, False, ambiguous_candidates=candidates)
+    live_match = live_matches[0] if live_matches else None
     if live_match is not None:
         return LanePresence(str(live_match.get("path") or owner), environment,
                             worktree_has_tab(live_match, terminals), worktree_terminal_handles(live_match, terminals),
@@ -1226,7 +1240,7 @@ def prior_backlog_delivery(handoffs_dir: Path, board: list[dict], entries: list[
     for event in reversed(board):
         if event.get("type") != "send" or event.get("source") != "send":
             continue
-        if target.url not in str(event.get("text") or ""):
+        if not url_in_text(target.url, str(event.get("text") or "")):
             continue
         event_env = event.get("environment") or None
         if event_env != presence.environment:
@@ -1266,7 +1280,7 @@ def open_escalation_exists(entries: list[dict], key: str, url: str) -> bool:
     for ask in inbox_read.open_asks(entries, closed):
         report = ask.report
         text = str(report.get("text") or "")
-        if report.get("waits_on") == "指揮" and key in text and url in text:
+        if report.get("waits_on") == "指揮" and key in text and url_in_text(url, text):
             return True
     return False
 
@@ -1297,7 +1311,10 @@ def deliver_backlog_comments(body: str, args: argparse.Namespace, read_dir: Path
         delivered_mark: str | None = None
         with lock_path.open("a+") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
-            if prior := prior_backlog_delivery(handoffs_dir, board, entries, item, presence):
+            if presence.ambiguous_candidates:
+                reason = f"作業場名 {item.owner} が複数一致します（{'、'.join(presence.ambiguous_candidates)}）"
+                use_reopen = False
+            elif prior := prior_backlog_delivery(handoffs_dir, board, entries, item, presence):
                 hhmm, was_limited = prior
                 delivered_mark = (f"担当へ送達（{hhmm}・利用上限で処理停止中）"
                                   if was_limited else f"担当へ送達（{hhmm}）")

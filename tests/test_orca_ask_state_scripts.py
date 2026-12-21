@@ -2574,6 +2574,117 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assertEqual(allowed.stdout.strip(), "")
 
+    def test_follow_up_edge_cases_mismatch_hold_record_failure_dedup_and_part1_stop_unblock(self) -> None:
+        fake_bin = self.root / "bin-edge"
+        fake_bin.mkdir()
+        sent_log = self.root / "edge-sent.jsonl"
+        send_mode = self.root / "edge-mode.txt"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            "args = sys.argv[1:]\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            "body = Path(args[args.index('--file') + 1]).read_text(encoding='utf-8').strip()\n"
+            f"with Path({str(sent_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({'ask_ids': ask_ids, 'body': body}, ensure_ascii=False) + '\\n')\n"
+            f"mode = Path({str(send_mode)!r}).read_text(encoding='utf-8').strip()\n"
+            "if mode == 'record_failed':\n"
+            "    print('FAILED: 本文は送信済みですが、回答を記録できませんでした（ask x）: lock error')\n"
+            "    print('回答の記録だけを再試行するコマンド: inbox record-sent-answer --ask x')\n"
+            "    sys.exit(1)\n"
+            "answer_sync.record(ask_ids, body, 'send')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        # 1. Normal ask: mismatched existing HOURLY_ANSWERS note holds delivery without --replace-reason-file.
+        ask_mis = "b1111111-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_mis, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "公開確認", "questions": [self.question],
+        }])
+        self.write_lines(self.answers, [{
+            "id": f"{ask_mis}:1", "ts": self.AT, "how": "hourly_state.py answered", "note": "待つ",
+            "sender": {"worktree": "/w/hourly", "session": "hourly-session"},
+        }])
+        q_mis = self.ask(key=f"answer:worker::{ask_mis}", covers=[f"answer:worker::{ask_mis}"])
+        ans_mis = self.root / "mis.txt"
+        ans_mis.write_text("公開する", encoding="utf-8")
+        send_mode.write_text("ok", encoding="utf-8")
+        res_mis = self.run_tool("hourly_state.py", "answered", "--id", q_mis["id"],
+                                "--answer-file", str(ans_mis), "--answered-at", self.AT)
+        self.assertEqual(res_mis.returncode, 0, res_mis.stderr)
+        self.assertIn("一致しないため自動配達を保留", res_mis.stderr)
+        self.assertFalse(sent_log.exists())
+
+        # 2. Record-only failure: re-running answered with same text prints recovery and does NOT call send again.
+        ask_rec = "b2222222-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_rec, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "再試行確認", "questions": [self.question],
+        }])
+        q_rec = self.ask(key=f"answer:worker::{ask_rec}", covers=[f"answer:worker::{ask_rec}"])
+        ans_rec = self.root / "rec.txt"
+        ans_rec.write_text("承認する", encoding="utf-8")
+        send_mode.write_text("record_failed", encoding="utf-8")
+        res1 = self.run_tool("hourly_state.py", "answered", "--id", q_rec["id"],
+                             "--answer-file", str(ans_rec), "--answered-at", self.AT)
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        res2 = self.run_tool("hourly_state.py", "answered", "--id", q_rec["id"],
+                             "--answer-file", str(ans_rec), "--answered-at", self.AT)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("再送不要", res2.stderr)
+        self.assertIn("inbox record-sent-answer", res2.stderr)
+        self.assertEqual(len(sent_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # 3. Backlog pair: part-1-only correction after later timestamp unblocks Stop hook while part-2 stays at earlier ts.
+        pair_ask = "b3333333-1234-4567-8888-123456789abc"
+        supplement = {"question": "補足はありますか？", "header": "補足", "multiSelect": False,
+                      "options": [{"label": "補足なし", "description": "そのまま"}]}
+        self.write_lines(self.inbox, [{
+            "id": pair_ask, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "Backlog 投稿確認",
+            "backlog_report": {"phase": "review", "space": "sample.backlog.com", "key": "PROJ-30", "report": "r30"},
+            "questions": [self.question, supplement],
+        }])
+        self.answers.write_text("", encoding="utf-8")
+        self.state.unlink()
+        q1 = self.ask(key=f"answer:worker::{pair_ask}:1", covers=[f"answer:worker::{pair_ask}:1"])
+        q2 = self.ask(key=f"answer:worker::{pair_ask}:2", covers=[f"answer:worker::{pair_ask}:2"])
+        send_mode.write_text("ok", encoding="utf-8")
+        later = "2026-11-14T10:05:00+09:00"
+        f_pub = self.root / "pair-pub.txt"
+        f_pub.write_text("公開する", encoding="utf-8")
+        f_sup = self.root / "pair-sup.txt"
+        f_sup.write_text("補足なし", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q1["id"],
+                                       "--answer-file", str(f_pub), "--answered-at", self.AT).returncode, 0)
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q2["id"],
+                                       "--answer-file", str(f_sup), "--answered-at", self.AT).returncode, 0)
+        # Ensure part-2 delivery stays at earlier timestamp self.AT, then correct part-1 at later timestamp.
+        f_hold = self.root / "pair-hold.txt"
+        f_hold.write_text("待つ", encoding="utf-8")
+        f_reason = self.root / "pair-reason.txt"
+        f_reason.write_text("訂正", encoding="utf-8")
+        corr = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={later!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q1['id']!r}, "
+            f"'--answer-file', {str(f_hold)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr.returncode, 0, corr.stderr)
+        stop_hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        allowed = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stdout.strip(), "", allowed.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

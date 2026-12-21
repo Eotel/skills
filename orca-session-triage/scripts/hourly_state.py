@@ -2398,7 +2398,7 @@ def record_failures_path(state_path: Path) -> Path:
     return state_path.parent / "answer-deliveries" / "record-failures.json"
 
 
-def save_record_failure(state_path: Path, refs: list[str], output: str) -> None:
+def save_record_failure(state_path: Path, refs: list[str], output: str, digest: str = "") -> None:
     path = record_failures_path(state_path)
     recovery = next((line.split(":", 1)[1].strip() for line in output.splitlines()
                      if "回答の記録だけを再試行するコマンド:" in line), "")
@@ -2412,12 +2412,21 @@ def save_record_failure(state_path: Path, refs: list[str], output: str) -> None:
     except (OSError, ValueError):
         existing = {}
     for ref in refs:
-        existing[ref] = {"session": session, "recovery": recovery, "output": output, "at": stamp()}
+        existing[ref] = {"session": session, "recovery": recovery, "output": output, "digest": digest, "at": stamp()}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         retro.atomic_text(path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     except OSError:
         pass
+
+
+def load_record_failures(state_path: Path) -> dict[str, Any]:
+    path = record_failures_path(state_path)
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def ref_delivered(ask_id: str, ref: str, records: list[dict[str, Any]], *,
@@ -2538,12 +2547,12 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
                 notices.append(f"ask {ask_id[:8]} には後続 ask（{'・'.join(reissued)}）があるため自動配達しません。"
                                "新しい ask を確認してください")
                 continue
-            replaced_candidates = [stamp for _, stamp in part_map.values() if stamp] + ([whole_replaced] if whole_replaced else [])
-            latest_replaced_str = max(replaced_candidates, key=datetime.fromisoformat) if replaced_candidates else None
-            latest_replaced = scan_sessions.parse_time(latest_replaced_str) if latest_replaced_str else None
-            if all(ref_delivered(ask_id, ref, answer_entries, after=latest_replaced, answer_at=latest_replaced_str,
-                                 expected_answer=pair_notes[idx])
-                   for idx, ref in enumerate(pair_refs)):
+            def part_delivered(idx: int, ref: str) -> bool:
+                part_rep_str = part_map.get(idx + 1, (None, None))[1] or whole_replaced
+                part_rep = scan_sessions.parse_time(part_rep_str) if part_rep_str else None
+                return ref_delivered(ask_id, ref, answer_entries, after=part_rep, answer_at=part_rep_str,
+                                     expected_answer=pair_notes[idx])
+            if all(part_delivered(idx, ref) for idx, ref in enumerate(pair_refs)):
                 continue
             pending_refs = pair_refs
             answer_text = f"1: {pair_notes[0]}\n2: {pair_notes[1]}"
@@ -2561,11 +2570,20 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
                     candidates.append((ref, ans_text, rep_str, number))
             else:
                 candidates = [(ask_id, whole_answer or "", whole_replaced, None)]
+            recorded_by_id = inbox_read.answer_records(answers_path)
             pending_items: list[tuple[str, str, int | None]] = []
             for ref, ans_text, rep_str, number in candidates:
                 if replacements := reissued_ask_ids(ref, entries, asks_by_id):
                     notices.append(f"ask {ref} には後続 ask（{'・'.join(replacements)}）があるため自動配達しません。"
                                    "新しい ask を確認してください")
+                    continue
+                recorded_entry = recorded_by_id.get(ref) or (recorded_by_id.get(ask_id) if q_count <= 1 else None)
+                if (not rep_str and recorded_entry and recorded_entry.get("how") in inbox_read.HOURLY_ANSWERS
+                        and isinstance(recorded_note := recorded_entry.get("note"), str)
+                        and recorded_note.strip() and ans_text and recorded_note.strip() != ans_text):
+                    notices.append(f"ask {ref} の既存回答記録（「{excerpt(recorded_note.strip())}」）と"
+                                   f"入力（「{excerpt(ans_text)}」）が一致しないため自動配達を保留します。"
+                                   "訂正する場合は --replace-reason-file を指定してください")
                     continue
                 rep_at = scan_sessions.parse_time(rep_str) if rep_str else None
                 if ref_delivered(ask_id, ref, answer_entries, after=rep_at, answer_at=rep_str,
@@ -2589,6 +2607,17 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
             notices.append(f"配達に失敗しました（ask {','.join(pending_refs)}）: 送り先の作業場が不明です")
             continue
         digest = hashlib.sha256(answer_text.encode("utf-8")).hexdigest()[:8]
+        existing_failures = load_record_failures(state_path)
+        prior_recoveries = [
+            str(entry["recovery"]) for ref in pending_refs
+            if isinstance(entry := existing_failures.get(ref), dict)
+            and entry.get("digest") == digest and entry.get("recovery")
+        ]
+        if prior_recoveries and len(prior_recoveries) == len(pending_refs):
+            cmds = " / ".join(dict.fromkeys(prior_recoveries))
+            notices.append(f"配達済み・記録のみ失敗（再送不要）（{target} / ask {','.join(pending_refs)}）: "
+                           f"記録だけを再試行してください: {cmds}")
+            continue
         answer_path = state_path.parent / "answer-deliveries" / f"{ask_id[:12]}-{digest}.txt"
         try:
             answer_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2616,7 +2645,7 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
             elif completed.returncode == 0 and not is_failed:
                 notices.append(f"配達結果（{target} / ask {','.join(pending_refs)}）: {output or 'sent'}")
             elif "本文は送信済みですが" in output:
-                save_record_failure(state_path, pending_refs, output)
+                save_record_failure(state_path, pending_refs, output, digest)
                 notices.append(f"配達済み・記録のみ失敗（再送不要）（{target} / ask {','.join(pending_refs)}）: {output}")
             else:
                 notices.append(f"配達に失敗しました（{target} / ask {','.join(pending_refs)}）: "

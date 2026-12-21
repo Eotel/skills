@@ -1210,7 +1210,27 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                     if ask_id in paired_ids:
                         if ask_id not in paired_ok:
                             continue
+                        pair_notes = hourly_state.recorded_backlog_pair_notes(answer_entries, ask_id)
+                        scoped_parts = parts or frozenset((1, 2))
                         target_refs = [f"{ask_id}:1", f"{ask_id}:2"]
+                        for idx, ref in enumerate(target_refs):
+                            if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
+                                note_reissued(ref, replacements)
+                                continue
+                            part_num = idx + 1
+                            in_scope = part_num in scoped_parts
+                            part_after = required_at if in_scope else None
+                            part_str = required_str if in_scope else None
+                            part_expected = (pair_notes[idx] if isinstance(pair_notes, tuple) else expected_answer) if in_scope else None
+                            if not hourly_state.ref_delivered(ask_id, ref, answer_entries,
+                                                              after=part_after, answer_at=part_str,
+                                                              expected_answer=part_expected, q_count=q_count):
+                                refs_list, items_list = missing.setdefault(ask_id, ([], []))
+                                if ref not in refs_list:
+                                    refs_list.append(ref)
+                                if item not in items_list:
+                                    items_list.append(item)
+                        continue
                     elif parts:
                         target_refs = [f"{ask_id}:{number}" for number in sorted(parts)
                                        if f"{ask_id}:{number}" not in withdrawn]
