@@ -162,6 +162,7 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
     recorded = [session.transcript for session in sessions.values() if session.transcript]
     live = hourly_runtime.live_panes(terminals)
     runs = [dict(run) for run in runs]
+    schedule = triage_providers.RunSchedule(runs)
     without_pane = [run for run in runs if not run.get("terminalPaneKey")]
     by_pane = {}
     for term in terminals:
@@ -178,7 +179,7 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
             if not term.get("orphaned"):
                 candidates = [run for run in candidates if saved.session_id
                               and (run.get("usage") or {}).get("providerSessionId") == saved.session_id]
-            matches = [run for run in candidates if (transcript := transcript_for(run, Path.home(), recorded))
+            matches = [run for run in candidates if (transcript := transcript_for(run, Path.home(), recorded, schedule))
                        and transcript.resolve() == saved.transcript.resolve()]
         by_pane[pane] = term, matches
     for pane, (_, matches) in by_pane.items():
@@ -222,8 +223,11 @@ def prior_tabs(runs: list[dict[str, Any]], terminals: list[dict[str, Any]], agen
         yield {**run, "terminalPaneKey": pane}, term
 
 
-def transcript_for(run: dict[str, Any], home: Path, recorded: Iterable[Path] = ()) -> Path | None:
-    session = triage_providers.scheduled_session(run, home, recorded=tuple(recorded))
+def transcript_for(run: dict[str, Any], home: Path, recorded: Iterable[Path] = (),
+                   schedule: triage_providers.RunSchedule | None = None) -> Path | None:
+    session = triage_providers.scheduled_session(run, home, recorded=tuple(recorded),
+                                                 until=schedule.until(run) if schedule else None,
+                                                 claimed=schedule.claimed.copy() if schedule else None)
     return session.path if session else None
 
 
@@ -481,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
 
         sessions = saved_sessions(args.agent_status_file, args.workspace)
         recorded = [session.transcript for session in sessions.values() if session.transcript]
+        schedule = triage_providers.RunSchedule(runs)
         for run, term in prior_tabs(runs, terminals, row.get("agents") or [], args.workspace, None,
                                     sessions):
             if run is None:
@@ -492,7 +497,12 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             saved = sessions.get(run["terminalPaneKey"])
             pane = saved.verified() if saved else None
-            session = triage_providers.scheduled_session(run, Path.home(), pane, tuple(recorded))
+            session = triage_providers.scheduled_session(
+                run, Path.home(), pane, tuple(recorded), until=schedule.until(run) if pane else None,
+                claimed=schedule.claimed)
+            if pane and session and pane.path.resolve() != session.path.resolve():
+                print(f"keep: {label} transcript differs from the current pane")
+                continue
             if session is None:
                 print(f"keep: {label} has no unique transcript")
                 continue

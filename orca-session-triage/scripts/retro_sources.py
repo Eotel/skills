@@ -196,7 +196,11 @@ def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, ho
     start, end = day_bounds(day)
     sessions = {} if sessions is None else sessions
     result = Day(day.isoformat())
-    for run in scheduled_runs(orca, start - LONGEST_RUN, end):
+    runs = list(scheduled_runs(orca, start - LONGEST_RUN, max(end, datetime.now(JST))))
+    schedule = triage_providers.RunSchedule(runs, sessions.values())
+    for run in runs:
+        if (run.get("scheduledFor") or run["startedAt"]) >= epoch_ms(end):
+            continue
         status = run.get("status") or ""
         if status == "skipped_precheck":
             continue
@@ -209,7 +213,8 @@ def collect(day: date, *, orca: str, adoption_submit: str, lead: Path | None, ho
             key = run.get("id") or label
             if key not in sessions:
                 try:
-                    sessions[key] = triage_providers.scheduled_session(run, home)
+                    sessions[key] = triage_providers.scheduled_session(
+                        run, home, until=schedule.until(run), claimed=schedule.claimed)
                 except (OSError, UnicodeError, ValueError):
                     sessions[key] = UNREADABLE
             unreadable = sessions[key] is UNREADABLE

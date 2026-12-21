@@ -123,10 +123,12 @@ def local_time(epoch_ms: object) -> str:
 
 
 def run_of(record: dict[str, Any], home: Path, sessions: dict[str, triage_providers.Session] | None = None, *,
-           resolve_transcript: bool = True) -> Run:
+           resolve_transcript: bool = True, schedule: triage_providers.RunSchedule | None = None) -> Run:
     sessions = sessions or {}
     session = (triage_providers.scheduled_session(record, home, sessions.get(record.get("terminalPaneKey") or ""),
-                                                  tuple(item.path for item in sessions.values()))
+                                                  tuple(item.path for item in sessions.values()),
+                                                  until=schedule.until(record) if schedule else None,
+                                                  claimed=schedule.claimed if schedule else None)
                if resolve_transcript else None)
     return Run(scheduled=local_time(record.get("scheduledFor")), status=str(record.get("status") or ""),
                started=local_time(record.get("startedAt")),
@@ -296,11 +298,12 @@ def main(argv: list[str] | None = None) -> int:
     runs = []
     conversations = []
     errors = []
+    schedule = triage_providers.RunSchedule(records)
     for record in records:
         found, error = None, None
         run = None
         try:
-            run = run_of(record, Path.home(), sessions)
+            run = run_of(record, Path.home(), sessions, schedule=schedule)
             if args.tail or args.questions:
                 if run.transcript:
                     found = conversation(Path(run.transcript), triage_providers.adapter(run.provider or "claude"))

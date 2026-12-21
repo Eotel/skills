@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import subprocess
+import time
 from typing import Any
 
 import codex_inputs
@@ -206,20 +207,38 @@ def transcript_paths(provider: Provider, workspace: Path, home: Path) -> list[Pa
     return list({path.resolve(): path for path in [*saved, *provider.paths(workspace, home, None)]}.values())
 
 
-def matches_run_prompt(provider: Provider, path: Path, started_at: int | float) -> bool:
+class RunSchedule:
+    def __init__(self, runs: Iterable[dict[str, Any]], cached: Iterable[object] = ()) -> None:
+        self.starts: dict[str, set[float]] = {}
+        self.claimed = {session.id for session in cached if isinstance(session, Session)}
+        for run in runs:
+            if identifier := (run.get("usage") or {}).get("providerSessionId"):
+                if isinstance(identifier, str):
+                    self.claimed.add(identifier)
+            if isinstance(started := run.get("startedAt"), (int, float)):
+                self.starts.setdefault(run.get("workspaceId", ""), set()).add(started)
+
+    def until(self, run: dict[str, Any]) -> float | None:
+        if not isinstance(started := run.get("startedAt"), (int, float)):
+            return None
+        starts = self.starts.get(run.get("workspaceId", ""), set())
+        return min((at for at in starts if at > started), default=time.time() * 1000)
+
+
+def hourly_prompt_at(provider: Provider, path: Path) -> float | None:
     from hourly_runtime import is_hourly_prompt
 
     try:
         text, timestamp = provider.first_prompt(path)
     except (OSError, UnicodeError):
-        return False
+        return None
     at = scan_sessions.parse_time(timestamp)
-    return (at is not None and is_hourly_prompt(text)
-            and -5000 <= at.timestamp() * 1000 - started_at <= 300000)
+    return at.timestamp() * 1000 if at and is_hourly_prompt(text) else None
 
 
 def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = None,
-                      recorded: tuple[Path, ...] = ()) -> Session | None:
+                      recorded: tuple[Path, ...] = (), *, until: float | None = None,
+                      claimed: set[str] | None = None) -> Session | None:
     from hourly_runtime import workspace_path
 
     if run.get("status") == "skipped_precheck":
@@ -232,12 +251,16 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
         return pane
     workspace = workspace_path(run.get("workspaceId"))
     since = None
+    delayed: dict[Path, tuple[float, Session]] = {}
     if not identifier:
         started_at = run.get("startedAt")
         if not workspace or not isinstance(started_at, (int, float)):
             return None
-        if pane and matches_run_prompt(pane.provider, pane.path, started_at):
-            return pane
+        if pane and (at := hourly_prompt_at(pane.provider, pane.path)) is not None:
+            if -5000 <= at - started_at <= 300000:
+                if claimed is not None:
+                    claimed.add(pane.id)
+                return pane
         since = started_at / 1000 - 5
     choices: dict[Path, Session] = {}
     for provider in PROVIDERS.values():
@@ -253,12 +276,26 @@ def scheduled_session(run: dict[str, Any], home: Path, pane: Session | None = No
         for path in {path.resolve(): path for path in paths}.values():
             try:
                 if identifier:
-                    matches = provider.session_id(path) == identifier
-                else:
-                    matches = matches_run_prompt(provider, path, run["startedAt"])
-                if matches:
-                    choices[path.resolve()] = Session(provider, provider.session_id(path), path)
+                    if provider.session_id(path) == identifier:
+                        choices[path.resolve()] = Session(provider, identifier, path)
+                    continue
+                at = hourly_prompt_at(provider, path)
+                if at is None or at < run["startedAt"] - 5000:
+                    continue
+                session = Session(provider, provider.session_id(path), path)
+                if at <= run["startedAt"] + 300000:
+                    choices[path.resolve()] = session
+                elif until is not None and at < until and (claimed is None or session.id not in claimed):
+                    delayed[path.resolve()] = at, session
             except (OSError, UnicodeError):
                 if path in named:
                     raise
-    return next(iter(choices.values())) if len(choices) == 1 else None
+    if not choices and delayed:
+        first = min(at for at, _ in delayed.values())
+        choices = {path: session for path, (at, session) in delayed.items() if at == first}
+    if len(choices) != 1:
+        return None
+    session = next(iter(choices.values()))
+    if claimed is not None:
+        claimed.add(session.id)
+    return session
