@@ -122,6 +122,8 @@ class LanePresence:
     has_agent_tab: bool | None
     terminal_handles: frozenset[str] = frozenset()
     worktree_id: str | None = None
+    worktree_ids: frozenset[str] = frozenset()
+    ambiguous_candidates: tuple[tuple[str | None, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1115,6 +1117,28 @@ def worktree_has_tab(row: dict, terminals: list[dict]) -> bool:
                for agent in row.get("agents") or [])
 
 
+def url_in_text(url: str, text: str) -> bool:
+    return bool(re.search(rf"{re.escape(url)}(?![0-9A-Za-z_-])", text))
+
+
+def consolidate_worktree_matches(
+    rows: list[dict], terminals: list[dict], default_env: str | None = None,
+) -> list[tuple[str | None, str, bool, frozenset[str], str | None, frozenset[str]]]:
+    grouped: dict[tuple[str | None, str], list[dict]] = {}
+    for row in rows:
+        env = str(row.get("environment") or "") or default_env
+        path = str(row.get("path") or row.get("worktreeId") or "")
+        grouped.setdefault((env, path), []).append(row)
+    consolidated: list[tuple[str | None, str, bool, frozenset[str], str | None, frozenset[str]]] = []
+    for (env, path), group in grouped.items():
+        has_tab = any(worktree_has_tab(row, terminals) for row in group)
+        handles = frozenset().union(*(worktree_terminal_handles(row, terminals) for row in group))
+        wt_ids = frozenset(str(row.get("worktreeId") or "") for row in group if row.get("worktreeId"))
+        wt_id = next((str(row.get("worktreeId") or "") for row in group if row.get("worktreeId")), None) or None
+        consolidated.append((env, path, has_tab, handles, wt_id, wt_ids))
+    return consolidated
+
+
 def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LanePresence:
     scan_rows: list[dict] = []
     if read_dir is not None and (scan_file := read_dir / "scan.json").is_file():
@@ -1124,8 +1148,13 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
                 scan_rows = [row for row in loaded if isinstance(row, dict)]
         except (OSError, ValueError):
             scan_rows = []
-    scan_match = next((row for row in scan_rows if worktree_matches(row, owner)), None)
-    environment = str(scan_match.get("environment") or "") or None if scan_match else (
+    scan_matches = [row for row in scan_rows if worktree_matches(row, owner)]
+    scan_consolidated = consolidate_worktree_matches(scan_matches, [])
+    if len(scan_consolidated) > 1:
+        candidates = tuple((env, path) for env, path, _, _, _, _ in scan_consolidated)
+        return LanePresence(owner, None, False, ambiguous_candidates=candidates)
+    scan_entry = scan_consolidated[0] if scan_consolidated else None
+    environment = scan_entry[0] if scan_entry else (
         owner.partition("::")[0] if "::" in owner else None
     )
     extra = ["--environment", environment] if environment else []
@@ -1135,21 +1164,23 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
         terminals = [term for term in (scan_sessions.orca_payload(orca, ["terminal", "list", *extra]).get("terminals") or [])
                      if isinstance(term, dict)]
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        if scan_match is not None:
-            return LanePresence(str(scan_match.get("path") or owner), environment,
-                                worktree_has_tab(scan_match, []), worktree_terminal_handles(scan_match, []),
-                                str(scan_match.get("worktreeId") or "") or None)
+        if scan_entry is not None:
+            env, path, has_tab, handles, wt_id, wt_ids = scan_entry
+            return LanePresence(path or owner, env, has_tab, handles, wt_id, wt_ids)
         target = owner.partition("::")[2] if "::" in owner else owner
         return LanePresence(target, environment, None)
-    live_match = next((row for row in worktrees if worktree_matches(row, owner, default_env=environment)), None)
-    if live_match is not None:
-        return LanePresence(str(live_match.get("path") or owner), environment,
-                            worktree_has_tab(live_match, terminals), worktree_terminal_handles(live_match, terminals),
-                            str(live_match.get("worktreeId") or "") or None)
-    if scan_match is not None:
-        return LanePresence(str(scan_match.get("path") or owner), environment, False,
-                            worktree_terminal_handles(scan_match, []),
-                            str(scan_match.get("worktreeId") or "") or None)
+    live_matches = [row for row in worktrees if worktree_matches(row, owner, default_env=environment)]
+    live_consolidated = consolidate_worktree_matches(live_matches, terminals, default_env=environment)
+    if len(live_consolidated) > 1:
+        candidates = tuple((env, path) for env, path, _, _, _, _ in live_consolidated)
+        target = owner.partition("::")[2] if "::" in owner else owner
+        return LanePresence(target, environment, False, ambiguous_candidates=candidates)
+    if live_consolidated:
+        env, path, has_tab, handles, wt_id, wt_ids = live_consolidated[0]
+        return LanePresence(path or owner, env, has_tab, handles, wt_id, wt_ids)
+    if scan_entry is not None:
+        env, path, _, handles, wt_id, wt_ids = scan_entry
+        return LanePresence(path or owner, env, False, handles, wt_id, wt_ids)
     target = owner.partition("::")[2] if "::" in owner else owner
     return LanePresence(target, environment, False)
 
@@ -1160,7 +1191,8 @@ def destination_key(target: str, environment: str | None) -> str:
 
 def event_matches_presence(presence: LanePresence, worktree_value: str, repo_value: str,
                            worktree_id_value: str) -> bool:
-    if presence.worktree_id and worktree_id_value and worktree_id_value == presence.worktree_id:
+    known_ids = presence.worktree_ids | ({presence.worktree_id} if presence.worktree_id else set())
+    if worktree_id_value and worktree_id_value in known_ids:
         return True
     if not worktree_value:
         return False
@@ -1226,7 +1258,7 @@ def prior_backlog_delivery(handoffs_dir: Path, board: list[dict], entries: list[
     for event in reversed(board):
         if event.get("type") != "send" or event.get("source") != "send":
             continue
-        if target.url not in str(event.get("text") or ""):
+        if not url_in_text(target.url, str(event.get("text") or "")):
             continue
         event_env = event.get("environment") or None
         if event_env != presence.environment:
@@ -1266,7 +1298,7 @@ def open_escalation_exists(entries: list[dict], key: str, url: str) -> bool:
     for ask in inbox_read.open_asks(entries, closed):
         report = ask.report
         text = str(report.get("text") or "")
-        if report.get("waits_on") == "指揮" and key in text and url in text:
+        if report.get("waits_on") == "指揮" and key in text and url_in_text(url, text):
             return True
     return False
 
@@ -1297,7 +1329,11 @@ def deliver_backlog_comments(body: str, args: argparse.Namespace, read_dir: Path
         delivered_mark: str | None = None
         with lock_path.open("a+") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
-            if prior := prior_backlog_delivery(handoffs_dir, board, entries, item, presence):
+            if presence.ambiguous_candidates:
+                labels = [f"{cand_path}（環境: {cand_env or 'ローカル'}）" for cand_env, cand_path in presence.ambiguous_candidates]
+                reason = f"作業場名 {item.owner} が複数一致します（{'、'.join(labels)}）"
+                use_reopen = False
+            elif prior := prior_backlog_delivery(handoffs_dir, board, entries, item, presence):
                 hhmm, was_limited = prior
                 delivered_mark = (f"担当へ送達（{hhmm}・利用上限で処理停止中）"
                                   if was_limited else f"担当へ送達（{hhmm}）")
@@ -1336,20 +1372,34 @@ def deliver_backlog_comments(body: str, args: argparse.Namespace, read_dir: Path
             continue
         if open_escalation_exists(entries, item.key, item.url):
             continue
-        runnable_parts = [str(send_bin), presence.target, message]
-        if presence.environment:
-            runnable_parts.extend(["--environment", presence.environment])
-        elif use_reopen:
-            runnable_parts.append("--reopen")
-        ask_body = (
-            f"{item.key} の社外コメントを担当へ送達できませんでした（{reason}）。\n"
-            f"課題キー: {item.key}\n"
-            f"コメント時刻: {item.comment_time}\n"
-            f"コメント URL: {item.url}\n"
-            f"作業場: {presence.target}"
-            + (f"（環境: {presence.environment}）" if presence.environment else "")
-            + f"\n実行コマンド:\n{shlex.join(runnable_parts)}"
-        )
+        if presence.ambiguous_candidates:
+            candidate_lines = "\n".join(
+                f"- 環境: {cand_env or 'ローカル'} / 作業場: {cand_path}"
+                for cand_env, cand_path in presence.ambiguous_candidates
+            )
+            ask_body = (
+                f"{item.key} の社外コメントを担当へ送達できませんでした（{reason}）。\n"
+                f"課題キー: {item.key}\n"
+                f"コメント時刻: {item.comment_time}\n"
+                f"コメント URL: {item.url}\n"
+                f"候補:\n{candidate_lines}\n"
+                "宛先の作業場を 1 つ選び、フルパス（別環境は --environment 付き）で send を実行してください。"
+            )
+        else:
+            runnable_parts = [str(send_bin), presence.target, message]
+            if presence.environment:
+                runnable_parts.extend(["--environment", presence.environment])
+            elif use_reopen:
+                runnable_parts.append("--reopen")
+            ask_body = (
+                f"{item.key} の社外コメントを担当へ送達できませんでした（{reason}）。\n"
+                f"課題キー: {item.key}\n"
+                f"コメント時刻: {item.comment_time}\n"
+                f"コメント URL: {item.url}\n"
+                f"作業場: {presence.target}"
+                + (f"（環境: {presence.environment}）" if presence.environment else "")
+                + f"\n実行コマンド:\n{shlex.join(runnable_parts)}"
+            )
         escalations.append(BacklogEscalation(item.key, item.url, ask_body))
     return "\n".join(lines), escalations
 
