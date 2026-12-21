@@ -386,9 +386,10 @@ to three days away, and deadline changes made by someone else in the last
 24 hours. Use these alerts in the hourly report. Route tracker fixes from
 the `gaps` rows.
 
-Use the `顧客への未返信の候補` list in the same summary for the final report.
-The run saves the keys in `customer-reply-candidates.json`. It includes Backlog Watch
-`返信` and `担当確認` rows and tracker deadlines of today or earlier in Japan.
+Use the `最終報告の『顧客への未返信』に書く課題キー` list in the same summary for the final report.
+The run saves `keys` and typed `rows` (kind, latest request, owner, recorded answer) in `customer-reply-candidates.json`. It includes Backlog Watch
+`返信` and `担当確認` rows, tracker deadlines of today or earlier in Japan (`期限`), and unstarted (`未対応`) Backlog gaps assigned to me (`mine: 1`, `need: 対応`) with no workspace (`書いた workspace なし`) unless marked `ignored` by a `tracker:<KEY>` `放置` decision.
+Before running reads, `hourly_read.py` checks `later_runs` and exits with code 3 when a later non-`skipped_precheck` scheduled run already started (pass `--force` to override).
 
 The 15-minute stall check also reports new external Backlog comments on issues
 written to by a worktree classified as blocked or waiting. When the comment is
@@ -765,6 +766,9 @@ Stop hook は同じ定時の回の `customer-reply-candidates.json` と最終報
 報告にない課題キーを表示する。運用担当者が除外を決めた場合は、決定キー
 `customer-reply-exclude:backlog:課題キー` に `除外: 理由` を記録する。
 この除外は当該回の開始以降に記録した判断に適用する。
+同じ read の全件を確認して通過した回は `<state_dir>/<session_id>/customer-reply-passed` に記録し、
+同じ read に対する後続の発言や後続の turn では再照合しない。
+後の定時の回が既読位置を所有している場合は照合せず、後続回の注意を通知して終了を許可する。
 
 指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask`
 で引き継ぐ。 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
