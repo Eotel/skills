@@ -1117,8 +1117,8 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
     for row in rows:
         if row.get("pane_errors"):
             errors = [item for item in row["pane_errors"] if item[1] != "antigravity" or (
-                (frame := scan.rendered(screens.get((row.get("environment"), item[2]))))
-                and scan.agy_limit_notice(scan.unwrapped_screen_lines(frame)) == item[0])]
+                (frame := scan.rendered(screens.get((row.get("environment"), item[2])))) is None
+                or scan.agy_limit_notice(scan.unwrapped_screen_lines(frame)) == item[0])]
             if errors != row["pane_errors"]:
                 row = row.copy()
                 row["pane_errors"] = errors

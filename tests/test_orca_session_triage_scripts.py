@@ -2068,6 +2068,23 @@ class ClassifyTests(unittest.TestCase):
                                         screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
         self.assertIsNone(result["stop"])
 
+    def test_antigravity_limit_keeps_first_observation_across_menu_redraws(self) -> None:
+        lane = worktree("/w/agy", "done", "antigravity")
+        tab = terminal("/w/agy", "antigravity", "term_a")
+        history = {}
+        for elapsed in (0, 1200):
+            tab["lastOutputAt"] = (NOW + elapsed) * 1000 if elapsed else None
+            [result] = scan.build_inventory([lane], [tab], self.projects, {}, "要判断", now=NOW + elapsed,
+                                            judge=judging({}), interruption_times=history,
+                                            screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
+            self.assertEqual(scan.parse_time(result["stop"]["stopped_at"]).timestamp(), NOW)
+        lane["agents"] = [{"agentType": "antigravity", "paneKey": "other:1", "state": "working",
+                           "stateStartedAt": (NOW + 500) * 1000}]
+        [result] = scan.build_inventory([lane], [tab], self.projects, {}, "要判断", now=NOW + 1300,
+                                        judge=judging({}), interruption_times=history,
+                                        screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
+        self.assertIsNone(result["stop"])
+
     def test_antigravity_limit_uses_wrapped_rows_and_its_own_terminal_clock(self) -> None:
         tab = terminal("/w/agy", "antigravity", "term_a", quiet_minutes=60)
         frame = {"source": "screen", "tail": ["✗ You have exhausted your quota on this", "model."],

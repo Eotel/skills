@@ -758,6 +758,11 @@ def failure(row: dict) -> tuple[str, str | None, str | None, str | None] | None:
     for error, agent, tab, at in found:
         if not error:
             continue
+        if agent == "antigravity" and (stopped := parse_time(at)):
+            activity = [r.get(key) for r in rollouts for key in ("last_user_at", "turn_started_at", "last_assistant_at")]
+            activity.extend((row.get("claude") or {}).get(key) for key in ("last_user_at", "final_at"))
+            if any((parse_time(value) or EPOCH) > stopped for value in activity):
+                continue
         # Legacy rollout entries have no terminal handle. Pane evidence is preferred; an unbound
         # Codex error from before the current approval screen does not identify a pane to wake.
         if tab in approval_tabs or not tab and agent == "codex" and approval_tabs:
@@ -1958,21 +1963,32 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
             terms, screen_said = with_screen_agents(terms, screens, w.get("_environment"), approval_tabs)
         updates = []
         agy_errors = []
+        scanned_at = datetime.fromtimestamp(now, timezone.utc).isoformat()
         for term in terms:
             if handle := term.get("handle"):
                 frame = rendered(screens.get((w.get("_environment"), handle)))
                 lines = screen_lines(frame) if frame else str(term.get("preview") or "").splitlines()
                 if term.get("agentIdentity") == "antigravity":
                     notice = agy_limit_notice(unwrapped_screen_lines(frame) if frame else lines)
-                    stopped = term.get("lastOutputAt")
+                    key = json.dumps([w.get("_environment"), handle, "antigravity"])
+                    if frame and interruption_observations is not None:
+                        interruption_observations[key] = frame.get("_observed_at") or scanned_at
+                    if frame and not notice:
+                        interruption_times.pop(key, None)
+                    stopped_at = (interruption_times.get(key) or {}).get("stopped_at") or iso_time(
+                        term.get("lastOutputAt")) or scanned_at
+                    if notice:
+                        interruption_times[key] = {"kind": "usage_limit", "action": "wait", "agent": "antigravity",
+                                                   "tab": handle, "stopped_at": stopped_at, "error": notice, "resets": None}
                     if notice and not any(
-                            a.get("lastAssistantMessage") and a.get("paneKey") != hourly_runtime.pane_key(term)
-                            and (a.get("updatedAt") or a.get("stateStartedAt") or 0) > (stopped or 0)
+                            (a.get("lastAssistantMessage") or a.get("state") == "working")
+                            and a.get("paneKey") and a["paneKey"] != hourly_runtime.pane_key(term)
+                            and (a.get("updatedAt") or a.get("stateStartedAt") or 0) >
+                            datetime.fromisoformat(stopped_at).timestamp() * 1000
                             for a in ordered_agents):
-                        agy_errors.append((notice, "antigravity", handle, iso_time(stopped)))
+                        agy_errors.append((notice, "antigravity", handle, stopped_at))
                 if codex_update_visible(lines):
                     updates.append(handle)
-        scanned_at = datetime.fromtimestamp(now, timezone.utc).isoformat()
         approval_captures = {}
         for tab in approval_tabs:
             observed_at = screens[(w.get("_environment"), tab)].get("_observed_at")

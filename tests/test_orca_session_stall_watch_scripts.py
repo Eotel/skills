@@ -544,6 +544,21 @@ class RecoveryTests(unittest.TestCase):
             [fresh] = stall.refreshed([lane], NOW)
         self.assertIsNone(fresh["stop"])
 
+    def test_antigravity_limit_survives_missing_screen_until_codex_takes_over(self) -> None:
+        lane = row("agy", pane_errors=[("Quota limit reached", "antigravity", "term_a",
+                                       "2026-11-16T10:00:00+09:00")])
+        rollouts = {}
+        with patch.multiple(
+            stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+            process_table=lambda: {}, expand_roots=lambda roots: [], read_codex=lambda *args, **kw: rollouts,
+            worktree_processes=lambda *args: {}, read_screens=lambda *args: {},
+        ):
+            [fresh] = stall.refreshed([lane], NOW)
+            self.assertEqual(fresh["stop"]["kind"], "usage_limit")
+            rollouts[lane["path"]] = codex("2026-11-16T10:05:00+09:00")
+            [resumed] = stall.refreshed([lane], NOW)
+            self.assertIsNone(resumed["stop"])
+
     def test_refresh_checks_the_remote_screen_before_signaling_an_interruption(self) -> None:
         lane = row("cut", environment="remote", stop={"kind": "interrupted", "tab": "term_cut"})
         screens = {("remote", "term_cut"): {"source": "screen", "tail": [
