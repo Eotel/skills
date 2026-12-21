@@ -890,12 +890,24 @@ assert writer is not None and writer.wait(timeout=10) == 0
     def test_whole_answer_yields_only_the_delivered_part(self) -> None:
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
         self.write_lines(self.answers, [{"id": self.ASK, "how": "hourly_state.py answered",
-                                         "note": "1:待つ\n2:確認する", "ts": self.AT,
+                                         "note": "1:待つ\n\n  10: 項目\n2:確認する", "ts": self.AT,
                                          "sender": {"worktree": "/w/other", "session": "other"}}])
         ids = [f"{self.ASK}:1", f"{self.ASK}:2"]
-        self.python(f"import answer_sync; answer_sync.record({ids!r}, '1: 待つ\\n2: 確認する', 'send')")
+        body = "1: 待つ\n\n  10: 項目\n2: 確認する"
+        self.python(f"import answer_sync; answer_sync.record({ids!r}, {body!r}, 'send')")
         receipts = [r for r in map(json.loads, self.answers.read_text().splitlines()) if r["how"] == "send"]
-        self.assertEqual([r["note"] for r in receipts], ["待つ", "確認する"])
+        self.assertEqual([r["note"] for r in receipts], ["待つ\n\n  10: 項目", "確認する"])
+
+    def test_extra_question_at_the_same_indent_holds_delivery(self) -> None:
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "worktree": "worker",
+                                       "questions": [self.question, self.question]}])
+        question = self.ask()
+        answer = self.root / "answer.txt"
+        answer.write_text("  1: 待つ\n  3: 取り消す\n  2: 確認する")
+        result = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                               "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/echo")
+        self.assertIn("自動配達を保留", result.stderr)
+        self.assertFalse((self.root / "answer-deliveries").exists())
 
     def test_numbered_deliveries_leave_other_questions_open_and_complete_a_whole_ask(self) -> None:
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])

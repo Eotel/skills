@@ -2416,7 +2416,11 @@ def recorded_backlog_pair_notes(records: list[dict[str, Any]], ask_id: str) -> t
 def parse_numbered_answers(text: str, q_count: int) -> dict[int, str] | None:
     parsed: dict[int, list[str]] = {}
     current: int | None = None
-    for raw_line in text.splitlines():
+    lines = text.splitlines()
+    question_indent = max((len(line) - len(line.lstrip()) for line in lines
+                           if (header := re.match(r"^\s*(\d+)\s*[:：]", line))
+                           and 1 <= int(header[1]) <= q_count), default=0)
+    for raw_line in lines:
         line = raw_line.strip()
         if not line:
             if current is not None:
@@ -2425,6 +2429,10 @@ def parse_numbered_answers(text: str, q_count: int) -> dict[int, str] | None:
         matched = re.match(r"^(\d+)\s*[:：]\s*(.+)$", line)
         if matched:
             num = int(matched.group(1))
+            indent = len(raw_line) - len(raw_line.lstrip())
+            if current is not None and indent > question_indent and q_count > 0 and num > q_count:
+                parsed[current].append(raw_line)
+                continue
             if num < 1 or (q_count > 0 and num > q_count) or num in parsed:
                 return None
             current = num
