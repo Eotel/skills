@@ -14596,6 +14596,82 @@ class InboxReadTests(unittest.TestCase):
         self.assertEqual(again.getvalue(), "")
         self.assertIn("another watch", second.getvalue())
 
+    def test_watch_lock_conflict_names_pid_and_kill_and_orphan_exit_on_event_exits(self) -> None:
+        script = SCRIPTS / "inbox_read.py"
+        with tempfile.TemporaryDirectory() as root:
+            inbox = Path(root) / "inbox.jsonl"
+            inbox.write_text("")
+            cursor = Path(root) / "watch.offset"
+            cursor.write_text("0")
+            env = {**os.environ, "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                   "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"), "ORCA_TERMINAL_HANDLE": "term_lead1"}
+            holder = subprocess.Popen(
+                [sys.executable, str(script), "watch", "--interval", "0.2"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+            )
+            try:
+                lock_path = cursor.with_name(cursor.name + ".lock")
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not (lock_path.exists() and lock_path.stat().st_size > 0):
+                    time.sleep(0.05)
+                conflict = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                          capture_output=True, text=True, env=env)
+                lock_meta = json.loads(lock_path.read_text(encoding="utf-8"))
+            finally:
+                holder.terminate()
+                holder.wait(timeout=5)
+            self.assertEqual(conflict.returncode, 1)
+            self.assertEqual(lock_meta["pid"], holder.pid)
+            self.assertEqual(lock_meta["handle"], "term_lead1")
+            self.assertIn(f"PID {holder.pid}", conflict.stderr)
+            self.assertIn(f"kill {holder.pid}", conflict.stderr)
+            self.assertIn("端末 term_lead1", conflict.stderr)
+            self.assertIn("pkill -f 'inbox watch'", conflict.stderr)
+
+            # An older watch (or stale dead-PID metadata) must not suggest killing a dead/unrelated PID.
+            once_run = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                      capture_output=True, text=True, env=env)
+            self.assertEqual(once_run.returncode, 0, once_run.stderr)
+            with lock_path.open("a+", encoding="utf-8") as legacy_lock:
+                fcntl.flock(legacy_lock, fcntl.LOCK_EX)
+                legacy_lock.seek(0)
+                legacy_lock.truncate()
+                legacy_lock.write(json.dumps({"pid": 99999999, "ppid": 1, "started_at": "2026-12-21T10:00:00+09:00"}))
+                legacy_lock.flush()
+                stale_conflict = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                                capture_output=True, text=True, env=env)
+            self.assertEqual(stale_conflict.returncode, 1)
+            self.assertIn("another watch reads", stale_conflict.stderr)
+            self.assertNotIn("kill 99999999", stale_conflict.stderr)
+
+            orphan_cursor = Path(root) / "orphan.offset"
+            orphan_cursor.write_text("0")
+            pidfile = Path(root) / "orphan.pid"
+            orphan_env = {**env, "TRIAGE_READ_OFFSET": str(orphan_cursor)}
+            # Launch via the executable path (shebang `uv run`) so parent-ancestry orphan detection is exercised.
+            subprocess.run([
+                sys.executable, "-c",
+                f"import subprocess; p = subprocess.Popen([{str(script)!r}, 'watch', "
+                "'--exit-on-event', '--interval', '0.05'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                f"stderr=subprocess.DEVNULL); open({str(pidfile)!r}, 'w').write(str(p.pid))",
+            ], env=orphan_env, check=True)
+            child_pid = int(pidfile.read_text().strip())
+            deadline = time.monotonic() + 10
+            exited = False
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    exited = True
+                    break
+                time.sleep(0.05)
+            if not exited:
+                os.kill(child_pid, 15)
+            self.assertTrue(exited, f"orphaned --exit-on-event watch PID {child_pid} did not exit")
+            reacquire = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                       capture_output=True, text=True, env=orphan_env)
+            self.assertEqual(reacquire.returncode, 0, reacquire.stderr)
+
     def test_watch_holds_notices_other_than_an_ask_until_an_ask_comes_or_the_hold_ends(self) -> None:
         # 2026-11-16: the lead woke about 112 times a day on notices; a done can wait, an ask cannot.
         # 11/17 14:36: the lead started its watch again without --hold-seconds 600, so the watch that wakes holds.

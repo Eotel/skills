@@ -715,5 +715,124 @@ class HandoffTests(unittest.TestCase):
                     self.assertTrue(first.startswith("inbox watch: 停止中"), first)
 
 
+    def test_send_refuses_when_stopped_lead_spoke_after_scan_until_seen(self) -> None:
+        self.inbox.write_text("")
+        reads = self.root / "reads" / "20261221T010000Z-run"
+        reads.mkdir(parents=True)
+        (reads / "inbox.json").write_text(json.dumps({"pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": 0}))
+        (reads / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": "Login expired",
+            "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
+            "pending_questions": [],
+            "queued_input": [],
+        }, ensure_ascii=False))
+        lead = self.projects / "-w-triage-lead" / "s.jsonl"
+        lead.parent.mkdir(parents=True)
+        lead.write_text(json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-12-20T04:08:00Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "再開して作業を続けます"}]},
+        }, ensure_ascii=False) + "\n")
+        start = int(datetime.fromisoformat("2026-12-20T13:08:00+09:00").timestamp() * 1000)
+        orca = self.root / "orca"
+        records = {"worktrees": [{"path": "/w/triage-lead", "worktreeId": "lead",
+                                  "agents": [{"agentType": "claude", "state": "done", "stateStartedAt": start}]}],
+                   "terminals": [], "automations": []}
+        orca.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({records!r}))\n")
+        orca.chmod(0o755)
+        common = ("--reads-dir", str(self.root / "reads"), "--lead-worktree", "/w/triage-lead", "--orca", str(orca))
+        env = {"ORCA_PANE_KEY": "tab:leaf"}
+
+        refused = self.run_tool(*common, env=env)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("走査の後に指揮が発言しました", refused.stderr)
+        self.assertIn("api_error=Login expired", refused.stderr)
+        self.assertIn("13:08「再開して作業を続けます」", refused.stderr)
+        self.assertIn("指揮の claude が done に移行", refused.stderr)
+        self.assertIn("--seen lead-resumed:2026-12-20T13:08:00+09:00", refused.stderr)
+        self.assertFalse(self.sent.exists())
+
+        accepted = self.run_tool(*common, "--seen", "lead-resumed:2026-12-20T13:08:00+09:00", env=env)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue(self.sent.exists())
+
+    def test_send_matches_explicit_since_scan_and_detects_screen_only_recovery(self) -> None:
+        first = json.dumps({"id": "m1", "ts": "2026-12-20T12:00:00+09:00", "kind": "info", "text": "one"}) + "\n"
+        second = json.dumps({"id": "m2", "ts": "2026-12-20T12:10:00+09:00", "kind": "info", "text": "two"}) + "\n"
+        self.inbox.write_text(first + second)
+        first_offset = len(first.encode())
+        first_read = self.root / "reads" / "20261221T010000Z-first"
+        second_read = self.root / "reads" / "20261221T010500Z-second"
+        first_read.mkdir(parents=True)
+        second_read.mkdir(parents=True)
+        (first_read / "inbox.json").write_text(json.dumps({
+            "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": first_offset,
+        }))
+        (first_read / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": None,
+            "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
+            "pending_questions": [],
+            "queued_input": [{"enqueued_at": "2026-12-20T12:01:00+09:00", "text": "指示"}],
+        }, ensure_ascii=False))
+        (second_read / "inbox.json").write_text(json.dumps({
+            "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": first_offset,
+        }))
+        (second_read / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": None,
+            "final": {"at": "2026-12-20T13:08:00+09:00", "text": "後の発言"},
+            "pending_questions": [],
+            "queued_input": [],
+        }, ensure_ascii=False))
+        lead = self.projects / "-w-triage-lead" / "s.jsonl"
+        lead.parent.mkdir(parents=True)
+        error_text = "API Error: Your computer went to sleep mid-response. The response above may be incomplete."
+        lead.write_text("\n".join([
+            json.dumps({"type": "assistant", "timestamp": "2026-12-20T03:00:00Z",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "前の発言"}]}}, ensure_ascii=False),
+            json.dumps({"type": "assistant", "timestamp": "2026-12-20T03:01:00Z", "isApiErrorMessage": True,
+                        "error": "server_error",
+                        "message": {"role": "assistant", "model": "<synthetic>",
+                                    "content": [{"type": "text", "text": error_text}]}}, ensure_ascii=False),
+        ]) + "\n")
+        screen_tail = [
+            error_text,
+            "⏺ 別アカウントで再開しました",
+            "✽ Transmuting… (1m 02s · ↓ 1.2k tokens · thinking with high effort)",
+        ]
+        orca = self.root / "orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [{'path': '/w/triage-lead', 'worktreeId': 'lead', "
+            "'agents': [{'agentType': 'claude', 'state': 'working'}]}]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [{'worktreeId': 'lead', 'handle': 'term_lead', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "elif args[:2] == ['terminal', 'read']:\n"
+            f"    print(json.dumps({{'terminal': {{'source': 'screen', 'tail': {screen_tail!r}}}}}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n"
+        )
+        orca.chmod(0o755)
+        common = ("--read-dir", str(first_read), "--reads-dir", str(self.root / "reads"),
+                  "--lead-worktree", "/w/triage-lead", "--orca", str(orca))
+        env = {"ORCA_PANE_KEY": "tab:leaf"}
+
+        refused = self.run_tool(*common, env=env)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("走査の後に指揮が発言しました", refused.stderr)
+        self.assertIn("別アカウントで再開しました", refused.stderr)
+        self.assertFalse(self.sent.exists())
+        seen_line = next(line for line in refused.stderr.splitlines() if line.startswith("--seen lead-resumed:screen:"))
+        token = seen_line.removeprefix("--seen ")
+
+        accepted = self.run_tool(*common, "--seen", token, env=env)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue(self.sent.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
