@@ -8,14 +8,31 @@ the user's instructions and, for a follow-up, the lane's latest output. The
 brief must identify the target, expected result, scope, and evidence of
 completion. A clear request can go straight to the ordinary brief.
 
-Before launching a Codex lane, apply the task scope and usage defaults in
-`codex-prompting/references/prompt-design.md`: separate independent tasks,
-retain the verified owner for follow-ups, batch related small fixes, and name
-known target files and check commands. Choose supported low effort for small
-edits and high for hard debugging in the actual launch settings, preserving
-explicit settings and required review profiles. Do not put launch decisions
-only in the brief delivered to an already-started worker. When paths or checks
-are unknown, identify a bounded discovery starting point.
+For a behavior change, specify the operation, expected result, environment,
+real or mock integration and required evidence before dispatch. In
+`spawn-lane --contract`, list the expected results in `acceptance_criteria`
+and the steps and artifacts in `required_evidence` (both arrays of strings).
+Include the same details in follow-ups via `send`. For the pilot, include the
+project verifier's plan from the release bound to the run.
+
+For a mockup built from a provided design draft (design ZIP or Figma URL),
+include these acceptance criteria in the brief:
+- Reuse the provided draft's components, copy, colors, typography, and spacing;
+  change only the elements named in the request.
+- Attach a diff table (element, source file and token/variable, change, and
+  reason) and a side-by-side comparison image with the original design draft.
+
+For a fix, require reproduction before edits and the same operation afterward.
+Even with one worker, the lead independently repeats the operation, compares
+the observed result with the expected one and checks the commit, contract
+revision, environment and artifact hashes. If replay is unavailable, record
+the reason as unverified. Keep these results separate from merge approval.
+
+Have the worker resolve reversible choices from issue decisions, ADRs, repository
+rules or prior answers and report the choice with its source. Ask when these
+leave a decision open or conflict. Keep required approvals for irreversible
+actions, external posts (each separately), policy, costs and permissions.
+Silence is not approval.
 
 If plausible interpretations differ on the target, result, or completion
 and would change the work, the lead must apply one of these skills before
@@ -37,6 +54,10 @@ brief is concrete, stop before any send or start, including `send` and
 
 - Before showing Miura a file for business users, check it against the current
   acceptance criteria for those files.
+- Before showing Miura a mockup built from a provided design draft (ZIP or
+  Figma), verify its diff table and side-by-side comparison image against the
+  original draft and send it back to the lane if it introduces unrequested
+  changes.
 - Quote each `waiting` session's question from its transcript; Codex request
   titles and options come from the rollout. A request marked
   `answered_in_chat_later` was usually answered by a later user message: confirm
@@ -97,11 +118,15 @@ brief is concrete, stop before any send or start, including `send` and
   to rewrite the question. If tab ownership remains ambiguous or the session
   cannot be reopened, report a blocked next step with the reason; keep the
   unclear question out of the user's decision list.
-- Send each answer as one line:
-  `orca terminal send --terminal <handle> --text "<answer>" --enter --wait-submit 15 --json`.
-  It landed when `result.send.prompt.stages` contains `turn_started`. A busy
-  Codex shows the input queued until its next tool call; report that instead of
-  resending.
+- Send each answer with
+  `~/.local/share/eotel-harness/current/bin/send <handle> "<answer>"`. Add
+  `--ask <id>` for an inbox ask's answer, and give `--file <path>` in place of
+  the text for several lines. send checks the input box for unsent text before
+  sending, matches the delivery afterwards, and prints `sent:`, `queued:`,
+  `LIMITED:`, or `FAILED:`. A busy Codex shows `queued:` until its next tool
+  call; report that instead of resending. `LIMITED:` (exit 3) means the text
+  landed but the agent stopped at its usage limit and works again only after
+  the reset; report the reset instead of resending.
 - A pending AskUserQuestion in Claude Code is a selector ("Enter to select ·
   ↑/↓ to navigate"), not a prompt. Move the cursor with
   `orca terminal send --terminal <handle> --text $'\e[B' --json` (↓; `\e[A` is

@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import cache, partial
@@ -25,11 +25,14 @@ import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -42,7 +45,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import hourly_runtime
 import inbox_read
-from commitment_store import hold_rows, read_document, read_lines
+from commitment_store import hold_rows, open_cleanup_commitments, read_document, read_lines
 import lead_decisions
 import retro_ledger
 import rm_check
@@ -725,8 +728,8 @@ def latest_message(row: dict) -> tuple[str, str] | None:
     return "claude", claude["final_text"]
 
 
-def failure(row: dict) -> tuple[str, str | None, str | None] | None:
-    """(error, agent, handle) of the API failure that ended the last Claude or Codex turn, or None.
+def failure(row: dict) -> tuple[str, str | None, str | None, str | None] | None:
+    """(error, agent, handle, time) of the API failure that ended the last turn, or None.
 
     Claude Code does not resume such a turn, and a monitor it left running keeps
     Orca at working, so only the transcript shows the agent stopped mid-task.
@@ -758,6 +761,11 @@ def failure(row: dict) -> tuple[str, str | None, str | None] | None:
     for error, agent, tab, at in found:
         if not error:
             continue
+        if agent == "antigravity" and (stopped := parse_time(at)):
+            activity = [r.get(key) for r in rollouts for key in ("last_user_at", "turn_started_at", "last_assistant_at")]
+            activity.extend((row.get("claude") or {}).get(key) for key in ("last_user_at", "final_at"))
+            if any((parse_time(value) or EPOCH) > stopped for value in activity):
+                continue
         # Legacy rollout entries have no terminal handle. Pane evidence is preferred; an unbound
         # Codex error from before the current approval screen does not identify a pane to wake.
         if tab in approval_tabs or not tab and agent == "codex" and approval_tabs:
@@ -766,7 +774,7 @@ def failure(row: dict) -> tuple[str, str | None, str | None] | None:
                 continue
         if agent and running and agent not in running and not (tab and approval_tabs):
             continue
-        return error, agent, tab
+        return error, agent, tab, at
     return None
 
 
@@ -780,6 +788,8 @@ def cut_off(row: dict) -> str | None:
 API_ENDED = re.compile(r"(?:API Error:|You['’]ve hit your [\w ]+ limit|Login expired|Not logged in|Please run /login|"
                        r"Failed to authenticate|Prompt is too long|"
                        r"(?:■\s*)?(?:stream disconnected before completion|Codex ran out of room in the model's context))")
+AGY_LIMIT = re.compile(r"^(?:[⎿■⏺•●○✗⚠]\s*)*(?:Quota limit reached|You have exhausted your (?:quota|capacity) "
+                       r"on this model|Your organization's prepaid balance is insufficient)\b", re.IGNORECASE)
 USAGE_LIMIT = re.compile(r"hit your [\w ]+ limit|usage limit", re.IGNORECASE)
 LOGIN_EXPIRED = re.compile(r"Login expired|Please run /login|not logged in|Failed to authenticate", re.IGNORECASE)
 # Without Claude Code's tag (Codex, Orca's copy), the text names an error a retry repeats: a safeguard flag, or a
@@ -831,13 +841,16 @@ def stop_reason(row: dict) -> StopReason | None:
 def api_stop_reason(row: dict) -> StopReason | None:
     if not (found := failure(row)):
         return None
-    error, agent, tab = found
+    error, agent, tab, at = found
     source = {"tab": tab} if tab else {}
     tag = (row.get("claude") or {}).get("api_error_kind") if agent == "claude" else None
-    if tag == "rate_limit" or USAGE_LIMIT.search(error):
+    if tag == "rate_limit" or USAGE_LIMIT.search(error) or agent == "antigravity" and AGY_LIMIT.match(error):
         resets = RESETS.search(error)
-        return {"kind": "usage_limit", "action": "wait", "agent": agent, "error": error,
-                "resets": resets[1] if resets else None, **source}
+        stop: StopReason = {"kind": "usage_limit", "action": "wait", "agent": agent, "error": error,
+                            "resets": resets[1] if resets else None, **source}
+        if agent == "antigravity" and at:
+            stop["stopped_at"] = at
+        return stop
     if tag == "authentication_failed" or LOGIN_EXPIRED.search(error):
         return {"kind": "login", "action": "human", "agent": agent, "error": error, "resets": None, **source}
     if CONTEXT_LIMIT.search(error):
@@ -922,6 +935,7 @@ OLD_MARKER_REASON = "old decision marker in comment: an agent is in its turn"
 
 
 NO_SESSION_REASON = "no agent session in this worktree"
+COMPLETED_NO_AGENT_REASON = "完了報告または完了コメントあり・担当タブなし"
 # A meaningful tab Orca gives no handle is listed by its title after this.
 NO_HANDLE = "(no handle) "
 
@@ -1001,7 +1015,7 @@ def shell_is_idle(term: dict, now: float, idle_minutes: float, screen: dict | No
     shell without one has been quiet since then.
     """
     last_output = term.get("lastOutputAt")
-    if term.get("_environment") and not term.get("preview") and last_output is None:
+    if term.get("_environment") and last_output is None:
         lines = [line.strip() for line in screen_lines(rendered(screen) or {}) if line.strip()]
         return bool(lines) and lines[-1] in BARE_PROMPTS
     lines = [line.strip() for line in (term.get("preview") or "").splitlines() if line.strip()]
@@ -1023,11 +1037,94 @@ def agents_done(row: dict) -> bool:
     return row["class"] in ("finished", "stalled") and not still_working and not to_wake
 
 
+def disconnected_terminal(term: dict) -> bool:
+    return (term.get("connected") is False and term.get("writable") is False
+            and term.get("orphaned") is False and "ptyId" in term and term["ptyId"] is None
+            and "incarnationId" in term and term["incarnationId"] is None
+            and term.get("verdict") in (None, "exited"))
+
+
+RUN_LOOKUP_FAILED = "端末が担当する Run を照合できない"
+RUN_COORDINATOR = "Run の状態で管理するコーディネーター端末"
+CLEANUP_BUSY = "close-finished: 別の片付けが実行中"
+
+
+def run_lookup_error(error: Exception) -> str:
+    detail = getattr(error, "stderr", None) or getattr(error, "output", None) or str(error)
+    return f"{RUN_LOOKUP_FAILED}（{' '.join(str(detail).split())[:400]}）"
+
+
+def run_coordinators(orca: str, environment: str | None) -> set[str] | str:
+    try:
+        handles = set()
+        run_ids = set()
+        for run in orca_runs(orca, environment=environment, full=True):
+            run_id = run["id"]
+            if not isinstance(run_id, str) or not run_id or run_id in run_ids:
+                raise ValueError("Run の識別子を照合できません")
+            run_ids.add(run_id)
+            handle = run["coordinator_handle"]
+            if handle is None:
+                continue
+            if not isinstance(handle, str) or not handle:
+                raise ValueError("coordinator_handle の形式が不明です")
+            handles.add(handle)
+        return handles
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return run_lookup_error(error)
+
+
+def coordinator_close_blocker(orca: str, environment: str | None, handle: str) -> str | None:
+    where = ("--environment", environment) if environment else ()
+    if os.environ.get("ORCA_AGENT_SESSION_ID"):
+        coordinators = run_coordinators(orca, environment)
+        if blocker := coordinator_blocker_from(coordinators, handle):
+            return blocker
+        try:
+            page = hourly_runtime.orca_result(orca, "terminal", "list", "--limit", "10000", *where,
+                                              timeout=ORCA_TIMEOUT)
+            if page.get("truncated") is not False or not isinstance(page.get("terminals"), list):
+                raise ValueError("環境の端末一覧を確認できない")
+            terminals = {tab["handle"]: tab for tab in page["terminals"]}
+            live = {name for name, tab in terminals.items() if tab.get("connected") is True}
+            target = terminals.get(handle, {})
+            exited = (target.get("verdict") == "exited" and target.get("connected") is False
+                      and target.get("writable") is False)
+            if not (handle in live or exited) or not isinstance(coordinators, set) or not coordinators.issubset(live):
+                raise ValueError("Run の担当端末を現在の端末一覧と照合できない")
+            return None
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
+            return run_lookup_error(error)
+    env = os.environ.copy()
+    env.pop("ORCA_TERMINAL_HANDLE", None)
+    env.pop("ORCA_PANE_KEY", None)
+    try:
+        run = hourly_runtime.orca_result(orca, "orchestration", "run-current", "--from", handle, "--full",
+                                         *where, timeout=ORCA_TIMEOUT, env=env)["run"]
+        if run is None:
+            return None
+        if isinstance(run, dict) and isinstance(run.get("id"), str) and run["id"]:
+            return RUN_COORDINATOR
+        raise ValueError("run の形式が不明です")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        return run_lookup_error(error)
+
+
+def coordinator_blocker_from(coordinators: set[str] | str, handle: str) -> str | None:
+    if isinstance(coordinators, str):
+        return coordinators
+    return RUN_COORDINATOR if handle in coordinators else None
+
+
+def service_coordinator(term: dict) -> bool:
+    return (term.get("title") or "").partition(": ")[0] == "Harness service coordinator"
+
+
 def closable_terminals(agents_closable: bool, terms: list[dict], now: float, idle_minutes: float,
                        screens: Screens, app_started: float | None = None) -> list[str]:
     """Handles to close in a kept worktree: idle shells, plus agents once nothing is pending."""
-    return [t["handle"] for t in terms if t.get("handle")
-            and (agents_closable if t.get("agentIdentity") else shell_is_idle(
+    return [t["handle"] for t in terms if t.get("handle") and not service_coordinator(t)
+            and (agents_closable if t.get("agentIdentity") else disconnected_terminal(t) or shell_is_idle(
                 t, now, idle_minutes, screens.get((t.get("_environment"), t["handle"])), app_started))]
 
 
@@ -1068,12 +1165,38 @@ CODEX_PROMPT = "› "
 CODEX_MODEL_FOOTER = re.compile(r"(?:gpt|codex)-[\w.-]+(?: \w+)? · (?:[~/].*)", re.IGNORECASE)
 CODEX_SHORTCUT_FOOTER = re.compile(
     r"(?:← for agents · )?\? for shortcuts(?:\s+⚠ \d+ warnings? · f2 to view)?")
+CODEX_WARNING_FOOTER = re.compile(r"⚠ \d+ warnings? · f2 to view")
 CODEX_INTERRUPTED = re.compile(r"■ Conversation interrupted(?:$|[ .—-])")
 
 
 def screen_lines(screen: dict) -> list[str]:
     tail = screen.get("tail") or []
     return tail if isinstance(tail, list) else tail.splitlines()
+
+
+def unwrapped_screen_lines(screen: dict) -> list[str]:
+    lines = screen_lines(screen)
+    rows = screen.get("tailRows")
+    if not isinstance(rows, list) or len(rows) != len(lines):
+        return lines
+    unwrapped: list[str] = []
+    for line, row in zip(lines, rows):
+        if unwrapped and row.get("wrapped"):
+            unwrapped[-1] += line
+        else:
+            unwrapped.append(line)
+        unwrapped[-1] += " " * row.get("trailingSpaces", 0)
+    return unwrapped
+
+
+def agy_limit_notice(lines: list[str]) -> str | None:
+    for line in reversed(lines):
+        line = line.strip()
+        if AGY_LIMIT.match(line):
+            return line
+        if line.startswith(("●", "○", "•", "⏺")) or "esc to cancel" in line.lower():
+            break
+    return None
 
 
 def codex_update_visible(lines: list[str]) -> bool:
@@ -1139,7 +1262,7 @@ def draft_excerpt(screen: dict) -> str:
 
 def composer_empty(screen: dict, agent: str | None = None) -> bool | None:
     """Whether the visible input is empty. None means the composer was not visible."""
-    shown = screen_lines(screen)
+    shown = unwrapped_screen_lines(screen)
     lines = [line.strip() for line in shown]
     if agent == "codex":
         prompts = [index for index, line in enumerate(lines) if line == "›" or line.startswith(CODEX_PROMPT)]
@@ -1149,9 +1272,12 @@ def composer_empty(screen: dict, agent: str | None = None) -> bool | None:
         trailing = lines[prompt + 1:]
         if last_codex_activity(trailing):
             return None
-        content = [line for line in trailing if line and not RULE.fullmatch(line)]
+        content = [line for line in trailing
+                   if line and not RULE.fullmatch(line) and not CODEX_WARNING_FOOTER.fullmatch(line)]
         if content and CODEX_SHORTCUT_FOOTER.fullmatch(content[-1]):
             content.pop()
+        if lines[prompt] == "› Ask Codex to do anything" and content and CODEX_MODEL_FOOTER.fullmatch(content[0]):
+            return True
         if content and CODEX_MODEL_FOOTER.fullmatch(content[-1]):
             content.pop()
         return lines[prompt] in ("›", "› Ask Codex to do anything") and not content
@@ -1850,7 +1976,7 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
     running under it elsewhere (see running_claude_transcripts). `processes` maps a local worktree to the
     processes working in it (see worktree_processes and with_processes). `app_started` is when this Mac's Orca app
     started (see orca_app_started): a local shell without an output time has been quiet since then.
-    A repository's main checkout is read only while it hosts an agent (`main`).
+    A main checkout without an agent is included when it has an idle shell.
     """
     screens = screens or {}
     if interruption_times is None:
@@ -1875,9 +2001,11 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
     for w in worktrees:
         remote = bool(w.get("_environment"))
         main = bool(w.get("isMainWorktree"))
-        if main and not w.get("agents") and not include_inactive_main:
-            continue
         terms = by_worktree.get((w.get("_environment"), w.get("worktreeId")), [])
+        idle_checkout = (main and not w.get("agents") and not any(t.get("agentIdentity") for t in terms)
+                         and bool(closable_terminals(False, terms, now, shell_idle_minutes, screens, app_started)))
+        if main and not w.get("agents") and not include_inactive_main and not idle_checkout:
+            continue
         ordered_agents = sorted(w.get("agents") or [], key=lambda agent: (
             agent.get("state") in ("working", "waiting"), agent.get("updatedAt") or 0))
         agents_by_pane = {agent["paneKey"]: agent for agent in ordered_agents
@@ -1897,13 +2025,33 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
         if remote and not orca_said(w):
             terms, screen_said = with_screen_agents(terms, screens, w.get("_environment"), approval_tabs)
         updates = []
+        agy_errors = []
+        scanned_at = datetime.fromtimestamp(now, timezone.utc).isoformat()
         for term in terms:
             if handle := term.get("handle"):
                 frame = rendered(screens.get((w.get("_environment"), handle)))
                 lines = screen_lines(frame) if frame else str(term.get("preview") or "").splitlines()
+                if term.get("agentIdentity") == "antigravity":
+                    notice = agy_limit_notice(unwrapped_screen_lines(frame) if frame else lines)
+                    key = json.dumps([w.get("_environment"), handle, "antigravity"])
+                    if frame and interruption_observations is not None:
+                        interruption_observations[key] = frame.get("_observed_at") or scanned_at
+                    if frame and not notice:
+                        interruption_times.pop(key, None)
+                    stopped_at = (interruption_times.get(key) or {}).get("stopped_at") or iso_time(
+                        term.get("lastOutputAt")) or scanned_at
+                    if notice:
+                        interruption_times[key] = {"kind": "usage_limit", "action": "wait", "agent": "antigravity",
+                                                   "tab": handle, "stopped_at": stopped_at, "error": notice, "resets": None}
+                    if notice and not any(
+                            (a.get("lastAssistantMessage") or a.get("state") == "working")
+                            and a.get("paneKey") and a["paneKey"] != hourly_runtime.pane_key(term)
+                            and (a.get("updatedAt") or a.get("stateStartedAt") or 0) >
+                            datetime.fromisoformat(stopped_at).timestamp() * 1000
+                            for a in ordered_agents):
+                        agy_errors.append((notice, "antigravity", handle, stopped_at))
                 if codex_update_visible(lines):
                     updates.append(handle)
-        scanned_at = datetime.fromtimestamp(now, timezone.utc).isoformat()
         approval_captures = {}
         for tab in approval_tabs:
             observed_at = screens[(w.get("_environment"), tab)].get("_observed_at")
@@ -1985,8 +2133,10 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
                 if (tab := pane_handles.get(agent.get("paneKey")))
                 and API_ENDED.match(error := " ".join(agent["lastAssistantMessage"].split()))
                 and not pane_resumed(agent, tab)]
+        pane_errors.extend(agy_errors)
         row = {
             "path": w["path"], "main": main, "repo": w.get("repo"), "branch": w.get("branch"),
+            "orca_identity": (w.get("identity") or {}).get("key"),
             "host_id": w.get("hostId"), "environment": w.get("_environment"),
             "comment": w.get("comment"), "linked_pr": w.get("linkedPR"),
             "linked_issue": w.get("linkedIssue"), "linked_items": w.get("linkedItems") or [],
@@ -2000,7 +2150,9 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
             "terminals": [{"handle": t.get("handle"),
                            "agent": "codex" if t.get("handle") in approval_tabs or t.get("handle") in updates
                            else t.get("agentIdentity"),
-                           "title": t.get("title")} for t in terms],
+                           "title": t.get("title"),
+                           **({"pane": pane} if (pane := hourly_runtime.pane_key(t)) else {}),
+                           **({"disconnected": True} if disconnected_terminal(t) else {})} for t in terms],
             "codex_screen_error": screen_error[0],
             "codex_screen_error_tab": screen_error[1],
             **({"codex_updates": updates} if updates else {}),
@@ -2562,7 +2714,7 @@ def merged_with_nothing_left(row: dict, pr: dict) -> bool:
 
 def open_pr_with_no_local_work(row: dict, pr: dict, git: dict) -> bool:
     """An exact PR head match proves this HEAD was pushed to the PR."""
-    return (not row.get("agents")
+    return (not row.get("main") and not row.get("agents")
             and not any(term.get("agent") for term in row.get("terminals", []))
             and pr.get("state") == "OPEN" and pr.get("head_matches") is True
             and git.get("dirty") == 0)
@@ -2684,9 +2836,9 @@ def add_next_step_facts(rows: list[dict], git_lookup: Callable[[str], dict | Non
     does not point at the checkout's HEAD. A stalled row whose final message
     waited on someone else finishes once its PR merged after that message.
     """
-    fact_rows = [row for row in rows if row["class"] in READ_CLASSES or
-                 (row["class"] == "finished" and not row.get("agents") and
-                  not any(term.get("agent") for term in row.get("terminals", [])))]
+    fact_rows = [row for row in rows if row["class"] in READ_CLASSES
+                 or row["class"] == "finished" and not row.get("main")
+                 or row["class"] == "unstarted" and row.get("linked_pr")]
     fact_row_ids = {id(row) for row in fact_rows}
     git_by_row = {id(row): (remote_git_hint(row) if row.get("environment") else git_lookup(row["path"]))
                    for row in fact_rows}
@@ -2910,6 +3062,12 @@ def inbox_reports(path: Path, answers_file: Path | None = None) -> InboxReports:
                 held["ask"]["id"] = item["id"]
                 if answered := ask_answer(item, answers):
                     held["ask"]["answered"] = answered
+        if item["kind"] == "done":
+            host_key = f"done@{(item.get('host') or '').lower().removesuffix('.local')}"
+            prev = held.get(host_key)
+            if prev is None or at >= (parse_time(prev["at"]) or EPOCH):
+                held[host_key] = {"at": item["ts"], "host": item.get("host"),
+                                  "text": (item.get("text") or "")[-JEV_MAX_CHARS:]}
     return reports
 
 
@@ -2935,6 +3093,13 @@ def with_inbox(rows: list[dict], reports: InboxReports) -> list[dict]:
         found = [reports.get((repo, name)) or {} for repo in row_repos(row)]
         inbox = {kind: max(held, key=lambda report: parse_time(report["at"]) or EPOCH)
                  for kind in INBOX_KINDS if (held := [f[kind] for f in found if kind in f])}
+        hosts = row_hosts(row)
+        host_dones = [report for f in found for key, report in f.items()
+                      if key.startswith("done@")
+                      and (host_key in hosts if (host_key := key.removeprefix("done@"))
+                           else not row.get("environment"))]
+        if host_dones:
+            inbox["done"] = max(host_dones, key=lambda report: parse_time(report["at"]) or EPOCH)
         if "info" in inbox and not ((began := last_instruction_at(row))
                                     and (parse_time(inbox["info"]["at"]) or EPOCH) > began):
             del inbox["info"]
@@ -3040,7 +3205,8 @@ def handoff_names(row: Mapping) -> set[str]:
     return names
 
 
-def with_automation_workspaces(rows: list[dict], orca: str) -> list[dict]:
+def with_automation_workspaces(rows: list[dict], orca: str, *, worktrees: list[dict], terminals: list[dict],
+                               screens: Screens) -> list[dict]:
     """Read automation ownership once per Orca environment and retain each referenced workspace."""
     import hourly_runtime
     inventories = {}
@@ -3056,6 +3222,19 @@ def with_automation_workspaces(rows: list[dict], orca: str) -> list[dict]:
         row["automation_workspaces"] = names
         row["automation_blocker"] = errors.get(row.get("environment")) or "; ".join(
             f"自動実行『{name}』の作業場" for name in names)
+    worktrees, terminals = one_per_path(worktrees, terminals)
+    local = {w["path"]: w.get("agents") or [] for w in worktrees if not w.get("_environment")}
+    scheduled = [row for row in rows if not row.get("environment") and row["automation_workspaces"]
+                 and row.get("done_cards")]
+    if scheduled:
+        import cleanup_hourly_tabs
+        try:
+            runs = hourly_runtime.orca_result(orca, "automations", "runs")["runs"]
+            for row in scheduled:
+                row["scheduled_tabs"] = cleanup_hourly_tabs.scheduled_tabs(
+                    row["path"], terminals, local.get(row["path"], []), runs, screens, datetime.now(timezone.utc))
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+            print(f"定時実行のタブを確認できません: {error}", file=sys.stderr)
     return rows
 
 
@@ -3095,13 +3274,30 @@ def restore_cleanup_row(row: dict) -> dict:
     return row
 
 
-def active_holds(now: datetime) -> dict[tuple[str | None, str], dict]:
+def active_hold_records(now: datetime) -> list[dict]:
     stamp = now.timestamp()
-    return {(hold.get("environment") or None, hold["handle"]): hold
-            for hold in hold_rows(inbox_read.holds_path())
+    return [hold for hold in hold_rows(inbox_read.holds_path())
             if hold["created_at"] <= stamp
             and (hold["status"] in ("staged", "active", "releasing")
-                 if hold["released_at"] is None else hold["released_at"] > stamp)}
+                 if hold["released_at"] is None else hold["released_at"] > stamp)]
+
+
+def hold_worktree(hold: Mapping) -> str | None:
+    if isinstance(path := hold.get("worktree"), str) and path.strip():
+        return path.strip()
+    may_continue = hold.get("may_continue")
+    if isinstance(may_continue, str) and may_continue.startswith("worktree:"):
+        return may_continue.removeprefix("worktree:").strip() or None
+    return None
+
+
+def _hold_env(hold: Mapping) -> str | None:
+    env = hold.get("environment")
+    return None if not env or env == "local" else str(env)
+
+
+def active_holds(now: datetime) -> dict[tuple[str | None, str], dict]:
+    return {(_hold_env(hold), hold["handle"]): hold for hold in active_hold_records(now)}
 
 
 def non_worktree_blocker(directory: Path) -> str | None:
@@ -3139,6 +3335,79 @@ def presented_for_row(key: str, owner: str | None, names: set[str], row: dict) -
         for found in lead_decisions.pull_requests(key)))
 
 
+def ask_targets(report: dict, row: dict, tabs: set[str], known_tabs: Collection[tuple[str | None, str]]) -> bool:
+    """A restored tab can have a new handle. Use its workspace only when the original handle is absent."""
+    def hostname(value: str) -> str:
+        return value.lower().removesuffix(".local")
+
+    environment = row.get("environment")
+    local = os.environ.get("TRIAGE_HOST") or socket.gethostname()
+    hosts = {hostname(value) for value in (environment or local, row.get("host_id"),
+                                          None if environment else socket.gethostname()) if value}
+    host_matches = not report.get("host") or hostname(report["host"]) in hosts
+    handle = report.get("handle")
+    environments = {host for host, tab in known_tabs if tab == handle}
+    if environments:
+        return handle in tabs and (len(environments) == 1 or host_matches)
+    return (host_matches and report.get("worktree") == Path(row["path"]).name
+            and (report.get("repo") or "") in row_repos(row))
+
+
+OPEN_BOARD_ITEM = "ボードで未解決の "
+BOARD_LOOKUP_FAILED = "ボードの後追い・保留・ask を照合できない"
+BOARD_CLEANUP_REASONS = (OPEN_BOARD_ITEM, BOARD_LOOKUP_FAILED)
+
+
+class BoardCleanupUnavailable(ValueError):
+    pass
+
+
+def board_cleanup_blockers(commitments: list[dict], row: dict, tabs: set[str],
+                           known_tabs: Collection[tuple[str | None, str]]) -> list[str]:
+    names = handoff_names(row)
+    host = row.get("environment") or os.environ.get("TRIAGE_HOST") or socket.gethostname()
+    aliases = {value.casefold().removesuffix(".local") for value in (host, row.get("host_id")) if value}
+    if not row.get("environment"):
+        aliases.add("local")
+        aliases.add(socket.gethostname().casefold().removesuffix(".local"))
+    blockers = []
+    for item in commitments:
+        data = item["data"]
+        lane = item["lane"]
+        source = str(data.get("host") or data.get("environment") or item["host"] or "")
+        source_matches = not source or source.casefold().removesuffix(".local") in aliases
+        if (ask_targets(data, row, tabs, known_tabs)
+                or lane in (row_identity(row), row["path"]) or (source_matches and lane in names)
+                or hold_worktree(data) == row["path"]):
+            blockers.append(f"{OPEN_BOARD_ITEM}{item['kind']} {item['id']}")
+    return blockers
+
+
+def board_cleanup_by_row(rows: list[dict], state_file: Path,
+                         known_tabs: Collection[tuple[str | None, str]] = ()) -> dict[str, list[str]]:
+    try:
+        items = open_cleanup_commitments(state_file)
+    except (ImportError, OSError, ValueError, sqlite3.Error) as error:
+        raise BoardCleanupUnavailable(f"{BOARD_LOOKUP_FAILED}（{error}）") from error
+    if not items:
+        return {}
+    tabs_by_row = {row_identity(row): {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
+                   for row in rows}
+    tabs_in_scan = {*known_tabs, *((row.get("environment"), handle) for row in rows
+                                  for handle in tabs_by_row[row_identity(row)])}
+    protected = {}
+    for row in rows:
+        identity = row_identity(row)
+        if blockers := board_cleanup_blockers(items, row, tabs_by_row[identity], tabs_in_scan):
+            protected[identity] = blockers
+    return protected
+
+
+def check_board_cleanup(row: dict, state_file: Path) -> None:
+    if blockers := board_cleanup_by_row([row], state_file).get(row_identity(row)):
+        raise ValueError("。".join(blockers))
+
+
 def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file: Path,
                              now: datetime | None = None, *,
                              entries: list[dict] | None = None, answers_file: Path | None = None,
@@ -3174,12 +3443,24 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
                 if request.get("closed_at") is None]
     tabs_in_scan = {*known_tabs, *((row.get("environment"), term["handle"]) for row in rows
                                    for term in row.get("terminals") or [] if term.get("handle"))}
+    try:
+        board_protected = board_cleanup_by_row(rows, state_file, tabs_in_scan)
+    except BoardCleanupUnavailable as error:
+        board_protected = {row_identity(row): [str(error)] for row in rows}
 
-    def hostname(value: str) -> str:
-        return value.lower().removesuffix(".local")
-
-    local_hostname = os.environ.get("TRIAGE_HOST") or socket.gethostname()
     current_holds = active_holds(now)
+    holds_by_worktree: dict[tuple[str | None, str], list[dict]] = {}
+    for hold in active_hold_records(now):
+        if wt := hold_worktree(hold):
+            env = _hold_env(hold)
+            holds_by_worktree.setdefault((env, wt), []).append(hold)
+            if not env:
+                try:
+                    resolved = str(Path(wt).resolve())
+                except OSError:
+                    resolved = wt
+                if resolved != wt:
+                    holds_by_worktree.setdefault((None, resolved), []).append(hold)
     removal_candidates: list[tuple[dict, list[dict]]] = []
 
     def moment(at: str) -> datetime:
@@ -3194,7 +3475,9 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
             names = handoff_names(row)
             names.add(f"local::{row['path']}")
         tabs = {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
-        blockers = []
+        board_blockers = board_protected.get(row_identity(row), [])
+        row["board_cleanup_blockers"] = board_blockers
+        blockers = list(board_blockers)
         if lead == row_identity(row):
             blockers.append("指揮の作業場")
         if not environment and (unremovable := non_worktree_blocker(Path(row["path"]))):
@@ -3204,27 +3487,26 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
         if row.get("scanned_at") and not row.get("agent_ownership_observed"):
             blockers.append("構造化セッションの情報がない走査です。再走査してください")
         blockers.extend(f"未解決の request {key} の owner" for key, owner in requests if owner == row_identity(row))
-        row_hosts = {hostname(value) for value in
-                     (environment or local_hostname, row.get("host_id"), *([socket.gethostname()] if not environment else []))
-                     if value}
         question_blockers = [f"提示済み・未回答 {key}" for key, owner in presented.items()
                              if presented_for_row(key, owner, names, row)]
         for ask in open_asks:
-            report = ask.report
-            host_matches = not report.get("host") or hostname(report["host"]) in row_hosts
-            handle = report.get("handle")
-            known_environments = {host for host, tab in tabs_in_scan if tab == handle}
-            if known_environments:
-                matches = handle in tabs and (len(known_environments) == 1 or host_matches)
-            else:
-                matches = (host_matches and report.get("worktree") == Path(row["path"]).name
-                           and (report.get("repo") or "") in row_repos(row))
-            if matches:
-                question_blockers.append(f"開いた ask {report['id']}")
+            if ask_targets(ask.report, row, tabs, tabs_in_scan):
+                question_blockers.append(f"開いた ask {ask.report['id']}")
         if question_blockers:
             blockers.extend(question_blockers)
             protect_pending_questions(row, question_blockers)
-        holds = [current_holds[(environment, tab)] for tab in sorted(tabs) if (environment, tab) in current_holds]
+        wt_keys = [(environment, row["path"])]
+        if not environment:
+            try:
+                resolved_path = str(Path(row["path"]).resolve())
+            except OSError:
+                resolved_path = row["path"]
+            if resolved_path != row["path"]:
+                wt_keys.append((None, resolved_path))
+        matched_holds = [current_holds[(environment, tab)] for tab in sorted(tabs) if (environment, tab) in current_holds]
+        for wt_key in wt_keys:
+            matched_holds.extend(holds_by_worktree.get(wt_key, ()))
+        holds = list({hold.get("id") or id(hold): hold for hold in matched_holds}.values())
         if holds:
             row["cleanup_before_hold"] = {field: row[field] for field in HOLD_FIELDS if field in row}
             row["reasons"] = list(row.get("reasons") or [])
@@ -3240,7 +3522,16 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
                 row["reasons"].append(reason)
         row["cleanup_blockers"] = blockers
         if blocker := row.get("automation_blocker"):
-            row.update(closable=[], open_pr_cleanup=False)
+            eligible = row.get("scheduled_tabs") or {}
+            verdict = row.get("verdict") or {}
+            if (blockers or (verdict.get("class") or row["class"]) != "finished" or verdict.get("needs_user")
+                    or row.get("prompt_waiting") or row.get("screen_progress") or row.get("stop")
+                    or any(a.get("state") != "done" or a.get("turn") != "done" for a in row.get("agents") or [])):
+                eligible = {}
+            row["open_pr_cleanup"] = False
+            row["closable"] = [handle for handle in row.get("closable") or [] if handle in eligible]
+            row["meaningful_tabs"] = [term["handle"] for term in row.get("terminals") or []
+                                      if term.get("handle") and term["handle"] not in row["closable"]]
         promises = undelivered_handoffs(row, state)
         due = [item for item in promises if promise_due(item, now)]
         if promises:
@@ -3400,6 +3691,8 @@ def removal_answer_approves(decision: Mapping) -> bool:
 
 
 def removal_blocker(row: dict) -> str | None:
+    if row.get("main"):
+        return "メインチェックアウト"
     if blockers := row.get("cleanup_blockers"):
         return "。".join(blockers)
     if blocker := row.get("automation_blocker"):
@@ -3626,21 +3919,44 @@ def with_verdicts(rows: list[dict], verdicts: dict[str, dict], *,
 
 
 def read_codex(session_roots: Sequence[str | Path], since: float | None = None, *,
-               worktree_paths: set[str] | None = None) -> dict[str, list[dict]]:
+               worktree_paths: set[str] | None = None,
+               live_codex_paths: set[str] | None = None) -> dict[str, list[dict]]:
     """Group Codex rollout summaries by the cwd each session ran in.
 
-    Skip rollouts last modified before `since` (epoch seconds) or outside `worktree_paths`.
+    Keep the newest older interactive rollout for a live Codex workspace with no recent one.
     """
     if worktree_paths is not None and not worktree_paths:
         return {}
     by_cwd = {}
+    older: list[tuple[float, Path]] = []
     for root in session_roots:
         for path in sorted(Path(root).glob("**/rollout-*.jsonl")):
-            if since is not None and path.stat().st_mtime < since:
-                continue
+            if since is not None:
+                try:
+                    modified = path.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                if modified < since:
+                    if live_codex_paths:
+                        older.append((modified, path))
+                    continue
             cwd, summary = summarize_rollout(path, worktree_paths=worktree_paths)
             if cwd:
                 by_cwd.setdefault(cwd, []).append(summary)
+    missing = set()
+    for cwd in live_codex_paths or set():
+        interactive = [session for session in by_cwd.get(cwd, []) if session.get("interactive_tui")]
+        if interactive:
+            by_cwd[cwd] = interactive
+        else:
+            missing.add(cwd)
+    for _, path in sorted(older, reverse=True):
+        if not missing:
+            break
+        cwd, summary = summarize_rollout(path, worktree_paths=missing)
+        if cwd is not None and cwd in missing and summary.get("interactive_tui"):
+            by_cwd[cwd] = [summary]
+            missing.remove(cwd)
     return by_cwd
 
 
@@ -3782,14 +4098,16 @@ def screen_targets(worktrees: list[dict], terminals: list[dict], codex_cwds: Col
                     if codex_cwds is not None and not w.get("_environment") and w["path"] in codex_cwds}
     working_codex = {(w.get("_environment"), w.get("worktreeId")) for w in worktrees
                      if any(a.get("agentType") == "codex" and a.get("state") == "working" for a in w.get("agents") or [])}
+    agy_panes = {(w.get("_environment"), w.get("worktreeId"), a["paneKey"]) for w in worktrees
+                 for a in w.get("agents") or [] if a.get("agentType") == "antigravity" and a.get("paneKey")}
     codex_panes = {(w.get("_environment"), w.get("worktreeId"), a["paneKey"]) for w in worktrees
                    for a in w.get("agents") or [] if a.get("agentType") == "codex" and a.get("paneKey")}
-    return [t for t in terminals if t.get("handle") and (
+    return [t for t in terminals if t.get("handle") and not disconnected_terminal(t) and (
         (key := (t.get("_environment"), t.get("worktreeId"))) in idle or key in bare or key in working_codex
+        or t.get("agentIdentity") == "antigravity" or (*key, hourly_runtime.pane_key(t)) in agy_panes
         or (key in untracked and (t.get("agentIdentity") or key in rollout_tabs))
         or (key in quiet_codex and (t.get("agentIdentity") == "codex" or (*key, hourly_runtime.pane_key(t)) in codex_panes))
-        or (t.get("_environment") and not t.get("agentIdentity") and not t.get("preview")
-            and t.get("lastOutputAt") is None))]
+        or (t.get("_environment") and not t.get("agentIdentity") and t.get("lastOutputAt") is None))]
 
 
 def read_screens(orca: str, terms: list[dict]) -> Screens:
@@ -3806,24 +4124,36 @@ def read_screens(orca: str, terms: list[dict]) -> Screens:
 
     if not terms:
         return {}
+    if len(terms) == 1:
+        term = terms[0]
+        screen = read(term)
+        return {(term.get("_environment"), term["handle"]): screen} if screen is not None else {}
     with ThreadPoolExecutor(max_workers=min(8, len(terms))) as pool:
         read_back = list(pool.map(read, terms))
     return {(term.get("_environment"), term["handle"]): screen
             for term, screen in zip(terms, read_back) if isinstance(screen, dict)}
 
 
-def orca_runs(orca: str) -> list[dict]:
+def orca_runs(orca: str, *, environment: str | None = None, full: bool = False) -> list[dict]:
     """Every orchestration Run; run-list returns at most 100 a page."""
     runs, cursor, seen = [], None, set()
+    args = ["orchestration", "run-list", "--limit", "100"]
+    if environment:
+        args.extend(["--environment", environment])
+    if full:
+        args.append("--full")
     while True:
-        argv = [orca, "orchestration", "run-list", "--limit", "100", *(["--cursor", cursor] if cursor else []), "--json"]
-        out = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=ORCA_TIMEOUT).stdout
-        page = json.loads(out)["result"]
-        runs.extend(page["runs"])
-        seen.add(cursor)
-        cursor = page.get("nextCursor")
-        if not cursor or cursor in seen:
+        page = hourly_runtime.orca_result(orca, *args, *(["--cursor", cursor] if cursor else []), timeout=ORCA_TIMEOUT)
+        records = page["runs"]
+        if not isinstance(records, list) or any(not isinstance(run, dict) for run in records):
+            raise ValueError("Run 一覧の形式が不明です")
+        runs.extend(records)
+        cursor = page["nextCursor"] if full else page.get("nextCursor")
+        if cursor is None:
             return runs
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError("Run 一覧のページを照合できません")
+        seen.add(cursor)
 
 
 def read_mail(args: argparse.Namespace) -> dict[str, list[dict]]:
@@ -3875,8 +4205,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--codex-sessions", action="append",
                         help="Codex session root or glob; repeatable (default: Orca codex accounts and ~/.codex/sessions)")
     parser.add_argument("--since-hours", type=float, default=24,
-                        help="skip Codex rollouts not modified within this many hours; an older quiet "
-                             "Codex then reads as unstarted (default: 24)")
+                        help="read Codex rollouts modified within this many hours (default: 24), "
+                             "plus the latest interactive rollout for a live Codex tab without a recent one")
     parser.add_argument("--decision-marker", default="要判断",
                         help="worktree comment prefix that marks a pending human decision (default: 要判断)")
     parser.add_argument("--shell-idle-minutes", type=float, default=30,
@@ -3928,13 +4258,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                             "(repeatable), only the named rows, a finished one also while its tabs remain; a row "
                             "left out is named on stderr with why, and the exit status is 1. After the specs, "
                             "stderr prints the full rm-check-batch --from command with --remove-ok --summary")
+    views.add_argument("--cleanup-pr", action="store_true",
+                       help="close tabs and remove safe worktrees whose PR is merged or closed")
+    parser.add_argument("--cleanup-preview", action="store_true", help="check --cleanup-pr without closing anything")
+    parser.add_argument("--done-handle", help="with --cleanup-pr --only, require the sender's done tab and a merged PR")
+    parser.add_argument("--done-pr", help="PR URL from the sender's done report when Orca does not link the PR")
+    parser.add_argument("--done-cleanup-receipt", type=Path, help=argparse.SUPPRESS)
     views.add_argument("--close-finished", action="store_true",
                        help="with --from, close the closable tabs of every finished row (the verdict's class, else "
                             "the scan's) through close_tabs.py, which reads each tab again just before closing it, "
                             "and name each other tab such a row keeps, with why: one `NAME: HANDLE: CLOSED|KEPT -> "
                             "why` line per tab. A row with cleanup blockers, one the lead's removal answer keeps, "
-                            "an automation's workspace, an undelivered handoff's destination, and a row "
-                            "the topic check holds keep their tabs. Exits 1 only when Orca refused to close a tab")
+                            "an undelivered handoff's destination, and a row the topic check holds keep their tabs. "
+                            "Automation workspaces stay and only verified finished scheduled tabs can close there. "
+                            "Exits 1 only when Orca refused to close a tab")
+    parser.add_argument("--cleanup-budget", type=float, default=600,
+                        help="seconds to admit worktrees in --close-finished (default: %(default)s)")
     views.add_argument("--wake", action="store_true",
                        help="with --from, print one line per row an API failure or interruption stopped: name | its agent's tab | "
                             "what it needs (通信断: wake it, 利用上限: wait until it resets, ログイン切れ: a person "
@@ -3974,6 +4313,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--wake needs --from")
     if args.close_finished and (not args.from_file or args.row or args.only):
         parser.error("--close-finished needs --from without --row or --only")
+    if not math.isfinite(args.cleanup_budget) or args.cleanup_budget <= 0:
+        parser.error("--cleanup-budget must be a finite positive number")
+    if args.cleanup_pr and (not (args.from_file or args.only) or args.row or args.ps_json or args.terminals_json):
+        parser.error("--cleanup-pr needs --from or --only and live Orca state")
+    if (args.cleanup_preview or args.done_handle) and not args.cleanup_pr:
+        parser.error("--cleanup-preview and --done-handle need --cleanup-pr")
+    if args.done_handle and not args.only:
+        parser.error("--done-handle needs --only")
+    if args.done_pr and not args.done_handle:
+        parser.error("--done-pr needs --done-handle")
+    if args.done_cleanup_receipt and not args.done_handle:
+        parser.error("--done-cleanup-receipt needs --done-handle")
     if args.recheck and (not args.from_file or args.row or args.only or args.ps_json or args.terminals_json):
         parser.error("--recheck needs --from without --row, --only, --ps-json or --terminals-json")
     if args.classes and not args.rows:
@@ -4594,6 +4945,87 @@ def recorded_restore_checkouts(decisions_file: Path) -> dict[Path, list[int | st
     return observed
 
 
+NOT_COMPLETED_COMMENT = re.compile(
+    r"未完了|これから|未着手|残作業あり|完了(?:前|後|待ち|まで|していな|しな|せず|の連絡待ち)"
+)
+COMPLETED_COMMENT = re.compile(
+    r"^(?:作業)?完了(?:済み|済|報告送信済み|報告済み)?(?=$|[\s:：。、・（(）)\]])"
+    r"|(?:^|[\s。、・])完了報告(?:送信)?済み(?=$|[\s。、・（(])"
+)
+
+
+def completed_comment(comment: str | None) -> bool:
+    """An explicit overall-completion marker in the worktree's Orca comment."""
+    text = (comment or "").strip()
+    if not text or keep_note(text) or text.startswith(("要判断", "判断保留", "待ち")):
+        return False
+    if NOT_COMPLETED_COMMENT.search(text):
+        return False
+    return bool(COMPLETED_COMMENT.search(text))
+
+
+def row_hosts(row: Mapping) -> set[str]:
+    def hostname(value: str) -> str:
+        return value.lower().removesuffix(".local")
+
+    environment = row.get("environment")
+    local = os.environ.get("TRIAGE_HOST") or socket.gethostname()
+    return {hostname(value) for value in (environment or local, row.get("host_id"),
+                                          None if environment else socket.gethostname()) if value}
+
+
+def done_report_matches_row(row: Mapping) -> bool:
+    """Whether the row's inbox `done` report belongs to this Mac and is not older than the current HEAD commit."""
+    done = (row.get("inbox") or {}).get("done")
+    if not isinstance(done, dict):
+        return False
+    host = done.get("host")
+    if isinstance(host, str) and host.strip():
+        if host.lower().removesuffix(".local") not in row_hosts(row):
+            return False
+    elif row.get("environment"):
+        return False
+    done_at = parse_time(done.get("at"))
+    head_at = parse_time((row.get("git") or {}).get("head_at"))
+    if done_at is not None and head_at is not None and head_at > done_at:
+        return False
+    return True
+
+
+def completed_without_agent(row: dict) -> bool:
+    """A checkout with no agent tab, a done report or explicit 完了 comment, no local changes, and no open holds/asks."""
+    if (row.get("main") or row.get("automation_blocker") or keep_note(row.get("comment"))
+            or row.get("cleanup_blockers") or row.get("pending_handoffs")):
+        return False
+    decision = row.get("removal_decision")
+    if decision and not removal_approved(row):
+        return False
+    if (row.get("agents") or any(term.get("agent") for term in row.get("terminals") or [])
+            or row.get("claude_sessions") or row.get("processes") or row.get("stop")
+            or row.get("prompt_waiting") or row.get("marker_question") or row.get("codex_updates")
+            or row.get("queued_input") or row.get("screen_progress") or row.get("unread_mail")):
+        return False
+    if ((row.get("verdict") or {}).get("class") or row["class"]) != "stalled":
+        return False
+    if row.get("reasons") != [NO_SESSION_REASON]:
+        return False
+    git = row.get("git") or {}
+    if row.get("environment"):
+        if git.get("dirty") not in (0, None) or git.get("unpushed") not in (0, None):
+            return False
+    elif git.get("dirty") != 0 or git.get("unpushed") != 0:
+        return False
+    comment = row.get("comment") or ""
+    if NOT_COMPLETED_COMMENT.search(comment):
+        return False
+    return done_report_matches_row(row) or completed_comment(comment)
+
+
+def mark_completed_without_agent(rows: list[dict]) -> list[dict]:
+    return [{**row, "class": "finished", "reasons": [COMPLETED_NO_AGENT_REASON], "completed_without_agent": True}
+            if completed_without_agent(row) else row for row in rows]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     def constrain(rows: list[dict], known_tabs: Collection[tuple[str | None, str]]) -> list[dict]:
@@ -4620,7 +5052,7 @@ def main(argv: list[str] | None = None) -> int:
                     if reasons:
                         row["cleanup_blockers"].extend(reasons)
                         row["closable"] = []
-        return rows
+        return mark_completed_without_agent(rows)
 
     if args.from_file:
         try:
@@ -4667,8 +5099,12 @@ def main(argv: list[str] | None = None) -> int:
         ids = {(w.get("_environment"), w.get("worktreeId")) for w in worktrees}
         terminals = [t for t in terminals if (t.get("_environment"), t.get("worktreeId")) in ids]
     since = time.time() - args.since_hours * 3600 if args.since_hours else None
+    local = {w.get("worktreeId"): w["path"] for w in worktrees if not w.get("_environment")}
+    live_codex_ids = {t.get("worktreeId") for t in terminals if not t.get("_environment") and t.get("connected")
+                     and t.get("agentIdentity") == "codex"}
     codex = read_codex(expand_roots(args.codex_sessions or DEFAULT_CODEX_SESSIONS), since,
-                       worktree_paths={w["path"] for w in worktrees if not w.get("_environment")})
+                       worktree_paths=set(local.values()),
+                       live_codex_paths={path for worktree_id, path in local.items() if worktree_id in live_codex_ids})
     key = jev_key(os.environ, args.jev_key_file)
     if key is None:
         print(f"TYPESAFE_API_KEY is unset and {args.jev_key_file} is missing or unreadable: "
@@ -4680,7 +5116,6 @@ def main(argv: list[str] | None = None) -> int:
     claude_root = str(Path(args.claude_projects).expanduser())
     processes = {} if args.ps_json else worktree_processes(
         [w["path"] for w in worktrees if not w.get("_environment")], Path(PROCESS_CPU).expanduser(), time.time())
-    local = {w.get("worktreeId"): w["path"] for w in worktrees if not w.get("_environment")}
     live_sessions: dict[str, list[dict]] = {}
     live = {} if args.ps_json else running_claude_transcripts(
         list(local.values()), claude_session_dirs(), claude_root, process_table(), process_cwds,
@@ -4736,7 +5171,7 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         pass
     if not args.ps_json:
-        rows = with_automation_workspaces(rows, args.orca)
+        rows = with_automation_workspaces(rows, args.orca, worktrees=worktrees, terminals=terminals, screens=screens)
     rows = with_verdicts(rows, verdicts)
     rows = constrain(rows, known_tabs)
     for row in rows:
@@ -4902,8 +5337,17 @@ def print_rm_specs(specs: list[str], scan_file: Path, decisions_file: Path) -> N
                           "--remove-ok", "--summary", *specs]), file=sys.stderr)
 
 
+def close_candidates(row: dict) -> list[str]:
+    return list(dict.fromkeys([
+        *(row.get("closable") or []),
+        *(row.get("run_close_blockers") or {}),
+    ]))
+
+
 def kept_tab_reason(row: dict, handle: str) -> str:
     """Why the scan did not list a finished row's tab as closable."""
+    if blocker := (row.get("run_close_blockers") or {}).get(handle):
+        return blocker
     if handle in (row.get("draft_tabs") or []):
         return "未送信の入力"
     if handle in (row.get("codex_updates") or []):
@@ -4914,42 +5358,141 @@ def kept_tab_reason(row: dict, handle: str) -> str:
     return "シェル（プロンプトで止まっていないか、出力から --shell-idle-minutes 経っていない）"
 
 
+class CleanupDeadline(Exception):
+    pass
+
+
+@contextmanager
+def cleanup_deadline(seconds: float) -> Generator[None, None, None]:
+    def expired(_signum: int, _frame: object) -> None:
+        raise CleanupDeadline()
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     import close_tabs  # It imports this module.
+    import pr_cleanup
 
     saved = saved_rows(args.from_file)
     host = close_tabs.OrcaTabs(args.orca)
     caller = close_tabs.Caller.from_environment()
     projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
-    refused = False
+    tab_rows = []
+    completed_worktrees = []
     for row in rows:
-        if ((row.get("verdict") or {}).get("class") or row["class"]) != "finished":
+        worktree_candidate = (row.get("orca_identity") and not row.get("main") and not row.get("automation_blocker")
+                              and (pr_cleanup.completed_pr(row) or pr_cleanup.removable_finished(row)))
+        finished = ((row.get("verdict") or {}).get("class") or row["class"]) == "finished"
+        shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and close_candidates(row)
+        if not (worktree_candidate or finished or shell_checkout):
             continue
-        name = row_name(row)
-        closable = row.get("closable") or []
-        tabs = [handle for handle in dict.fromkeys(
-            [*closable, *(tab.get("handle") for tab in row.get("terminals") or []),
-             *(card.get("handle") for card in row.get("done_cards") or [])]) if handle]
+        if board_blockers := row.get("board_cleanup_blockers"):
+            print(f"{row_identity(row)}: {'。'.join(board_blockers)}", file=sys.stderr)
+            continue
+        if worktree_candidate:
+            if reason := pr_cleanup.pending(row, None):
+                print(f"{row_identity(row)}: WORKTREE KEPT -> {reason}", flush=True)
+            else:
+                completed_worktrees.append(row)
+        else:
+            tab_rows.append(row)
+
+    def tab_hold(row: dict) -> str:
         decision = row.get("removal_decision") or {}
-        held = "。".join([
+        return "。".join([
             *(row.get("cleanup_blockers") or []),
             *([f"指揮の回答: {' '.join(str(decision.get('answer') or '').split())[:80]}"]
               if decision and not decision.get("allows_removal") else []),
-            *([row["automation_blocker"]] if row.get("automation_blocker") else []),
-            *(["未配信の約束の送り先"] if row.get("pending_handoffs") else [])])
+            *(["未配信の約束の送り先"] if row.get("pending_handoffs") else []),
+            *(["未 commit・未 push の変更"] if any((row.get("git") or {}).get(key)
+                                                   for key in ("dirty", "unpushed")) else [])])
+
+    def close_row_tabs(row: dict, held: str = "") -> bool:
+        refused = False
+        name = row_name(row)
+        closable = close_candidates(row)
+        tabs = [handle for handle in dict.fromkeys(
+            [*closable, *(tab.get("handle") for tab in row.get("terminals") or []),
+             *(card.get("handle") for card in row.get("done_cards") or [])]) if handle]
         for handle in tabs:
             if held:
                 print(f"{name}: {handle}: KEPT -> {held}")
+            elif row.get("automation_blocker") and handle not in (row.get("scheduled_tabs") or {}):
+                print(f"{name}: {handle}: KEPT -> {row['automation_blocker']}")
             elif handle in closable:
                 own = [kept for kept in saved
                        if kept.get("environment") == row.get("environment") and kept["path"] == row["path"]]
                 _, line = close_tabs.close_one(own, handle, host, projects, inbox, caller,
                                                args.state_file.expanduser())
                 refused = refused or ": NOT CLOSED -> " in line
-                print(f"{name}: {line}")
+                stream = sys.stderr if line.partition(" -> ")[2].startswith(BOARD_CLEANUP_REASONS) else sys.stdout
+                print(f"{name}: {line}", file=stream)
             else:
                 print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
-    return 1 if refused else 0
+        return refused
+
+    completed_worktrees.sort(key=lambda item: (not item.get("done_cards"), not item.get("environment")))
+    worktrees = {row_identity(row) for row in completed_worktrees}
+    candidates = {}
+    for row in tab_rows:
+        if reason := tab_hold(row):
+            close_row_tabs(row, reason)
+        else:
+            candidates[row_identity(row)] = row
+    candidates.update({row_identity(row): row for row in completed_worktrees})
+    state_path = args.state_file.expanduser().with_name(args.state_file.name + ".close-finished.json")
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"{CLEANUP_BUSY}（未検査 {len(candidates)} 件）")
+            return 0
+        if not candidates:
+            return 0
+        state = read_json_file(state_path)
+        state = state if isinstance(state, dict) else {}
+        previous_queue = state.get("deferred")
+        deferred = [item for item in (previous_queue if isinstance(previous_queue, list) else [])
+                    if isinstance(item, str) and item in candidates]
+        ordered = list(dict.fromkeys([*deferred, *candidates]))
+        previous_keeps = state.get("kept")
+        kept = {key: entry for key, entry in (previous_keeps if isinstance(previous_keeps, dict) else {}).items()
+                if key in worktrees and isinstance(entry, dict)}
+        deadline = time.monotonic() + args.cleanup_budget
+        refused = False
+        for index, key in enumerate(ordered):
+            later = ordered[index + 1:]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                write_json_atomically(state_path, {"deferred": ordered[index:], "kept": kept})
+                print(f"close-finished: 未検査 {len(later) + 1} 件（次の回へ）")
+                break
+            row = candidates[key]
+            previous = kept.pop(key, {})
+            write_json_atomically(state_path, {"deferred": [*later, key], "kept": kept})
+            try:
+                with cleanup_deadline(max(0.001, deadline - time.monotonic())):
+                    if key in worktrees:
+                        result = pr_cleanup.cleanup_with_previous_keep(
+                            row, args, host, key, previous, deadline)
+                        if result:
+                            kept[key] = result
+                    else:
+                        refused = close_row_tabs(row) or refused
+            except CleanupDeadline:
+                print(f"{key}: WORKTREE UNCONFIRMED -> 片付けの時間上限で中断")
+                print(f"close-finished: 未検査 {len(later)} 件・中断 1 件（次の回へ）")
+                break
+            write_json_atomically(state_path, {"deferred": later, "kept": kept})
+    return int(refused)
 
 
 def print_rows(args: argparse.Namespace, rows: list[dict], verdicts: dict) -> int:
@@ -4994,6 +5537,15 @@ def print_rows(args: argparse.Namespace, rows: list[dict], verdicts: dict) -> in
         if remote:
             print(f"{remote} rows on another Mac left out: --summary prints their rm-check-batch --host commands",
                   file=sys.stderr)
+    elif args.cleanup_pr:
+        import close_tabs
+        import pr_cleanup
+
+        host = close_tabs.OrcaTabs(args.orca)
+        for row in rows:
+            if pr_cleanup.completed_pr(row) or args.only:
+                if not pr_cleanup.cleanup(row, args, host) and args.done_handle:
+                    return 1
     elif args.close_finished:
         return close_finished(rows, args)
     elif args.wake:

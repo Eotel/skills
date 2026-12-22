@@ -20,6 +20,10 @@ Ask only when a missing choice changes the result, scope, external state, or ris
 Prepare any safe, reviewable work before requesting final approval for an
 external or irreversible action.
 
+Start independent tasks in fresh sessions and continue follow-up fixes in the
+existing task's session. Group small changes when they share an outcome, file
+ownership, and verification scope.
+
 ## Boundaries
 
 Separate three kinds of instruction:
@@ -39,34 +43,13 @@ Do not require the model to read a fixed stack of documents before every task.
 Point to each document with the condition that makes it relevant. Keep cheap
 facts in the repository and put only non-obvious conventions in the prompt.
 
+Name known files and relevant symbols as starting points. If they are unknown,
+identify a related directory, symbol, or error message to begin discovery.
+Expand the search when the results identify relevant dependencies.
+
 Skill descriptions are selection metadata. Keep them short, distinguish nearby
 skills by their output or workflow boundary, and avoid trigger dictionaries that
 match unrelated work.
-
-## Task scope and usage
-
-Apply Eotel's five usage defaults when preparing a task and its launch settings.
-They are workflow preferences; savings and account-limit effects are unmeasured.
-
-1. Start an independent task in a fresh thread. Continue follow-up fixes to the
-   same task in its existing thread. If context must be reset, hand off the
-   outcome, relevant files, decisions, and verification state.
-2. Select a supported `low` reasoning effort for small, well-specified edits.
-   Reserve `high` for difficult debugging. Honor
-   explicit user settings and required review profiles. Set effort in the
-   launcher/runtime; prompt wording alone does not change it. Check supported
-   values for the selected model/client in the
-   [configuration reference](https://developers.openai.com/codex/config-reference/).
-3. Name exact known files and relevant symbols. When paths are unknown, start
-   with a bounded `rg` or `rg --files` search and expand from concrete evidence.
-   Distinguish starting points from a hard write allowlist.
-4. Supply the exact relevant test/check commands, working directory, and known
-   prerequisites. If unknown, discover them from nearby tests, configuration, or
-   CI once and record them for follow-ups. Preserve required repository gates
-   and the risk-based expansion rules below.
-5. Batch small fixes that share one outcome, file-ownership boundary, and
-   verification scope into one prompt. Split unrelated objectives into separate
-   tasks; each batch still needs explicit completion evidence.
 
 ## Verification
 
@@ -74,6 +57,10 @@ The model already tends to test coding changes thoroughly. Name mandatory checks
 only when repository policy or the risk requires them. For other work, require
 checks capable of detecting the changed behavior and let the agent choose the
 narrowest useful proof.
+
+Include known verification commands, working directories, and prerequisites
+in the task. If the commands are unknown, confirm them against the related
+tests, configuration, or CI and record them for follow-up work.
 
 Broaden or repeat verification after failures, new changes, shared-boundary
 refactors, release preparation, or unresolved risk. Do not add tests that merely

@@ -143,7 +143,7 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("t1 ask app/b id=l1\n後の質問\n二行目", body)
         self.assertIn("t2 info app/c id=l2  " + "経" * 160 + "…", body)
         self.assertNotIn("走査の前の質問", body)
-        self.assertIn("未回答の質問 0 件。最後の発言 2026-10-27T03:04:00Z: merge を始めました", body)
+        self.assertIn("未回答の質問 0 件。最後の発言 2026-10-27T12:04:00+09:00: merge を始めました", body)
         self.assertEqual(result.stdout.strip(), f"NEXT_OFFSET={self.inbox.stat().st_size}")
 
     def test_refuses_to_hand_off_a_question_the_lead_already_answered(self) -> None:
@@ -186,7 +186,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("remove:/w/a: 保留", result.stderr)
         self.assertIn("--seen eeeeeeee-ask --seen aaaaaaaa-send", result.stderr)
-        self.assertIn("2026-11-10T00:02:30Z", result.stderr)
+        self.assertIn("2026-11-10T09:02:30+09:00", result.stderr)
         self.assertIn("working", result.stderr)
         self.assertFalse(self.sent.exists())
 
@@ -207,7 +207,7 @@ class HandoffTests(unittest.TestCase):
         sent = json.loads(self.sent.read_text())[-1]
         for shown in (sent, result.stderr):
             self.assertIn("依存更新", shown)
-            self.assertIn(asked, shown)
+            self.assertIn("2026-11-25T00:18:00+09:00", shown)
             self.assertIn("分経過", shown)
         self.assertIn("送信済み", result.stderr)
 
@@ -359,7 +359,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(shown.returncode, 0, shown.stderr)
         queued = json.loads(shown.stdout)["queued_input"]
         self.assertEqual([item.get("handled_at") for item in queued],
-                         ["2026-11-14T00:02:00Z", "2026-11-14T00:03:00+00:00", *([None] * 8)])
+                         ["2026-11-14T09:02:00+09:00", "2026-11-14T09:03:00+09:00", *([None] * 8)])
         self.body.write_text("handoff")
         sent = self.run_tool("--since", str(self.inbox.stat().st_size), "--lead-worktree", "/w/lead",
                              env={"TRIAGE_INBOX": str(self.inbox)})
@@ -369,6 +369,7 @@ class HandoffTests(unittest.TestCase):
         self.assertNotIn(notification([ids[1]]), body)
         self.assertIn(notification([ids[2]]), body)
         self.assertIn("User instruction", body)
+        self.assertIn("未配信の指示（2026-11-14T09:01:00+09:00", body)
 
     def test_lead_state_and_the_handoff_name_open_asks_the_lead_spoke_past_without_its_transcripts_naming_them(
             self) -> None:
@@ -712,6 +713,645 @@ class HandoffTests(unittest.TestCase):
                     self.assertIn("未読の ask 1 件", first)
                 else:
                     self.assertTrue(first.startswith("inbox watch: 停止中"), first)
+
+
+    def test_send_refuses_when_stopped_lead_spoke_after_scan_until_seen(self) -> None:
+        self.inbox.write_text("")
+        reads = self.root / "reads" / "20261221T010000Z-run"
+        reads.mkdir(parents=True)
+        (reads / "inbox.json").write_text(json.dumps({"pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": 0}))
+        (reads / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": "Login expired",
+            "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
+            "pending_questions": [],
+            "queued_input": [],
+        }, ensure_ascii=False))
+        lead = self.projects / "-w-triage-lead" / "s.jsonl"
+        lead.parent.mkdir(parents=True)
+        lead.write_text(json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-12-20T04:08:00Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "再開して作業を続けます"}]},
+        }, ensure_ascii=False) + "\n")
+        start = int(datetime.fromisoformat("2026-12-20T13:08:00+09:00").timestamp() * 1000)
+        orca = self.root / "orca"
+        records = {"worktrees": [{"path": "/w/triage-lead", "worktreeId": "lead",
+                                  "agents": [{"agentType": "claude", "state": "done", "stateStartedAt": start}]}],
+                   "terminals": [], "automations": []}
+        orca.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({records!r}))\n")
+        orca.chmod(0o755)
+        common = ("--reads-dir", str(self.root / "reads"), "--lead-worktree", "/w/triage-lead", "--orca", str(orca))
+        env = {"ORCA_PANE_KEY": "tab:leaf"}
+
+        refused = self.run_tool(*common, env=env)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("走査の後に指揮が発言しました", refused.stderr)
+        self.assertIn("api_error=Login expired", refused.stderr)
+        self.assertIn("13:08「再開して作業を続けます」", refused.stderr)
+        self.assertIn("指揮の claude が done に移行", refused.stderr)
+        self.assertIn("--seen lead-resumed:2026-12-20T13:08:00+09:00", refused.stderr)
+        self.assertFalse(self.sent.exists())
+
+        accepted = self.run_tool(*common, "--seen", "lead-resumed:2026-12-20T13:08:00+09:00", env=env)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue(self.sent.exists())
+
+    def test_send_matches_explicit_since_scan_and_detects_screen_only_recovery(self) -> None:
+        first = json.dumps({"id": "m1", "ts": "2026-12-20T12:00:00+09:00", "kind": "info", "text": "one"}) + "\n"
+        second = json.dumps({"id": "m2", "ts": "2026-12-20T12:10:00+09:00", "kind": "info", "text": "two"}) + "\n"
+        self.inbox.write_text(first + second)
+        first_offset = len(first.encode())
+        first_read = self.root / "reads" / "20261221T010000Z-first"
+        second_read = self.root / "reads" / "20261221T010500Z-second"
+        first_read.mkdir(parents=True)
+        second_read.mkdir(parents=True)
+        (first_read / "inbox.json").write_text(json.dumps({
+            "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": first_offset,
+        }))
+        (first_read / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": None,
+            "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
+            "pending_questions": [],
+            "queued_input": [{"enqueued_at": "2026-12-20T12:01:00+09:00", "text": "指示"}],
+        }, ensure_ascii=False))
+        (second_read / "inbox.json").write_text(json.dumps({
+            "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": first_offset,
+        }))
+        (second_read / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead",
+            "api_error": None,
+            "final": {"at": "2026-12-20T13:08:00+09:00", "text": "後の発言"},
+            "pending_questions": [],
+            "queued_input": [],
+        }, ensure_ascii=False))
+        lead = self.projects / "-w-triage-lead" / "s.jsonl"
+        lead.parent.mkdir(parents=True)
+        error_text = "API Error: Your computer went to sleep mid-response. The response above may be incomplete."
+        lead.write_text("\n".join([
+            json.dumps({"type": "assistant", "timestamp": "2026-12-20T03:00:00Z",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "前の発言"}]}}, ensure_ascii=False),
+            json.dumps({"type": "assistant", "timestamp": "2026-12-20T03:01:00Z", "isApiErrorMessage": True,
+                        "error": "server_error",
+                        "message": {"role": "assistant", "model": "<synthetic>",
+                                    "content": [{"type": "text", "text": error_text}]}}, ensure_ascii=False),
+        ]) + "\n")
+        screen_tail = [
+            error_text,
+            "⏺ 別アカウントで再開しました",
+            "✽ Transmuting… (1m 02s · ↓ 1.2k tokens · thinking with high effort)",
+        ]
+        orca = self.root / "orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [{'path': '/w/triage-lead', 'worktreeId': 'lead', "
+            "'agents': [{'agentType': 'claude', 'state': 'working'}]}]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [{'worktreeId': 'lead', 'handle': 'term_lead', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "elif args[:2] == ['terminal', 'read']:\n"
+            f"    print(json.dumps({{'terminal': {{'source': 'screen', 'tail': {screen_tail!r}}}}}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n"
+        )
+        orca.chmod(0o755)
+        common = ("--read-dir", str(first_read), "--reads-dir", str(self.root / "reads"),
+                  "--lead-worktree", "/w/triage-lead", "--orca", str(orca))
+        env = {"ORCA_PANE_KEY": "tab:leaf"}
+
+        refused = self.run_tool(*common, env=env)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("走査の後に指揮が発言しました", refused.stderr)
+        self.assertIn("別アカウントで再開しました", refused.stderr)
+        self.assertFalse(self.sent.exists())
+        seen_line = next(line for line in refused.stderr.splitlines() if line.startswith("--seen lead-resumed:screen:"))
+        token = seen_line.removeprefix("--seen ")
+
+        accepted = self.run_tool(*common, "--seen", token, env=env)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertTrue(self.sent.exists())
+
+    def test_send_delivers_undelivered_backlog_comment_to_live_lane_and_marks_body(self) -> None:
+        self.inbox.write_text("")
+        line = ("返信 PROJ-123 件名 | 2026/12/21 09:30 山田太郎 "
+                "comment-987654「確認お願いします」 | 10分 | fix-proj-123 | 担当へ未送達")
+        self.body.write_text(f"定時の引き継ぎ\n{line}\n", encoding="utf-8")
+        send_log = self.root / "send-calls.jsonl"
+        fake_send = self.root / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        orca = self.root / "orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [{'path': '/w/app/fix-proj-123', 'worktreeId': 'wt-123', "
+            "'displayName': 'fix-proj-123', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-123', 'handle': 'term_123', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        first = self.run_tool("--since", "0", "--orca", str(orca))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1)
+        expected_url = "https://spindd.backlog.com/view/PROJ-123#comment-987654"
+        self.assertEqual(calls[0], [
+            "/w/app/fix-proj-123",
+            f"PROJ-123 に社外からコメントがありました。{expected_url} を確認してください。",
+        ])
+        sent_body = json.loads(self.given.read_text(encoding="utf-8"))["text"]
+        self.assertNotIn("担当へ未送達", sent_body)
+        self.assertRegex(sent_body, r"担当へ送達（\d{2}:\d{2}）")
+
+        second = self.run_tool("--since", "0", "--orca", str(orca))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_send_escalates_failed_or_tabless_backlog_comment_as_lead_ask(self) -> None:
+        line = ("返信 PROJ-456 確認 | 2026/12/21 09:45 顧客花子 "
+                "comment-112233「進捗いかがでしょうか」 | 15分 | fix-proj-456 | 担当へ未送達")
+        expected_url = "https://spindd.backlog.com/view/PROJ-456#comment-112233"
+        for mode, has_tab, expect_reopen in (("failed_send", True, False), ("no_tab", False, True)):
+            with self.subTest(mode=mode):
+                case_dir = self.root / mode
+                case_dir.mkdir()
+                self.inbox.write_text("")
+                self.body.write_text(f"定時の引き継ぎ\n{line}\n", encoding="utf-8")
+                notify_log = case_dir / "notify.jsonl"
+                notify_bin = case_dir / "triage-notify"
+                notify_bin.write_text(
+                    f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+                    "args = sys.argv[1:]\n"
+                    "if '--check-only' in args:\n"
+                    "    sys.exit(0)\n"
+                    "if '--appendix-file' in args:\n"
+                    "    at = args.index('--appendix-file')\n"
+                    "    del args[at:at + 2]\n"
+                    f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
+                    "    out.write(json.dumps(args, ensure_ascii=False) + '\\n')\n",
+                    encoding="utf-8",
+                )
+                notify_bin.chmod(0o755)
+                send_log = case_dir / "send.jsonl"
+                send_bin = case_dir / "send"
+                send_bin.write_text(
+                    f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+                    f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+                    "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+                    "print('FAILED: screen unavailable')\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                send_bin.chmod(0o755)
+                orca = case_dir / "orca"
+                agents = [{"agentType": "claude", "state": "done"}] if has_tab else []
+                terms = [{"worktreeId": "wt-456", "handle": "term_456", "connected": True,
+                          "agentIdentity": "claude"}] if has_tab else []
+                orca.write_text(
+                    f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+                    "if args[:2] == ['worktree', 'ps']:\n"
+                    f"    print(json.dumps({{'worktrees': [{{'path': '/w/app/fix-proj-456', 'worktreeId': 'wt-456', "
+                    f"'displayName': 'fix-proj-456', 'agents': {agents!r}}}]}}))\n"
+                    "elif args[:2] == ['terminal', 'list']:\n"
+                    f"    print(json.dumps({{'terminals': {terms!r}}}))\n"
+                    "else:\n"
+                    "    print(json.dumps({'automations': []}))\n",
+                    encoding="utf-8",
+                )
+                orca.chmod(0o755)
+
+                result = self.run_tool("--since", "0", "--orca", str(orca), "--notify", str(notify_bin),
+                                       "--handoffs-dir", str(case_dir / "handoffs"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if has_tab:
+                    self.assertTrue(send_log.exists())
+                else:
+                    self.assertFalse(send_log.exists())
+                notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
+                escalations = [args for args in notified if "--waits-on" in args and "指揮" in args]
+                self.assertEqual(len(escalations), 1, notified)
+                ask_args = escalations[0]
+                self.assertIn("--kind", ask_args)
+                self.assertEqual(ask_args[ask_args.index("--kind") + 1], "ask")
+                ask_text = ask_args[-1]
+                for token in ("PROJ-456", "2026/12/21 09:45", expected_url, "/w/app/fix-proj-456", str(send_bin)):
+                    self.assertIn(token, ask_text)
+                self.assertEqual("--reopen" in ask_text, expect_reopen)
+
+    def test_send_treats_limited_exit_3_as_delivered_without_resending(self) -> None:
+        self.inbox.write_text("")
+        line = ("返信 PROJ-789 確認 | 2026/12/21 10:00 顧客次郎 "
+                "comment-556677「確認をお願いします」 | 5分 | fix-proj-789 | 担当へ未送達")
+        self.body.write_text(f"定時の引き継ぎ\n{line}\n", encoding="utf-8")
+        notify_log = self.root / "limited-notify.jsonl"
+        notify_bin = self.root / "limited-notify"
+        notify_bin.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if '--check-only' in args:\n"
+            "    sys.exit(0)\n"
+            "if '--appendix-file' in args:\n"
+            "    at = args.index('--appendix-file')\n"
+            "    del args[at:at + 2]\n"
+            f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(args, ensure_ascii=False) + '\\n')\n",
+            encoding="utf-8",
+        )
+        notify_bin.chmod(0o755)
+        send_log = self.root / "limited-send.jsonl"
+        send_bin = self.root / "limited-send"
+        send_bin.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print(\"LIMITED: You've hit your weekly limit · resets 14:00; 利用上限により turn は停止中\")\n"
+            "sys.exit(3)\n",
+            encoding="utf-8",
+        )
+        send_bin.chmod(0o755)
+        orca = self.root / "limited-orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [{'path': '/w/app/fix-proj-789', 'worktreeId': 'wt-789', "
+            "'displayName': 'fix-proj-789', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-789', 'handle': 'term_789', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        first = self.run_tool("--since", "0", "--orca", str(orca), "--notify", str(notify_bin), "--send", str(send_bin))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), 1)
+        notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([args for args in notified if "--waits-on" in args], [], notified)
+        self.assertRegex(notified[0][-1], r"担当へ送達（\d{2}:\d{2}・利用上限で処理停止中）")
+
+        second = self.run_tool("--since", "0", "--orca", str(orca), "--notify", str(notify_bin), "--send", str(send_bin))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), 1)
+        notified_after = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
+        self.assertRegex(notified_after[-1][-1], r"担当へ送達（\d{2}:\d{2}・利用上限で処理停止中）")
+
+    def test_backlog_comment_ignores_foreign_issue_url_in_comment_body(self) -> None:
+        self.inbox.write_text("")
+        line = ("返信 PROJ-123 件名 | 2026/12/21 09:30 山田太郎 "
+                "comment-987654「関連 https://spindd.backlog.com/view/PROJ-456#comment-111 を確認」"
+                " | 10分 | fix-proj-123 | 担当へ未送達")
+        self.body.write_text(f"定時の引き継ぎ\n{line}\n", encoding="utf-8")
+        send_log = self.root / "foreign-url-send.jsonl"
+        fake_send = self.root / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        orca = self.root / "foreign-url-orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [{'path': '/w/app/fix-proj-123', 'worktreeId': 'wt-123', "
+            "'displayName': 'fix-proj-123', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-123', 'handle': 'term_123', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        result = self.run_tool("--since", "0", "--orca", str(orca))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1],
+                         "PROJ-123 に社外からコメントがありました。"
+                         "https://spindd.backlog.com/view/PROJ-123#comment-987654 を確認してください。")
+
+    def test_backlog_delivery_resolves_remote_tab_and_scopes_dedup_by_destination_and_handle(self) -> None:
+        self.inbox.write_text("")
+        send_log = self.root / "remote-dedup-send.jsonl"
+        fake_send = self.root / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        orca = self.root / "remote-dedup-orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "env = args[args.index('--environment') + 1] if '--environment' in args else None\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    if env == 'mac-b':\n"
+            "        print(json.dumps({'worktrees': [{'path': '/remote/app/fix-123', 'worktreeId': 'wt-r1', "
+            "'displayName': 'fix-123', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
+            "    else:\n"
+            "        print(json.dumps({'worktrees': ["
+            "{'path': '/w/repo-a/lane', 'worktreeId': 'wt-a', 'displayName': 'lane', "
+            "'agents': [{'agentType': 'claude', 'state': 'done'}]},"
+            "{'path': '/w/repo-b/lane', 'worktreeId': 'wt-b', 'displayName': 'lane', "
+            "'agents': [{'agentType': 'claude', 'state': 'done'}]}"
+            "]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    if env == 'mac-b':\n"
+            "        print(json.dumps({'terminals': [{'worktreeId': 'wt-r1', 'handle': 'term_r1', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "    else:\n"
+            "        print(json.dumps({'terminals': ["
+            "{'worktreeId': 'wt-a', 'handle': 'term_a', 'connected': True, 'agentIdentity': 'claude'},"
+            "{'worktreeId': 'wt-b', 'handle': 'term_b', 'connected': True, 'agentIdentity': 'claude'}"
+            "]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        # 1. Remote environment-qualified owner delivers via --environment mac-b.
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-200 件名 | 2026/12/21 09:30 山田太郎 comment-2001「確認」 | 5分 | mac-b::fix-123 | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        remote_res = self.run_tool("--since", "0", "--orca", str(orca))
+        self.assertEqual(remote_res.returncode, 0, remote_res.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls, [[
+            "/remote/app/fix-123",
+            "PROJ-200 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-200#comment-2001 を確認してください。",
+            "--environment", "mac-b",
+        ]])
+
+        # 2. Board event with handle term_a suppresses /w/repo-a/lane, NOT /w/repo-b/lane (same basename).
+        self.board.write_text(json.dumps({
+            "type": "send", "source": "send", "to": "term_a", "ts": "2026-12-21T09:35:00+09:00",
+            "text": "PROJ-201 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-201#comment-2002 を確認してください。",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-201 件名 | 2026/12/21 09:30 山田太郎 comment-2002「確認」 | 5分 | repo-a/lane | 担当へ未送達\n"
+            "返信 PROJ-201 件名 | 2026/12/21 09:30 山田太郎 comment-2002「確認」 | 5分 | repo-b/lane | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        dedup_res = self.run_tool("--since", "0", "--orca", str(orca))
+        self.assertEqual(dedup_res.returncode, 0, dedup_res.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(calls[1][0], "/w/repo-b/lane")
+
+    def test_escalation_failure_still_saves_handoff_and_notifies_remaining_issues(self) -> None:
+        self.inbox.write_text("")
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-301 一件目 | 2026/12/21 09:30 山田太郎 comment-3001「確認1」 | 5分 | lane-one | 担当へ未送達\n"
+            "返信 PROJ-302 二件目 | 2026/12/21 09:31 山田太郎 comment-3002「確認2」 | 4分 | lane-two | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        notify_log = self.root / "partial-notify.jsonl"
+        notify_bin = self.root / "partial-notify"
+        notify_bin.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if '--check-only' in args:\n"
+            "    sys.exit(0)\n"
+            "if '--appendix-file' in args:\n"
+            "    at = args.index('--appendix-file')\n"
+            "    del args[at:at + 2]\n"
+            "if '--waits-on' in args and 'PROJ-301' in args[-1]:\n"
+            "    print('transient notify error', file=sys.stderr)\n"
+            "    sys.exit(1)\n"
+            f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(args, ensure_ascii=False) + '\\n')\n",
+            encoding="utf-8",
+        )
+        notify_bin.chmod(0o755)
+        orca = self.root / "partial-orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json\nprint(json.dumps({{'worktrees': [], 'terminals': [], 'automations': []}}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        result = self.run_tool("--since", "0", "--orca", str(orca), "--notify", str(notify_bin))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("NEXT_OFFSET=", result.stdout)
+        self.assertTrue(list(self.handoffs.glob("*.json")))
+        notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
+        escalations = [args[-1] for args in notified if "--waits-on" in args]
+        self.assertEqual(len(escalations), 1)
+        self.assertIn("PROJ-302", escalations[0])
+        self.assertIn("PROJ-301", result.stderr)
+
+    def test_backlog_parser_handles_summary_comment_nested_brackets_and_reopened_tab(self) -> None:
+        self.inbox.write_text("")
+        self.board.write_text("\n".join([
+            json.dumps({"type": "start", "to": "term_closed", "worktree": "/w/app/lane-a", "repo": "app",
+                        "ts": "2026-12-21T09:00:00+09:00"}),
+            json.dumps({"type": "send", "source": "send", "to": "term_closed", "ts": "2026-12-21T09:35:00+09:00",
+                        "text": "PROJ-502 に社外からコメントがありました。"
+                                "https://spindd.backlog.com/view/PROJ-502#comment-555555 を確認してください。"}),
+        ]) + "\n", encoding="utf-8")
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-501 fix comment-111111 | 2026/12/21 09:30 山田太郎 "
+            "comment-987654「「引用」 | lane-b」 | 10分 | lane-a | 担当へ未送達\n"
+            "返信 PROJ-502 再開確認 | 2026/12/21 09:32 山田太郎 "
+            "comment-555555「確認」 | 8分 | lane-a | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        send_log = self.root / "r2-send.jsonl"
+        fake_send = self.root / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        orca = self.root / "r2-orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [{'path': '/w/app/lane-a', 'worktreeId': 'wt-a', "
+            "'displayName': 'lane-a', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-a', 'handle': 'term_reopened', "
+            "'connected': True, 'agentIdentity': 'claude'}]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        result = self.run_tool("--since", "0", "--orca", str(orca))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0], [
+            "/w/app/lane-a",
+            "PROJ-501 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-501#comment-987654 を確認してください。",
+        ])
+
+    def test_ambiguous_bare_owner_escalates_and_comment_id_prefix_does_not_suppress(self) -> None:
+        self.inbox.write_text(json.dumps({
+            "id": "ask-open-1", "ts": "2026-12-21T09:33:00+09:00", "kind": "ask", "waits_on": "指揮",
+            "text": "PROJ-602 の社外コメント https://spindd.backlog.com/view/PROJ-602#comment-1234",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.board.write_text(json.dumps({
+            "type": "send", "source": "send", "to": "term_lane", "ts": "2026-12-21T09:34:00+09:00",
+            "text": "PROJ-603 に社外からコメントがありました。"
+                    "https://spindd.backlog.com/view/PROJ-603#comment-1234 を確認してください。",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-601 同名作業場 | 2026/12/21 09:30 山田太郎 comment-6001「確認」 | 5分 | lane | 担当へ未送達\n"
+            "返信 PROJ-602 桁違い通知 | 2026/12/21 09:31 山田太郎 comment-123「確認」 | 4分 | no-tab | 担当へ未送達\n"
+            "返信 PROJ-603 桁違い送達 | 2026/12/21 09:32 山田太郎 comment-123「確認」 | 3分 | unique-lane | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        send_log = self.root / "ambig-send.jsonl"
+        fake_send = self.root / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        notify_log = self.root / "ambig-notify.jsonl"
+        notify_bin = self.root / "ambig-notify"
+        notify_bin.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if '--check-only' in args:\n"
+            "    sys.exit(0)\n"
+            "if '--appendix-file' in args:\n"
+            "    at = args.index('--appendix-file')\n"
+            "    del args[at:at + 2]\n"
+            f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(args, ensure_ascii=False) + '\\n')\n",
+            encoding="utf-8",
+        )
+        notify_bin.chmod(0o755)
+        orca = self.root / "ambig-orca"
+        orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [\n"
+            "        {'path': '/w/repo-a/lane', 'worktreeId': 'wt-a', 'displayName': 'lane', 'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
+            "        {'path': '/w/repo-b/lane', 'worktreeId': 'wt-b', 'displayName': 'lane', 'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
+            "        {'path': '/w/repo-a/unique-lane', 'worktreeId': 'wt-u', 'displayName': 'unique-lane', 'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
+            "    ]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [\n"
+            "        {'worktreeId': 'wt-a', 'handle': 'term_a', 'connected': True, 'agentIdentity': 'claude'},\n"
+            "        {'worktreeId': 'wt-b', 'handle': 'term_b', 'connected': True, 'agentIdentity': 'claude'},\n"
+            "        {'worktreeId': 'wt-u', 'handle': 'term_lane', 'connected': True, 'agentIdentity': 'claude'},\n"
+            "    ]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        orca.chmod(0o755)
+
+        result = self.run_tool("--since", "0", "--orca", str(orca), "--notify", str(notify_bin))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls, [[
+            "/w/repo-a/unique-lane",
+            "PROJ-603 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-603#comment-123 を確認してください。",
+        ]])
+        notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
+        asks = [args[-1] for args in notified if "--waits-on" in args]
+        self.assertEqual(len(asks), 2, asks)
+        proj601 = next(text for text in asks if "PROJ-601" in text)
+        self.assertIn("/w/repo-a/lane", proj601)
+        self.assertIn("/w/repo-b/lane", proj601)
+        self.assertIn("環境: ローカル", proj601)
+        self.assertNotIn("--reopen", proj601)
+        self.assertNotIn("send lane", proj601)
+        self.assertNotIn("実行コマンド:", proj601)
+        proj602 = next(text for text in asks if "PROJ-602" in text)
+        self.assertIn("#comment-123", proj602)
+
+        # Ambiguous owner across local + remote environments in scan.json lists each environment and omits bare command.
+        read_dir = self.root / "read-ambig"
+        read_dir.mkdir()
+        (read_dir / "scan.json").write_text(json.dumps([
+            {"path": "/local/app/lane", "displayName": "lane", "worktreeId": "wt-loc"},
+            {"path": "/remote/app/lane", "displayName": "lane", "worktreeId": "wt-rem", "environment": "mac-b"},
+        ], ensure_ascii=False), encoding="utf-8")
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-604 環境跨ぎ同名 | 2026/12/21 09:35 山田太郎 comment-6004「確認」 | 2分 | lane | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        res_scan = self.run_tool("--since", "0", "--read-dir", str(read_dir), "--orca", str(orca), "--notify", str(notify_bin))
+        self.assertEqual(res_scan.returncode, 0, res_scan.stderr)
+        notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
+        proj604 = next(args[-1] for args in notified if "--waits-on" in args and "PROJ-604" in args[-1])
+        self.assertIn("環境: ローカル / 作業場: /local/app/lane", proj604)
+        self.assertIn("環境: mac-b / 作業場: /remote/app/lane", proj604)
+        self.assertNotIn("send lane", proj604)
+        self.assertNotIn("実行コマンド:", proj604)
+
+        # Duplicate Orca rows for the same checkout path consolidate into one destination and preserve tab info.
+        dup_orca = self.root / "dup-orca"
+        dup_orca.write_text(
+            f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['worktree', 'ps']:\n"
+            "    print(json.dumps({'worktrees': [\n"
+            "        {'path': '/w/app/dup-lane', 'worktreeId': 'wt-d1', 'displayName': 'dup-lane', 'agents': []},\n"
+            "        {'path': '/w/app/dup-lane', 'worktreeId': 'wt-d2', 'displayName': 'dup-lane', "
+            "'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
+            "    ]}))\n"
+            "elif args[:2] == ['terminal', 'list']:\n"
+            "    print(json.dumps({'terminals': [\n"
+            "        {'worktreeId': 'wt-d2', 'handle': 'term_dup', 'connected': True, 'agentIdentity': 'claude'},\n"
+            "    ]}))\n"
+            "else:\n"
+            "    print(json.dumps({'automations': []}))\n",
+            encoding="utf-8",
+        )
+        dup_orca.chmod(0o755)
+        self.body.write_text(
+            "定時の引き継ぎ\n"
+            "返信 PROJ-605 重複登録 | 2026/12/21 09:36 山田太郎 comment-6005「確認」 | 1分 | /w/app/dup-lane | 担当へ未送達\n",
+            encoding="utf-8",
+        )
+        res_dup = self.run_tool("--since", "0", "--orca", str(dup_orca), "--notify", str(notify_bin))
+        self.assertEqual(res_dup.returncode, 0, res_dup.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[-1], [
+            "/w/app/dup-lane",
+            "PROJ-605 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-605#comment-6005 を確認してください。",
+        ])
 
 
 if __name__ == "__main__":

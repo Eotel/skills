@@ -30,7 +30,8 @@ Signals:
   wait_resolved        the saved verdict waits on an outside state that now holds: a date that has come, another Mac
                        the scan reaches, a forge `git ls-remote` reaches, or a new external comment on a Backlog
                        issue the lane wrote to
-  api_error_turn       the lane ended in an API error other than a usage limit or has a Codex interruption,
+  api_error_turn       the lane hit an Antigravity quota, another API error excluding other agents' usage limits,
+                       or a Codex interruption,
                        fifteen minutes or more ago
   work_report_missing  a local Codex terminal finished a turn with tracked edits or a commit from that turn,
                        and a completion report or an explicitly requested PR is missing without a documented wait
@@ -370,12 +371,31 @@ def watcher_signals(row: Mapping, act: Activity, records: Records, now: datetime
     return found
 
 
+def ask_keys(ask: Report, records: Records) -> list[str]:
+    return ([ask.id] if ask.id in records.answers_by_ask
+            else [f"{ask.id}:{number}" for number in range(1, ask.questions + 1)])
+
+
 def covering_answers(ask: Report, records: Records) -> list[Answer]:
     """The answers that settle the ask: its own, or one for every structured question (inbox_read.open_asks's rule)."""
-    keys = ([ask.id] if ask.id in records.answers_by_ask
-            else [f"{ask.id}:{number}" for number in range(1, ask.questions + 1)])
+    keys = ask_keys(ask, records)
     return ([answer for key in keys for answer in records.answers_by_ask[key]]
             if keys and all(key in records.answers_by_ask for key in keys) else [])
+
+
+def ask_answer_note(ask: Report, records: Records) -> str:
+    keys = ask_keys(ask, records)
+    parts = [records.answers_by_ask[key] for key in keys if key in records.answers_by_ask]
+    withdrawn = sum(any(answer.how == WITHDRAWN for answer in history) for history in parts)
+    if withdrawn and withdrawn == len(keys):
+        return "取り下げ済み"
+    if withdrawn:
+        pending = f"・未回答{len(keys) - len(parts)}件" if len(parts) < len(keys) else ""
+        return f"回答{len(parts) - withdrawn}件・取り下げ{withdrawn}件{pending}"
+    if not parts or len(parts) < len(keys):
+        return "未回答"
+    latest = max((answer for history in parts for answer in history), key=lambda answer: answer.at)
+    return f"回答済み {short(latest.at)} {latest.how} {' '.join(latest.note.split())[:40]}".strip()
 
 
 def answer_signals(row: Mapping, act: Activity, records: Records, now: datetime) -> list[Signal]:
@@ -623,12 +643,18 @@ def error_signals(row: Mapping, act: Activity, records: Records, now: datetime) 
     if interruptions and stop and stop.get("kind") == "interrupted":
         stop = scan.api_stop_reason(dict(row))
     stops = [*([stop] if stop else []), *interruptions]
-    return [signal for item in stops if item.get("kind") in STOP_KINDS
+    return [signal for item in stops if item.get("kind") in STOP_KINDS or agy_limited(item)
             for signal in stop_signals(row, item, act, records, now)]
+
+
+def agy_limited(stop: Mapping) -> bool:
+    return stop.get("kind") == "usage_limit" and stop.get("agent") == "antigravity"
 
 
 def stop_signals(row: Mapping, stop: Mapping, act: Activity, records: Records, now: datetime) -> list[Signal]:
     interrupted = stop["kind"] == "interrupted"
+    if agy_limited(stop) and (at := parse(stop.get("stopped_at"))):
+        act = Activity(at, "agent_state")
     if interrupted:
         at = parse(stop.get("stopped_at"))
         if (not at or scan.codex_moved_since(row, at, stop.get("rollout"))
@@ -637,6 +663,9 @@ def stop_signals(row: Mapping, stop: Mapping, act: Activity, records: Records, n
         act = Activity(at, stop.get("stopped_by", "agent_state"))
     if act.at is None or now - act.at < GRACE:
         return []
+    if agy_limited(stop):
+        return [base_signal(row, act, records, "api_error_turn", f"antigravity:{stop.get('tab')}@{iso(act.at)}",
+                            f"{short(act.at)} に Antigravity が利用上限で停止しました。{stop['error'][:100]}")]
     then = (f"。{PERSON_STEPS[stop['kind']]}" if stop["kind"] in PERSON_STEPS
             else recovery(row, records, now, STEPS[stop["kind"]]))
     cause = "中断" if interrupted else f"API エラー（{stop['kind']}）"
@@ -682,16 +711,22 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
     local = socket.gethostname().casefold().removesuffix(".local")
     tabs = handles(row)
     done = []
+    last_ask = None
     for report in lane_reports(row, records):
-        if (report.at < started.replace(microsecond=0) or report.repo.rsplit("/", 1)[-1].casefold() != repo
+        if (report.repo.rsplit("/", 1)[-1].casefold() != repo
                 or (report.host and report.host.casefold().removesuffix(".local") != local and report.handle not in tabs)):
+            continue
+        if report.kind == "ask" and report.id and (last_ask is None or report.at >= last_ask.at):
+            last_ask = report
+        if report.at < started.replace(microsecond=0):
             continue
         if report.kind == "ask" and report.questions and not covering_answers(report, records):
             return []
         if report.kind == "done":
             done.append(report)
 
-    pr = (row.get("pr") or row.get("linked_pr") or {}).get("url")
+    recorded_pr = row.get("pr") or row.get("linked_pr") or {}
+    pr = recorded_pr.get("url")
     request = latest.get("last_user") or ""
     if done and (pr or not PR_REQUEST.search(request) or PR_EXCLUDED.search(request)):
         return []
@@ -707,11 +742,20 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
         return []
     problem = ("完了報告はありますが、依頼された PR を確認できません" if done else
                "この作業に対応する完了報告・確認待ちの記録がありません")
-    pr_note = f"。記録済みの PR {pr}" if pr else ""
+    notes = []
+    if pr:
+        state = recorded_pr.get("state")
+        if merged := parse(recorded_pr.get("merged_at")):
+            state = f"{state or 'MERGED'} {short(merged)}"
+        notes.append(f"記録済みの PR {pr}" + (f"（{state}）" if state else ""))
+    if last_ask:
+        notes.append(f"最後の ask {last_ask.id[:8]} {short(last_ask.at)}（{ask_answer_note(last_ask, records)}）")
+    notes.append("エージェントのタブあり" if any(tab.get("agent") for tab in row.get("terminals") or [])
+                 else "エージェントのタブなし")
     return [base_signal(
         row, Activity(ended, "rollout"), records, "work_report_missing", str(turn["turn_id"]),
         f"Codex が {short(ended)} に通常終了し、作業差分または当該ターンのコミットがあります。"
-        + problem + pr_note
+        + problem + "。" + "。".join(notes)
         + recovery(row, records, now, "元の担当が差分と PR の要否を照合し、進められる作業を続行する。"
                    "完了時は依頼された成果物と検証結果を報告し、人の判断が必要なら根拠と選択肢を示す"),
     )]
@@ -719,6 +763,8 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
 
 def idle_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: Records,
                  now: datetime) -> list[Signal]:
+    if agy_limited(row.get("stop") or {}):
+        return []
     reports = lane_reports(row, records)
     if not reports or act.at is None or now - act.at < IDLE_AFTER:
         return []
@@ -1064,9 +1110,19 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
 
     interrupted_tabs = [{"handle": stop["tab"], "_environment": row.get("environment")}
                         for row in rows for stop in interruptions(row) if stop.get("tab")]
-    screens = scan.read_screens(os.environ.get("ORCA_CLI_COMMAND", "orca"), interrupted_tabs)
+    quota_tabs = [{"handle": tab, "_environment": row.get("environment")}
+                  for row in rows for _, agent, tab, _ in row.get("pane_errors", ()) if agent == "antigravity"]
+    screens = scan.read_screens(os.environ.get("ORCA_CLI_COMMAND", "orca"), interrupted_tabs + quota_tabs)
     fresh = []
     for row in rows:
+        if row.get("pane_errors"):
+            errors = [item for item in row["pane_errors"] if item[1] != "antigravity" or (
+                (frame := scan.rendered(screens.get((row.get("environment"), item[2])))) is None
+                or scan.agy_limit_notice(scan.unwrapped_screen_lines(frame)) == item[0])]
+            if errors != row["pane_errors"]:
+                row = row.copy()
+                row["pane_errors"] = errors
+                row["stop"] = scan.stop_reason(row)
         surviving = []
         for stop in interruptions(row):
             screen = scan.rendered(screens.get((row.get("environment"), stop.get("tab"))))

@@ -14,7 +14,7 @@ safety checks.
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -33,6 +33,7 @@ import tempfile
 import time
 from typing import TextIO
 
+import customer_reply_queue
 import hourly_runtime
 import hourly_state
 import inbox_read
@@ -43,9 +44,18 @@ from bash_timeout import LOAD_LIMIT
 from rm_check import TOPIC_FIXER_JSON, legacy_topic_worktree, topic_check_outputs, topic_fixer_record
 
 RECORD_KEYS = ("name", "command", "exit_code", "stdout", "stderr", "result", "error", "retry", "compared_to", "changes",
-               "read_at", "next_offset", "gh_warning")
+               "read_at", "next_offset", "gh_warning", "started_at", "finished_at", "elapsed_seconds")
 DEFAULT_READS = Path("~/.cache/orca-session-triage/reads")
+SAVED_RESULTS = {
+    "stale-asks": "list / id・state・since・question",
+    "pending": "dict / 区分ごとの id・state・since・question",
+    "asana99-status": "list / url・github.state・task",
+    "customer-reply-candidates": "dict / keys・rows・queue・summary",
+    "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
+    "cleanup-ask": "dict / indefinite_retain・unanswered_removal・kept_worktrees",
+}
 LOAD_TIMEOUT_FACTOR = 2.5
+CLOSE_FINISHED_WATCHDOG = 1800
 SUMMARY_BYTES = 20_000
 PREVIEW_ROWS = 10
 PREVIEW_WIDTH = 200
@@ -62,8 +72,16 @@ BACKLOG_READ_FAILURE = re.compile(r"backlog API.{0,30}(?:fail|失敗|取得で�
 ISSUE_LINK = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
 GH_READS = {"scan", "backlog-watch", "asana99-status", "topic-check", "requests-needing-owner", "pr-followups",
             "close-finished", "rm-check-batch"}
-REPLY_ROW = re.compile(r"^(?:返信|担当確認) ([A-Z][A-Z0-9_]*-\d+)\b")
+REPLY_ROW = re.compile(r"^(返信|担当確認) ([A-Z][A-Z0-9_]*-\d+)\b")
+BACKLOG_KEY = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
 CURRENT_DEADLINE = re.compile(r"^期限(?:超過|は今日|間近) (\d{4}-\d{2}-\d{2})\b")
+CANDIDATE_KINDS = ("返信", "期限", "担当確認", "担当なし")
+ANSWER_SEGMENT = re.compile(r" \| 答え (\d{4}/\d{2}/\d{2} \d{2}:\d{2} .*)$")
+REPLY_COMMENT_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2}) .*?(comment-\d+)「.*」 \| ((?:\d+時間)?\d+分)(?: \| (.*))?$")
+TIME_ELAPSED_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2})(?: [^|]*)? \| ((?:\d+時間)?\d+分)(?: \| (.*))?$")
+STATUS_OWNER_SEGMENT = re.compile(r" \| ([^|]+で自分が担当)(?: \| (.*))?$")
+NON_OWNER_PARTS = ("報告 ", "PR ", "issue ", "答え ", "担当へ未送達", "話題を取れなかった")
+CUSTOMER_ANSWER_LIMIT = 60
 
 
 @dataclass(frozen=True)
@@ -91,6 +109,8 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
     stdout, stderr = directory / (stem + ".stdout"), directory / (stem + ".stderr")
     result = {**dict.fromkeys(RECORD_KEYS), "name": task.name, "command": task.command, "exit_code": 0,
               "stdout": str(stdout), "stderr": str(stderr)}
+    started = time.monotonic()
+    result["started_at"] = time.time()
     with stdout.open("w", encoding="utf-8") as output, stderr.open("w", encoding="utf-8") as errors:
         try:
             env = {**os.environ, "TOPIC_CHECK_FIXER_JSON": "1"} if task.name == "topic-check" else None
@@ -102,7 +122,6 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
         except OSError as error:
             result.update(exit_code=127, error=str(error))
             errors.write(str(error) + "\n")
-    result["read_at"] = time.time()
     if result["exit_code"] == 0 and task.json_result:
         try:
             source = task.result_file or stdout
@@ -114,6 +133,8 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
             result.update(exit_code=1, error=f"JSON result: {error}")
             with stderr.open("a", encoding="utf-8") as errors:
                 errors.write(str(result["error"]) + "\n")
+    result["read_at"] = result["finished_at"] = time.time()
+    result["elapsed_seconds"] = round(time.monotonic() - started, 3)
     return result
 
 
@@ -144,7 +165,9 @@ def retry_read(task: ReadTask, directory: Path, timeout: float, first: dict, rea
     result = read_task(task, directory, timeout, retry=True)
     result["retry"] = {"timeout": timeout, "reason": reason, "exit_code": result["exit_code"],
                        "first_exit_code": first["exit_code"], "first_stdout": first["stdout"],
-                       "first_stderr": first["stderr"], "first_error": first["error"]}
+                       "first_stderr": first["stderr"], "first_error": first["error"],
+                       "first_started_at": first["started_at"], "first_finished_at": first["finished_at"],
+                       "first_elapsed_seconds": first["elapsed_seconds"]}
     return result
 
 
@@ -238,6 +261,48 @@ def comparison_data(path: Path, name: str) -> dict[str, dict | str]:
     if name == "tracker-gaps":
         return {row["key"]: row for row in rows}
     return {str(row.get("url") or row.get("task")): row for row in rows}
+
+
+def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | None, str]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if name == "customer-reply-candidates":
+        if isinstance(data.get("rows"), list):
+            for row in data["rows"]:
+                kind = str(row.get("kind") or "candidate")
+                yield row["key"], candidate_base_kind(kind), kind, "-", str(row.get("request") or row["key"])
+        else:
+            for key in data["keys"]:
+                yield key, "keys", "candidate", "-", key
+    elif name == "asana99-status":
+        for item in data:
+            github = item.get("github") or {}
+            stamp = github.get("merged_at") or github.get("closed_at") or github.get("approved_at") or github.get("commented_at")
+            yield item.get("url") or item["task"], name, github.get("state") or "-", stamp, item["task"]
+    elif name == "cleanup-ask":
+        for section, items in data.items():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                key = str(item.get("identity") or item.get("path") or item.get("name") or "-")
+                stamp = str(item.get("decided_at") or "")
+                detail = str(item.get("answer") or item.get("reason") or item.get("keys") or "")
+                text = " | ".join(part for part in (str(item.get("name") or ""), str(item.get("path") or ""), detail) if part)
+                yield key, section, section, stamp, text or "-"
+    else:
+        sections = {"stale-asks": data} if name == "stale-asks" else data
+        for section, rows in sections.items():
+            for item in rows:
+                stamp = next((item[k] for k in ("since", "asked_at", "opened_at", "started_at", "promised_at",
+                                                "left_at", "sent_at") if item.get(k)), "")
+                text = next((item[k] for k in ("question", "original", "task", "text", "final_message", "symptom")
+                             if item.get(k)), (item.get("info") or {}).get("text") or "-")
+                key = item.get("tool_use_id") or hourly_state.stale_id(item)
+                yield key, section, item.get("state") or section, stamp, text
+
+
+def saved_commands(directory: Path, *, available_only: bool = True) -> str:
+    return "\n".join(f"{shape} | " + shlex.join([str(Path(__file__).resolve()), "show", name, "--dir", str(directory)])
+                     for name, shape in SAVED_RESULTS.items() if not available_only or (directory / f"{name}.json").is_file())
 
 
 def has_partial_asana_output(directory: Path, record: dict) -> bool:
@@ -339,24 +404,148 @@ def print_preview(name: str, lines: list[str], path: Path, emit: Callable[[str],
         emit(line)
 
 
+def candidate_base_kind(kind: str) -> str:
+    return kind.split("（", 1)[0]
+
+
+def truncate_text(text: str, limit: int) -> str:
+    compact = " ".join(text.split())
+    return compact if len(compact) <= limit else compact[:limit - 1] + "…"
+
+
+def first_owner(tail: str | None) -> str:
+    if not tail:
+        return "-"
+    candidate = tail.split(" | ", 1)[0].strip()
+    return candidate if candidate and not candidate.startswith(NON_OWNER_PARTS) else "-"
+
+
+def backlog_reply_row(kind: str, key: str, line: str) -> dict[str, str]:
+    body = line.removesuffix(" | 担当へ未送達")
+    when = ""
+    comment_id = ""
+    elapsed = ""
+    status_note = ""
+    tail = ""
+    if match := REPLY_COMMENT_SEGMENT.search(body):
+        when, comment_id, elapsed, tail = match[1], match[2], match[3], match[4] or ""
+    elif match := TIME_ELAPSED_SEGMENT.search(body):
+        when, elapsed, tail = match[1], match[2], match[3] or ""
+    elif status_match := STATUS_OWNER_SEGMENT.search(body):
+        status_note, tail = status_match[1], status_match[2] or ""
+    answer = "-"
+    if answer_match := ANSWER_SEGMENT.search(tail):
+        answer = truncate_text(answer_match[1], CUSTOMER_ANSWER_LIMIT) or "-"
+        tail = tail[:answer_match.start()]
+    elif tail.startswith("答え "):
+        answer = truncate_text(tail.removeprefix("答え "), CUSTOMER_ANSWER_LIMIT) or "-"
+        tail = ""
+    owner = first_owner(tail)
+    if when and elapsed:
+        request = f"{when}（{elapsed}）"
+    elif when:
+        request = when
+    elif status_note:
+        request = status_note
+    else:
+        request = "-"
+    parsed_at, request_precision = customer_reply_queue.parse_request_at_with_precision(when)
+    request_at = parsed_at.isoformat() if parsed_at is not None else ""
+    request_id = comment_id or (f"at:{request_at}" if request_at else "")
+    return {
+        "key": key,
+        "kind": kind,
+        "request": request,
+        "request_id": request_id,
+        "request_at": request_at,
+        "request_at_precision": request_precision,
+        "owner": owner,
+        "answer": answer,
+    }
+
+
+def is_unowned_open_backlog_gap(row: object) -> bool:
+    if not isinstance(row, dict):
+        return False
+    if (row.get("kind") != "backlog" or row.get("mine") != 1 or row.get("need") != "対応"
+            or row.get("ignored") or row.get("closed_at") or not isinstance(row.get("key"), str)):
+        return False
+    state = str(row.get("state") or "")
+    status = str(row.get("status") or "")
+    unstarted = state.split("・", 1)[0] in ("未着手", "未対応") or status == "未対応"
+    return unstarted and "書いた workspace なし" in state
+
+
 def report_customer_replies(reads: dict[str, dict], directory: Path, now: datetime,
-                            emit: Callable[[str], None]) -> None:
-    keys: set[str] = set()
+                            emit: Callable[[str], None], *,
+                            previous_queue: dict | None = None,
+                            decisions_log: Path | None = None,
+                            run_started: datetime | None = None) -> None:
+    rows: dict[str, dict[str, str]] = {}
     backlog, tracker = reads["backlog-watch"], reads["tracker-gaps"]
-    if backlog["exit_code"] == 0:
-        keys.update(match[1] for line in Path(backlog["stdout"]).read_text(encoding="utf-8").splitlines()
-                    if (match := REPLY_ROW.match(line)))
+    backlog_ok = backlog["exit_code"] == 0
+    if backlog_ok:
+        for line in Path(backlog["stdout"]).read_text(encoding="utf-8").splitlines():
+            if (match := REPLY_ROW.match(line)) and match[2] not in rows:
+                rows[match[2]] = backlog_reply_row(match[1], match[2], line)
     if tracker["exit_code"] == 0:
         document = json.loads(Path(tracker["result"]).read_text(encoding="utf-8"))
+        gaps = document.get("gaps", []) if isinstance(document, dict) else []
+        gap_owners = {row["key"]: str(row["workspace"]) for row in gaps
+                      if isinstance(row, dict) and isinstance(row.get("key"), str) and row.get("workspace")}
         today = now.astimezone(lead_decisions.JST).date()
-        keys.update(row["key"] for row in document.get("backlog_deadlines", [])
-                    if any((match := CURRENT_DEADLINE.match(alert)) and date.fromisoformat(match[1]) <= today
-                           for alert in row["alerts"]))
+        for row in document.get("backlog_deadlines", []) if isinstance(document, dict) else []:
+            due_alerts = [alert for alert in row.get("alerts") or []
+                          if (match := CURRENT_DEADLINE.match(alert)) and date.fromisoformat(match[1]) <= today]
+            if due_alerts and isinstance(key := row.get("key"), str) and key not in rows:
+                owner = str(row.get("workspace") or gap_owners.get(key) or "-")
+                rows[key] = {"key": key, "kind": "期限", "request": " / ".join(due_alerts),
+                             "owner": owner, "answer": "-"}
+        for row in gaps:
+            if not is_unowned_open_backlog_gap(row):
+                continue
+            key = row["key"].removeprefix("backlog:")
+            if not BACKLOG_KEY.fullmatch(key) or key in rows:
+                continue
+            since = scan_sessions.parse_time(row.get("since"))
+            if since is not None:
+                hours = max(0, int((now - since).total_seconds() // 3600))
+                kind = f"担当なし（起票から {hours} 時間）"
+                request = f"起票 {since.astimezone(lead_decisions.JST).strftime('%Y/%m/%d %H:%M')}（{hours}時間）"
+            else:
+                kind = "担当なし"
+                request = truncate_text(str(row.get("title") or ""), CUSTOMER_ANSWER_LIMIT) or "-"
+            rows[key] = {"key": key, "kind": kind, "request": request,
+                         "owner": "担当なし", "answer": "-"}
+    ordered = sorted(rows.values(), key=lambda item: (CANDIDATE_KINDS.index(candidate_base_kind(item["kind"])), item["key"]))
     destination = directory / "customer-reply-candidates.json"
-    json_output.emit({"pane": os.environ.get("ORCA_PANE_KEY"), "keys": sorted(keys)}, destination)
-    emit(f"顧客への未返信の候補 {len(keys)} 件 | {destination}")
-    for key in sorted(keys):
-        emit(f"  {key}")
+    decisions = customer_reply_queue.load_decisions(decisions_log)
+    queue_document = customer_reply_queue.build_document(
+        pane=os.environ.get("ORCA_PANE_KEY"),
+        rows=ordered,
+        now=now,
+        run_dir=directory.name,
+        previous=previous_queue,
+        decisions=decisions,
+        run_started=run_started,
+        backlog_ok=backlog_ok,
+    )
+    json_output.emit(queue_document, destination)
+    evaluation = customer_reply_queue.evaluate_document(queue_document, decisions=decisions)
+    counts = {kind: sum(1 for item in ordered if candidate_base_kind(item["kind"]) == kind) for kind in CANDIDATE_KINDS}
+    breakdown = "・".join(f"{kind} {counts[kind]}" for kind in CANDIDATE_KINDS)
+    queue_status = (
+        f"顧客依頼キュー 未処理 {len(evaluation.pending)} 件"
+        f"（処理済み {len(evaluation.processed)}・除外 {len(evaluation.excluded)}）"
+        if evaluation.backlog_ok
+        else "顧客依頼キュー 未確認（backlog-watch 失敗）"
+    )
+    emit(f"最終報告の『顧客への未返信』に書く課題キー 全 {len(ordered)} 件（{breakdown}）。"
+         f"担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する"
+         f" | {queue_status}"
+         f" | {destination}")
+    for item in ordered:
+        emit(f"  {item['key']} | {item['kind']} | {item['request']} | {item['owner']} | {item['answer']}")
 
 
 def print_topic_drift(outputs: dict[Path, list[str]], emit: Callable[[str], None]) -> None:
@@ -465,9 +654,21 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
             emit(line)
     if name == "close-finished" and result.get("stdout"):
         lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
-        closed = [line for line in lines if line.endswith(": CLOSED")]
-        emit(f"{name}: finished の作業場のタブ 閉じた {len(closed)} | 残した {len(lines) - len(closed)}")
-        print_preview(name, [*closed, *(line for line in lines if line not in closed)], Path(result["stdout"]), emit)
+        worktrees = [line for line in lines if ": WORKTREE " in line]
+        progress = [line for line in lines if line.startswith("close-finished: ")]
+        tabs = [line for line in lines if line not in progress and ": WORKTREE " not in line]
+        closed = [line for line in tabs if line.endswith(": CLOSED")]
+        removed = [line for line in worktrees if ": WORKTREE REMOVED " in line]
+        kept = sum(": WORKTREE KEPT -> " in line for line in worktrees)
+        unconfirmed = sum(": WORKTREE UNCONFIRMED -> " in line for line in worktrees)
+        emit(f"{name}: 個別に確認したタブ 閉じた {len(closed)} | 残した {len(tabs) - len(closed)}")
+        if worktrees:
+            emit(f"{name}: 作業場 削除 {len(removed)} | 保持 {kept} | 削除未確認 {unconfirmed}")
+        for line in progress:
+            emit(line)
+        done = {*closed, *removed}
+        print_preview(name, [*closed, *removed, *(line for line in [*tabs, *worktrees] if line not in done)],
+                      Path(result["stdout"]), emit)
     if result["exit_code"] != 0 or name not in ("open-asks", "stale-asks", "pr-followups"):
         return
     path = Path(result["result"])
@@ -543,6 +744,8 @@ def print_completion(result: dict, emit: Callable[[str], None] = print, gh_warni
     if warning := result.get("gh_warning"):
         details.append(warning)
     outcome = f"exit {result['exit_code']}" if result["exit_code"] is not None else "skip"
+    if result.get("elapsed_seconds") is not None:
+        details.append(f"{result['elapsed_seconds']:g}s")
     emit(" | ".join([f"{result['name']}: {outcome}", *details]))
 
 
@@ -608,6 +811,211 @@ def github_user(directory: Path, timeout: float, emit: Callable[[str], None]) ->
     return result, warning
 
 
+TRANSIENT_KEPT_REASONS = (
+    "直近に端末出力がある",
+    "直近のアクティビティ",
+    "実行中のタブがある",
+    "作業中・待機中・未解決の入力がある",
+    "片付けの時間上限に達した",
+    scan_sessions.RUN_LOOKUP_FAILED,
+    *scan_sessions.BOARD_CLEANUP_REASONS,
+)
+RETAIN_CONDITION = re.compile(
+    r"まで|次第|たら|れば|なら|完了後|配備後|確認後|反映後|終了後|待ち|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}"
+)
+
+
+def _row_display_label(row: dict) -> str:
+    base = Path(str(row.get("path") or "")).name
+    repo = str(row.get("repo") or "")
+    qualified = f"{repo}/{base}" if repo else base
+    return f"{row['environment']}::{qualified}" if row.get("environment") else qualified
+
+
+def _is_removal_presented_key(key: str) -> bool:
+    return key.startswith("remove:")
+
+
+def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
+                      state_file: Path | None = None) -> dict[str, list[dict[str, str]]]:
+    """Collect indefinite retain decisions, unanswered removal asks, and kept worktrees for one batched ask."""
+    board_protected = scan_sessions.board_cleanup_by_row(rows, state_file) if state_file is not None else {}
+    indefinite_retain: list[dict[str, str]] = []
+    unanswered_removal: list[dict[str, str]] = []
+    kept_worktrees: list[dict[str, str]] = []
+    seen_retain: set[str] = set()
+    conditional_retain: set[str] = set()
+    seen_unanswered: set[str] = set()
+    by_identity: dict[str, dict] = {}
+    by_name: dict[str, list[dict]] = {}
+    for row in rows:
+        identity = scan_sessions.row_identity(row)
+        by_identity[identity] = row
+        by_name.setdefault(scan_sessions.row_name(row), []).append(row)
+        by_name.setdefault(_row_display_label(row), []).append(row)
+        if identity in board_protected or row.get("main") or row.get("automation_blocker"):
+            continue
+        blockers = row.get("cleanup_blockers") or []
+        if "指揮の作業場" in blockers:
+            continue
+        shown = (row.get("verdict") or {}).get("class") or row.get("class")
+        label = _row_display_label(row)
+        path = str(row.get("path") or "")
+        decision = row.get("removal_decision")
+        if decision and not decision.get("allows_removal"):
+            answer = str(decision.get("answer") or "")
+            if not decision.get("after") and not RETAIN_CONDITION.search(answer):
+                seen_retain.add(identity)
+                indefinite_retain.append({
+                    "identity": identity,
+                    "name": label,
+                    "path": path,
+                    "decision_key": str(decision.get("decision") or f"remove:{identity}"),
+                    "decided_at": str(decision.get("decided_at") or ""),
+                    "answer": truncate_text(answer, 160),
+                })
+            else:
+                conditional_retain.add(identity)
+        presented = [b.removeprefix("提示済み・未回答 ") for b in blockers if b.startswith("提示済み・未回答 ")]
+        removal_keys = [key for key in presented if _is_removal_presented_key(key)]
+        if removal_keys and shown not in ("working", "in_progress"):
+            seen_unanswered.add(identity)
+            unanswered_removal.append({
+                "identity": identity,
+                "name": label,
+                "path": path,
+                "decision_key": f"remove:{identity}",
+                "keys": ", ".join(removal_keys),
+                "pr": str((row.get("pr") or {}).get("state") or "-"),
+            })
+    seen_kept: set[str] = set()
+    for line in close_finished_lines:
+        if ": WORKTREE KEPT -> " not in line:
+            continue
+        token, _, reason = line.partition(": WORKTREE KEPT -> ")
+        if any(reason.startswith(prefix) for prefix in TRANSIENT_KEPT_REASONS):
+            continue
+        row = by_identity.get(token)
+        if row is None:
+            candidates = by_name.get(token) or []
+            if len(candidates) == 1:
+                row = candidates[0]
+        if row is not None:
+            identity = scan_sessions.row_identity(row)
+            if identity in board_protected or row.get("main") or row.get("automation_blocker"):
+                continue
+            if (identity in seen_retain or identity in conditional_retain
+                    or identity in seen_unanswered or identity in seen_kept):
+                continue
+            seen_kept.add(identity)
+            kept_worktrees.append({
+                "identity": identity,
+                "name": _row_display_label(row),
+                "path": str(row.get("path") or ""),
+                "decision_key": f"remove:{identity}",
+                "reason": truncate_text(reason, 200),
+            })
+        else:
+            fallback_id = f"{token}#{len(kept_worktrees)}"
+            kept_worktrees.append({
+                "identity": fallback_id,
+                "name": token,
+                "path": "",
+                "decision_key": f"remove:{token}",
+                "reason": truncate_text(reason, 200),
+            })
+    for row in rows:
+        identity = scan_sessions.row_identity(row)
+        if identity in board_protected or row.get("main") or row.get("automation_blocker"):
+            continue
+        if (identity in seen_retain or identity in conditional_retain
+                or identity in seen_unanswered or identity in seen_kept):
+            continue
+        blockers = row.get("cleanup_blockers") or []
+        if "指揮の作業場" in blockers:
+            continue
+        if row.get("agents") or any(term.get("agent") for term in row.get("terminals") or []):
+            continue
+        if not (scan_sessions.done_report_matches_row(row) or scan_sessions.completed_comment(row.get("comment"))):
+            continue
+        git = row.get("git") or {}
+        dirty, unpushed = git.get("dirty"), git.get("unpushed")
+        if (isinstance(dirty, int) and dirty > 0) or (isinstance(unpushed, int) and unpushed > 0):
+            parts = []
+            if isinstance(dirty, int) and dirty > 0:
+                parts.append(f"未 commit {dirty} 件")
+            if isinstance(unpushed, int) and unpushed > 0:
+                parts.append(f"未 push {unpushed} 件")
+            seen_kept.add(identity)
+            kept_worktrees.append({
+                "identity": identity,
+                "name": _row_display_label(row),
+                "path": str(row.get("path") or ""),
+                "decision_key": f"remove:{identity}",
+                "reason": "・".join(parts),
+            })
+    return {
+        "indefinite_retain": indefinite_retain,
+        "unanswered_removal": unanswered_removal,
+        "kept_worktrees": kept_worktrees,
+    }
+
+
+def write_cleanup_ask(rows: list[dict], close_finished_lines: list[str], directory: Path, *,
+                      state_file: Path | None = None) -> tuple[int, str]:
+    """Write cleanup-ask.json and cleanup-ask.md (numbered questions, recommended first) and return (total, summary)."""
+    grouped = cleanup_ask_items(rows, close_finished_lines, state_file=state_file)
+    retain = grouped["indefinite_retain"]
+    unanswered = grouped["unanswered_removal"]
+    kept = grouped["kept_worktrees"]
+    total = len(retain) + len(unanswered) + len(kept)
+    json_output.emit(grouped, directory / "cleanup-ask.json")
+    destination = directory / "cleanup-ask.md"
+    lines = ["# 残存作業場の片付け確認（1 回の ask で三浦さんへ伺う一覧）", ""]
+    q_num = 0
+    if retain:
+        q_num += 1
+        lines.extend([
+            f"## 問 {q_num}. 期限の無い「残す」の判断がある作業場（{len(retain)} 件）について、削除してよい作業場を指定してください",
+            "- 1. 推奨: 役目を終えた作業場だけ番号・名前で削除承認を記録する（残すものは見直し期限を付ける）",
+            "- 2. すべて引き続き残す（見直し期限を指定）",
+            "",
+        ])
+        for index, item in enumerate(retain, 1):
+            lines.append(f"- {index}. `{item['name']}` ({item['path']} / `{item['decision_key']}` / {item['decided_at'][:10]}): {item['answer']}")
+        lines.append("")
+    if unanswered:
+        q_num += 1
+        lines.extend([
+            f"## 問 {q_num}. 未回答のまま残っている削除の伺い（{len(unanswered)} 件）について、作業場ごとの可否を決めてください",
+            "- 1. 推奨: 削除してよい作業場を番号・名前で承認する（残すものは理由または期限を指定）",
+            "- 2. 引き続き保留し、個別に確認する",
+            "",
+        ])
+        for index, item in enumerate(unanswered, 1):
+            lines.append(f"- {index}. `{item['name']}` ({item['path']} / `{item['decision_key']}` / PR: {item['pr']} / {item['keys']})")
+        lines.append("")
+    if kept:
+        q_num += 1
+        lines.extend([
+            f"## 問 {q_num}. 自動片付けの条件に合わずに残った作業場（{len(kept)} 件）をどう扱いますか？",
+            "- 1. 推奨: `local-deps/` の子 worktree のみの作業場は `--detach-nested` で片付け、未 commit・未 push や判断が要るファイルのある作業場だけ個別に確認する",
+            "- 2. すべていったん残し、必要なものだけ後で個別に対応する",
+            "",
+        ])
+        for index, item in enumerate(kept, 1):
+            path_part = f" ({item['path']})" if item["path"] else ""
+            lines.append(f"- {index}. `{item['name']}`{path_part}: {item['reason']}")
+        lines.append("")
+    if total == 0:
+        lines.append("三浦さんへの確認が必要な残存作業場はありません。")
+    destination.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    summary_line = (f"close-finished: 三浦さんへ伺う残存作業場 {total} 件"
+                    f"（期限なし残す {len(retain)}・未回答の削除伺い {len(unanswered)}・条件外の残存 {len(kept)}）"
+                    f" | {destination}")
+    return total, summary_line
+
+
 def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout: float, loaded: bool,
                reachable: dict[str, bool], emit: Callable[[str], None], gh_warning: str | None) -> list[dict]:
     stale_file = directory / "stale-asks.partial.json"
@@ -617,17 +1025,65 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
         ReadTask("stale-asks", [*command, "stale-asks", *common, "--out", str(stale_file)], True, stale_file),
         ReadTask("requests-needing-owner", [*command, "requests-needing-owner", *common], True),
         ReadTask("pr-followups", [str(Path(__file__)), "--scan-prs", str(source)], True),
-        ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")), *common,
-                                  "--state-file", str(args.state_file.expanduser()), "--close-finished"]),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         finished = {}
-        for future in as_completed(pool.submit(read_with_retry, task, directory, timeout, loaded) for task in tasks):
+        for future in as_completed(
+                pool.submit(read_with_retry, task, directory, timeout, loaded)
+                for task in tasks):
             result = future.result()
             print_completion(result, emit, gh_warning)
             finished[result["name"]] = result
     retry_network(tasks, finished, directory, timeout, None, reachable, emit, gh_warning)
+    if finished["stale-asks"]["exit_code"] == 0:
+        stale_source = Path(finished["stale-asks"]["result"])
+        stale_rows = json.loads(stale_source.read_text(encoding="utf-8"))
+        emit(hourly_state.waiting_list(stale_rows, directory / "waiting-list.md"))
     return [finished[task.name] for task in tasks]
+
+
+def cleanup_task(args: argparse.Namespace, source: Path) -> ReadTask:
+    return ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")),
+                    "--from", str(source), "--orca", args.orca, "--state-file",
+                    str(args.state_file.expanduser()), "--close-finished"])
+
+
+def cleanup_reference(args: argparse.Namespace, source: Path, directory: Path) -> dict:
+    task = cleanup_task(args, source)
+    return {**dict.fromkeys(RECORD_KEYS), "name": task.name, "command": task.command,
+            "result": str(directory / "cleanup-result.json")}
+
+
+def run_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> int:
+    result = read_task(cleanup_task(args, source), directory, CLOSE_FINISHED_WATCHDOG)
+    try:
+        print_completion(result)
+        print_read(result, datetime.now(timezone.utc))
+        lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
+        if any(line.startswith(scan_sessions.CLEANUP_BUSY) for line in lines):
+            result["status"] = "skipped"
+        else:
+            _, summary = write_cleanup_ask(scan_sessions.saved_rows(str(source)), lines, directory,
+                                           state_file=args.state_file.expanduser())
+            print(summary)
+    except (OSError, ValueError) as error:
+        result.update(exit_code=1, error=str(error))
+        print(f"cleanup-ask: {error}", file=sys.stderr)
+    finally:
+        json_output.emit(result, directory / "cleanup-result.json")
+    return result["exit_code"]
+
+
+def start_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> None:
+    command = [sys.executable, str(Path(__file__).resolve()), "--cleanup-from", str(source), str(directory),
+               "--state-file", str(args.state_file.expanduser()), "--orca", args.orca]
+    try:
+        with (directory / "cleanup-summary.log").open("w", encoding="utf-8") as output:
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    except OSError as error:
+        json_output.emit({**dict.fromkeys(RECORD_KEYS), "name": "close-finished", "command": command,
+                          "exit_code": 127, "error": str(error)}, directory / "cleanup-result.json")
 
 
 def print_scan_recovery(args: argparse.Namespace, root: Path, scan: dict, emit: Callable[[str], None]) -> None:
@@ -646,11 +1102,16 @@ def print_scan_recovery(args: argparse.Namespace, root: Path, scan: dict, emit: 
     command = [str(Path(__file__).resolve()), "--resume-scan", str(path), "--orca", args.orca,
                "--state-file", str(args.state_file.expanduser()), "--output-root", str(root),
                "--timeout", str(args.timeout)]
-    emit("scan: 保存済み scan から後続 4 命令を実行: " + shlex.join(command))
+    emit("scan: 保存済み scan から後続の読み取りと片付けを実行: " + shlex.join(command))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    show = parser.add_subparsers(dest="action").add_parser("show", help="display a saved hourly read without running commands")
+    show.add_argument("name", choices=SAVED_RESULTS)
+    show.add_argument("--dir", type=Path, help="saved run directory (default: current under --output-root)")
+    show.add_argument("--state", help="match the state or section name")
+    show.add_argument("--key", help="match a result key")
     parser.add_argument("--workspace", default=hourly_runtime.workspace_path(
         os.environ.get("ORCA_WORKTREE_ID") or os.environ.get("ORCA_WORKTREE_PATH")),
         help="the hourly workspace whose old scheduled tabs cleanup may close")
@@ -660,20 +1121,69 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"))
     parser.add_argument("--bin-dir", type=Path, default=Path("~/.local/share/eotel-harness/current/bin"),
                         help="installed backlog-watch, asana99_status.py, topic and project-status commands")
-    parser.add_argument("--timeout", type=float, default=600, help="seconds per command (default: %(default)s)")
+    parser.add_argument("--timeout", type=float, default=600,
+                        help="seconds per read command (default: %(default)s)")
+    parser.add_argument("--force", action="store_true",
+                        help="run reads even when a later scheduled run already began")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scan-prs", type=Path, metavar="SCAN_JSON",
                       help="read stale or unowned PRs referenced by assigned open issues, using these scanned worktrees")
     mode.add_argument("--resume-scan", type=Path, metavar="SCAN_JSON",
-                      help="run the four scan followups from a complete saved scan")
+                      help="run the scan followups from a complete saved scan")
+    mode.add_argument("--cleanup-from", type=Path, nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.timeout <= 0 or not (args.scan_prs or args.resume_scan or args.workspace):
+    if args.action == "show":
+        root = args.output_root.expanduser().resolve()
+        directory = (args.dir or root / "current").expanduser()
+        saved = directory / f"{args.name}.json"
+        if args.name == "cleanup-ask" and args.dir is None:
+            latest = max((path for path in root.glob("*/cleanup-ask.json") if not path.parent.is_symlink()),
+                         default=None)
+            if latest is not None and latest.resolve() != saved.resolve():
+                saved = latest
+                print(f"cleanup-ask: {saved}", file=sys.stderr)
+        if args.name == "cleanup-ask" and not saved.is_file():
+            cleanup_result = directory / "cleanup-result.json"
+            results = scan_sessions.read_json_file(directory / "results.json")
+            if isinstance(results, list) and any(
+                    isinstance(item, dict) and item.get("name") == "close-finished"
+                    and item.get("result") == str(directory.resolve() / cleanup_result.name) for item in results):
+                if not cleanup_result.is_file():
+                    print(f"cleanup-ask: 片付けの結果待ち | {cleanup_result}", file=sys.stderr)
+                    return 3
+                result = scan_sessions.read_json_file(cleanup_result)
+                if isinstance(result, dict) and result.get("status") == "skipped":
+                    print(f"cleanup-ask: 別の片付けが実行中だったためスキップ | {cleanup_result}", file=sys.stderr)
+                    return 3
+                print(f"cleanup-ask: 片付けの結果を確認してください | {cleanup_result}", file=sys.stderr)
+                return 1
+        try:
+            for key, section, state, at, text in saved_lines(args.name, saved):
+                if args.state in (None, section, state) and (args.key is None or args.key == key):
+                    print(f"{key} | {state} | {scan_sessions.jst_timestamp(at) or '-'} | {' '.join(text.split())[:160]}")
+            return 0
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+            print(f"hourly read show: {args.name}: {error}", file=sys.stderr)
+            return 1
+    if args.timeout <= 0 or not (args.scan_prs or args.resume_scan or args.workspace or args.cleanup_from):
         parser.error("--workspace (or ORCA_WORKTREE_ID) and a positive --timeout are required")
     try:
+        if args.cleanup_from:
+            source, directory = args.cleanup_from
+            return run_cleanup(args, source, directory)
         if args.scan_prs:
             json_output.emit(pr_followups(scan_sessions.saved_rows(str(args.scan_prs.expanduser())),
                                           datetime.now(timezone.utc)))
             return 0
+        if not args.force:
+            later = inbox_read.later_runs(args.orca, "hourly-read")
+            if any(run.get("status") != "skipped_precheck" for run in later):
+                for run in later:
+                    print(hourly_runtime.later_run_note(run))
+                print("この回は古い回です。読み取り・引き継ぎ・報告は後の回が行います。1 行で終えてください")
+                return 3
+            for run in later:
+                print(hourly_runtime.later_run_note(run), file=sys.stderr)
         root = args.output_root.expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
         history = earlier_reads(root)
@@ -685,7 +1195,8 @@ def main(argv: list[str] | None = None) -> int:
             latest.replace(root / "current")
         results_path = directory / "results.json"
         footer = f"results: {results_path}（命令ごとの記録の配列。各記録の鍵: {'・'.join(RECORD_KEYS)}）"
-        remaining = SUMMARY_BYTES - len((footer + "\n").encode()) - 128
+        remaining = SUMMARY_BYTES - len((footer + "\n").encode()) - 128 - len(
+            saved_commands(directory, available_only=False).encode())
         omitted = 0
 
         def emit(message: str) -> None:
@@ -710,10 +1221,13 @@ def main(argv: list[str] | None = None) -> int:
             scan_sessions.saved_rows(str(source))
             results = [gh_user, *after_scan(args, directory, source, timeout, loaded, {}, emit, gh_warning)]
             compare_reads(results, history)
-            json_output.emit(results, results_path)
+            json_output.emit([*results, cleanup_reference(args, source, directory)], results_path)
             for result in results:
                 print_read(result, now, emit)
-            print(footer)
+            print(saved_commands(directory))
+            print(f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）")
+            print(footer, flush=True)
+            start_cleanup(args, source, directory)
             return int(any(result["exit_code"] != 0 for result in results))
         inbox = read_inbox(directory, timeout, emit)
         tasks = tasks_for(args, directory)
@@ -741,8 +1255,10 @@ def main(argv: list[str] | None = None) -> int:
         results = [gh_user, inbox, *(finished[task.name] for task in tasks)]
         scan = finished["scan"]
         dependent = ("stale-asks", "requests-needing-owner", "pr-followups", "close-finished")
+        cleanup_source = None
         if scan["exit_code"] == 0:
-            results.extend(after_scan(args, directory, Path(scan["result"]), timeout, loaded, reachable, emit, gh_warning))
+            cleanup_source = Path(scan["result"])
+            results.extend(after_scan(args, directory, cleanup_source, timeout, loaded, reachable, emit, gh_warning))
         else:
             for name in dependent:
                 skipped = {**dict.fromkeys(RECORD_KEYS), "name": name, "error": "skipped: scan failed"}
@@ -751,18 +1267,39 @@ def main(argv: list[str] | None = None) -> int:
             if scan["exit_code"] == 124 or (scan["retry"] or {}).get("first_exit_code") == 124:
                 print_scan_recovery(args, root, scan, emit)
         compare_reads(results, history)
-        json_output.emit(results, results_path)
-        report_customer_replies(finished, directory, now, emit)
-        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch", "close-finished"}
+        cleanup = [cleanup_reference(args, cleanup_source, directory)] if cleanup_source is not None else []
+        json_output.emit([*results, *cleanup], results_path)
+        previous_queue = customer_reply_queue.latest_previous_document(root, exclude=directory)
+        run_started: datetime | None = None
+        try:
+            own = hourly_runtime.own_run(args.orca) or {}
+            started_ms = own.get("startedAt") or own.get("scheduledFor")
+            if isinstance(started_ms, (int, float)):
+                run_started = datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            run_started = None
+        report_customer_replies(
+            finished, directory, now, emit, previous_queue=previous_queue, run_started=run_started,
+        )
+        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
             print_read(result, now, emit)
         if scan["exit_code"] == 0:
             queue_path = directory / "review-queue.json"
             queue = json.loads(queue_path.read_text(encoding="utf-8"))
             emit(f"review queue: {queue_path}（{len(queue['rows'])} 行）／分類: orca-row-classify {directory}")
+        customer_queue_path = directory / "customer-reply-candidates.json"
+        if customer_queue_path.is_file():
+            queue_script = Path(__file__).with_name("customer_reply_queue.py").resolve()
+            emit("customer reply queue: " + shlex.join([str(queue_script), "check", "--file", str(customer_queue_path)]))
         if omitted:
             print(f"標準出力の上限により {omitted} 行省略。詳細は results の JSON を参照してください。")
-        print(footer)
+        print(saved_commands(directory))
+        if cleanup_source is not None:
+            print(f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）")
+        print(footer, flush=True)
+        if cleanup_source is not None:
+            start_cleanup(args, cleanup_source, directory)
         return int(any(result["exit_code"] != 0 for result in results))
     except (OSError, ValueError) as error:
         print(f"hourly read: {error}", file=sys.stderr)

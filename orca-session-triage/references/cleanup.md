@@ -4,6 +4,45 @@ A `finished` worktree whose `meaningful_tabs` is empty is done and left behind:
 remove it without asking when `rm_check.py` reports `ok` with no `containers`,
 and report it afterwards.
 
+The hourly `--close-finished` also cleans up a worktree with a merged or closed
+PR when its classification is `unsure` and its agents are idle, as well as a
+`finished` non-PR worktree with no agent tab (including a checkout with no agent
+tab, a `done` report or 「完了」 Orca comment, no uncommitted or unpushed git
+changes, and no open holds or asks). It checks the
+current PR state on GitHub (when a PR applies), then runs `rm_check.py` on the
+worktree's Mac with `--archive-scratch` at removal time so work records such as
+`.yomiyasu/` are archived and verified before deletion rather than left blocking
+or deleted unarchived. Pending asks, holds, handoffs, local changes, unpublished
+commits, containers, nested worktrees, and held files keep the worktree. It checks live tabs
+before closing any of them and rechecks the worktree before
+`orca worktree rm`. It follows every page of `run-list --full` on the tab's
+Orca environment. A coordinator handle or an incomplete lookup keeps the tab.
+Before closing, Orca resolves the target's current Run through its pane, which
+also protects coordinators whose terminal handle changed. Inside a structured
+Orca session, cleanup compares the Run list with the live terminal inventory.
+An unmatched coordinator keeps the tabs in that environment. Open board
+follow-ups, holds, and asks keep their worktrees out of `--rm-specs` and
+`--close-finished` candidates. Both commands report the reasons on stderr. Cleanup
+rechecks holds after inspecting the Run. The target Mac asks the initiating
+process to recheck the board before archiving records or removing a worktree.
+
+`--close-finished` has a 600-second budget (`--cleanup-budget` overrides it).
+On expiration it reports the uninspected worktrees and any interrupted check.
+The next pass prioritizes the uninspected worktrees, then rechecks the
+interrupted worktree. For a worktree kept by an uncommitted-change blocker, it saves
+the reason, HEAD, Git status (including untracked paths), and PR state beside
+`--state-file`. If these match on the next pass, the prior blocker is reused for
+up to six hours. Lookup failures and timeouts are checked again. The target
+Mac checks the deadline before closing a tab, archiving work records, or
+removing a worktree. Cleanup checks the live worktree and terminals on retry.
+
+Inspect the result for one worktree with
+`scripts/scan_sessions.py --only REPO/NAME --cleanup-pr --cleanup-preview`.
+For a paired Mac use `ENVIRONMENT::REPO/NAME`. The preview prints
+`WORKTREE READY` or `WORKTREE KEPT -> reason`. The actual cleanup reports
+`WORKTREE REMOVED` once `rm_check.py --confirm-gone` verifies that the
+worktree is absent from Orca and the disk.
+
 「agent がいなくて、手元の内容が PR と同じ（未 push・未変更が無い）作業場は、PR が Open でも聞かずに消す。」
 The scan marks these rows `open_pr_cleanup: true`, except a row whose Orca
 comment contains 「消さない」 or 「残す」: its reasons quote the comment instead.
@@ -303,8 +342,13 @@ verdict's class, else the scan's) without a question: `hourly_read.py` runs
 `close_tabs.py` (which keeps a shell whose screen no longer ends at a bare
 prompt) and prints one `NAME: HANDLE: CLOSED` or `KEPT -> why` line per
 tab of those worktrees. A worktree with cleanup blockers, a lead's removal
-answer that keeps it, an automation's workspace, an undelivered handoff, or a
-topic-check hold keeps its tabs, named with that reason. Report what closed, and read the row of each tab kept for a
+answer that keeps it, an undelivered handoff, or a topic-check hold keeps its
+tabs, named with that reason. An automation keeps its workspace. In a finished
+local workspace the scan can close a done agent tab when its provider session
+matches one completed scheduled run, its transcript has a final reply and has
+been idle for five minutes, and its input is empty. Shells and unmatched tabs
+stay open. The hourly workspace uses the separate checks in `hourly.md`.
+Report what closed, and read the row of each tab kept for a
 reason other than unsent input. In other worktrees, shells close on the
 user's choice; agent sessions follow "Clearing done cards".
 

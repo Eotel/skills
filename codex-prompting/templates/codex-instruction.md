@@ -6,24 +6,12 @@
 
 ## Context
 
-[Give only non-obvious facts and point to applicable repository documentation.
-Name exact target files/symbols. If unknown, name the first bounded search area.]
-
-## Task and launch scope
-
-[New independent task or follow-up to an identified existing task/session. List
-related small fixes to batch under this outcome; keep unrelated work separate.]
-
-[Launcher setting, when supported: low for a small well-specified edit; high for
-difficult debugging. Honor explicit settings and
-required review profiles. Recording it here does not apply the runtime setting.]
+[Give non-obvious facts, known files or symbols, and applicable repository documentation.]
 
 ## Done when
 
 - [Observable behavior or artifact]
-- [Exact test/check command, working directory, and known prerequisites. If not
-  yet known, identify the scoped discovery step and record the resolved command.]
-- [Additional repository-required gates or evidence for the changed behavior]
+- [A check capable of detecting failure, with its command, working directory, and prerequisites when known]
 
 ## Boundaries
 

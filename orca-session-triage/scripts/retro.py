@@ -928,6 +928,7 @@ def sync_decisions(ledger: Ledger, data: dict[str, Any], root: Path = SOURCE, st
         if len(parts) != 4:
             continue
         _, _, skill, category = parts
+        separate_work = re.split(r"[\s(（]", category, maxsplit=1)[0] in SEPARATE_WORK
         status = item["status"]
         if status != "adopted" and not item.get("revoked_at"):
             continue
@@ -951,7 +952,7 @@ def sync_decisions(ledger: Ledger, data: dict[str, Any], root: Path = SOURCE, st
         reversal = (pending_reversal(item, reversals, reverted, data["action_attempts"], receipts,
                                      checkpoint_id, applications,
                                      lambda applied: reversal_target_available(skill, root, proposal_id, applied))
-                    if category not in SEPARATE_WORK else None)
+                    if not separate_work else None)
         if reversal is not None:
             adoption_id, decision, action_key = reversal
             status = "revoked"
@@ -974,7 +975,7 @@ def sync_decisions(ledger: Ledger, data: dict[str, Any], root: Path = SOURCE, st
         if status == "adopted" and (item.get("retires") or item.get("confirms")) and not item.get("merges"):
             # Adopting a retirement or a confirmation closes or settles other proposals; no note or lane is left.
             continue
-        if category in SEPARATE_WORK:
+        if separate_work:
             # A lane makes the tool fix or the upstream report; the board or the deciding person tells the lead.
             if status == "adopted" and not any(execution.get("outcome") == "handed_off"
                                                and execution.get("decision_id") == decision_id

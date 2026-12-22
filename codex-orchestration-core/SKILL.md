@@ -87,16 +87,8 @@ give each worker:
 - an explicit file ownership allowlist and out-of-scope paths;
 - the exact working directory and expected branch/base;
 - relevant environment facts and permitted operations;
-- the exact check commands, working directory, prerequisites, and evidence it
-  must return; resolve unknown commands from relevant repository tests/CI once;
+- the checks it owns and the evidence it must return;
 - a short structured final report.
-
-Use a fresh thread for each independent task and continue its follow-up fixes in
-that task's thread. Batch small fixes with the same outcome, ownership, and checks
-before dispatch. Choose supported low effort for small, well-specified edits in
-the launcher; reserve high for difficult debugging, while honoring explicit
-user settings and required review profiles. If target files are unknown, start
-with bounded discovery and expand only from its evidence.
 
 Add domain-specific prohibitions only when the current task or repository makes
 them relevant. Do not paste a catalog of every failure seen in unrelated work.

@@ -92,7 +92,41 @@ class FakeProbe:
         return self.reachable
 
 
+class AntigravityLimitTests(unittest.TestCase):
+    def test_antigravity_limit_replaces_an_idle_report(self) -> None:
+        lane = row("agy", last_output_at=NOW.isoformat(),
+                   stop={"kind": "usage_limit", "agent": "antigravity", "error": "Quota limit reached",
+                         "tab": "term_a", "stopped_at": "2026-11-16T10:00:00+09:00"})
+        records = stall.Records(reports_by_worktree={"agy": (report("abc", "info", "2026-11-16T08:00:00+09:00"),)})
+        [signal] = stall.judge(lane, None, records, NOW, FakeProbe(), live=False)
+        self.assertEqual(signal.signal, "api_error_turn")
+        self.assertIn("利用上限", signal.reason)
+
+
 class CompletedCodexWorkTests(unittest.TestCase):
+    def test_missing_report_shows_merged_pr_and_answered_ask_when_tab_is_absent(self) -> None:
+        started, ended = "2026-11-16T10:04:00+09:00", "2026-11-16T10:19:00+09:00"
+        lane = row("lane", codex=[{"interactive_tui": True, "turn_started_at": started,
+                                  "completed_turn": {"turn_id": "fix", "started_at": started, "completed_at": ended}}],
+                   linked_pr={"url": "https://github.com/example/app/pull/7", "state": "MERGED", "merged_at": started},
+                   git={"branch": "fix", "github": "example/app", "tracked_dirty": 1})
+        ask = stall.Report("abcdefgh-1234", "ask", at(started), "確認をお願いします", "", questions=1, repo="app")
+        answer = stall.Answer(at("2026-11-16T10:10:00+09:00"), "send", "確認済み")
+        records = stall.Records(reports_by_worktree={"lane": (ask,)}, answers_by_ask={f"{ask.id}:1": (answer,)})
+        [signal] = stall.judge(lane, None, records, NOW, FakeProbe(), live=False)
+        self.assertEqual(signal.signal, "work_report_missing")
+        for fragment in ("MERGED 11/16 10:04", "abcdefgh", "回答済み 11/16 10:10", "確認済み", "エージェントのタブなし"):
+            self.assertIn(fragment, signal.reason)
+        withdrawn = stall.Answer(at("2026-11-16T10:12:00+09:00"), stall.WITHDRAWN)
+        for ask, answers, label in (
+            (ask, {ask.id: (withdrawn,)}, "取り下げ済み"),
+            (ask, {ask.id: (withdrawn, replace(answer, at=at("2026-11-16T10:14:00+09:00")))}, "取り下げ済み"),
+            (replace(ask, questions=2), {f"{ask.id}:1": (answer,), f"{ask.id}:2": (withdrawn,)}, "回答1件・取り下げ1件"),
+        ):
+            changed = replace(records, reports_by_worktree={"lane": (ask,)}, answers_by_ask=answers)
+            [signal] = stall.judge(lane, None, changed, NOW, FakeProbe(), live=False)
+            self.assertIn(label, signal.reason)
+
     def test_latest_ordinary_turn_requires_a_same_lane_completion_receipt(self) -> None:
         started, ended = "2026-11-16T10:04:00+09:00", "2026-11-16T10:19:00+09:00"
         with tempfile.TemporaryDirectory() as tmp:
@@ -496,6 +530,34 @@ class RecoveryTests(unittest.TestCase):
                 [fresh] = stall.refreshed([row("active")], NOW)
 
         self.assertEqual([session["last_assistant"] for session in fresh["codex"]], ["Done."])
+
+    def test_antigravity_limit_is_cleared_if_work_resumes_before_notification(self) -> None:
+        lane = row("agy", environment="remote", stop={"kind": "usage_limit", "agent": "antigravity", "tab": "term_a"},
+                   pane_errors=[("Quota limit reached", "antigravity", "term_a", None)])
+        screens = {("remote", "term_a"): {"source": "screen", "tail": [
+            "Quota limit reached", "Thinking… (3s · esc to cancel)"]}}
+        with patch.multiple(
+            stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+            process_table=lambda: {}, expand_roots=lambda roots: [],
+            worktree_processes=lambda *args: {}, read_screens=lambda *args: screens,
+        ):
+            [fresh] = stall.refreshed([lane], NOW)
+        self.assertIsNone(fresh["stop"])
+
+    def test_antigravity_limit_survives_missing_screen_until_codex_takes_over(self) -> None:
+        lane = row("agy", pane_errors=[("Quota limit reached", "antigravity", "term_a",
+                                       "2026-11-16T10:00:00+09:00")])
+        rollouts = {}
+        with patch.multiple(
+            stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+            process_table=lambda: {}, expand_roots=lambda roots: [], read_codex=lambda *args, **kw: rollouts,
+            worktree_processes=lambda *args: {}, read_screens=lambda *args: {},
+        ):
+            [fresh] = stall.refreshed([lane], NOW)
+            self.assertEqual(fresh["stop"]["kind"], "usage_limit")
+            rollouts[lane["path"]] = codex("2026-11-16T10:05:00+09:00")
+            [resumed] = stall.refreshed([lane], NOW)
+            self.assertIsNone(resumed["stop"])
 
     def test_refresh_checks_the_remote_screen_before_signaling_an_interruption(self) -> None:
         lane = row("cut", environment="remote", stop={"kind": "interrupted", "tab": "term_cut"})

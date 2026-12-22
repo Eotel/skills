@@ -273,7 +273,9 @@ Before assigning new work or sending additional instructions to a lane, apply
   an agent's own "done" or "uncommitted". `--confirm-gone` confirms a removal
   finished. Both scanning and removal retain workspaces an Orca automation
   references with `workspaceMode: existing`, including disabled automations,
-  and name the automation in the reason.
+  and name the automation in the reason. In a finished local automation
+  workspace, only verified idle tabs of completed scheduled runs can be
+  `closable` (see `references/cleanup.md`).
 - `scripts/close_tabs.py --from SCAN_JSON HANDLE ...` (or `--row NAME`, repeatable, for a
   row's `closable`, `meaningful_tabs`, and done-card handles): closes tabs the saved
   scan listed, and keeps each one whose worktree's transcripts, triage inbox
@@ -282,7 +284,8 @@ Before assigning new work or sending additional instructions to a lane, apply
   a bare prompt. Close tabs through it.
   `scripts/scan_sessions.py --from SCAN_JSON --close-finished` runs it for
   every finished row's `closable` tabs and names each tab such a row keeps;
-  `hourly_read.py` runs it after each scan (`references/cleanup.md`).
+  `hourly_read.py` starts it as a separate process after publishing the hourly
+  report (`references/cleanup.md`).
 - `scripts/stall_watch.py run`: judges the newest saved scan, with this Mac's
   transcripts, rollouts, and background jobs read again, by seven fixed rules
   (its `--help`): a wait loop
@@ -340,7 +343,12 @@ permitted cleanup, and any handoff in `references/hourly.md`.
 - Removing worktrees, branches, containers, or volumes, closing tabs, merging
   or requesting review, and giving an unstarted agent a task need the user's
   choice per item. These exceptions act first and report after:
-  - A finished worktree with no meaningful tab that `rm_check.py` clears is removed.
+  - A finished worktree with no meaningful tab (including one with no agent tab,
+    a `done` report or 「完了」 comment, no uncommitted or unpushed changes, and
+    no open hold or ask) that `rm_check.py --archive-scratch` clears is removed.
+  - A worktree with a merged or closed PR is removed, including when its class
+    is `unsure`, after the checks in [Closing worktrees](references/cleanup.md)
+    clear the checkout and its tabs on the owning Mac.
   - 「agent がいなくて、手元の内容が PR と同じ（未 push・未変更が無い）作業場は、PR が Open でも聞かずに消す。」
   - A done card that leaves the user nothing to do has its tab closed.
   - A previous scheduled-run tab that `references/hourly.md` verifies as

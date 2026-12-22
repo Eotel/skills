@@ -6,6 +6,7 @@ from collections.abc import Generator
 from contextlib import closing, contextmanager
 from functools import lru_cache
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -102,3 +103,23 @@ def hold_rows(path: Path) -> list[dict]:
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute("SELECT * FROM holds")]
+
+
+def open_cleanup_commitments(state_file: Path) -> list[dict]:
+    configured = os.environ.get("ORCA_BOARD_DB")
+    if configured:
+        board = Path(configured).expanduser().resolve()
+    else:
+        component = _component(state_file)
+        if component is None or not hasattr(component, "board_path") or not component.mirrored(state_file):
+            return []
+        board = component.board_path()
+    if not board.exists():
+        if configured:
+            raise FileNotFoundError(f"ORCA_BOARD_DB: {board}")
+        return []
+    with closing(sqlite3.connect(f"{board.as_uri()}?mode=ro", uri=True, timeout=10)) as db:
+        db.row_factory = sqlite3.Row
+        return [{**dict(row), "data": json.loads(row["data"] or "{}")}
+                for row in db.execute("""SELECT id, kind, lane, host, data FROM commitment
+                                        WHERE kind IN ('ask','hold','follow_up') AND state IN ('open','asking')""")]

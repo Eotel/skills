@@ -10,14 +10,14 @@ holding WORD. Every read marks an ask, or one of its questions, the answer recor
 scheduled run of the workspace due after this one that began, or that the precheck skipped because this run
 was still working: the later run owns the cursor and the handoff. `initialize` starts a new cursor at the
 current end only after the lead has handled all existing inbox entries.
-`watch` is the lead's watch: it prints every new ask and done, and each info the lead's tab
+`watch` is the lead's watch: it prints every new ask, board answer and done, and each info the lead's tab
 ($ORCA_TERMINAL_HANDLE) waits on: from a lane on hold until its release signal (send's hold
 records), or a lane's first report since the tab sent to it (send's records in orca-board's
 event log). It names each ask left unanswered for 15 minutes, once, gathers the lines of 30
 seconds into one line, and advances its own cursor once that line is out. `--exit-on-event`
 ends it there, for a background command started again each time it ends. `--hold-seconds`
-keeps the lines other than a new ask (done, a waited info, reminders, 伺い中) up to that long
-before the line goes out; a new ask sends them along at once. It is 600 with `--exit-on-event`,
+keeps the lines other than a new ask or board answer (done, a waited info, reminders, 伺い中) up to that long
+before the line goes out; a new ask or board answer uses the short interval. It is 600 with `--exit-on-event`,
 whose line wakes the tab, and 0 otherwise. One watch reads a cursor at a time.
 
 Being read and being answered differ. `answered` records an ask (or one of its
@@ -38,7 +38,7 @@ worktree asks the user, that it is asking those asks (or questions) now, in
 ~/.cache/orca-briefs/ask-claims.jsonl ($TRIAGE_ASK_CLAIMS), apart from the answers. `open-asks`
 marks a claimed ask 伺い中 with who and since when, `watch` prints each claim once and
 leaves its ask out of the reminders, and `questions` leaves claimed questions out of
-the batch and lists them under `claimed`, so another tab does not ask them again.
+the batch and lists them under `claimed`, unless `questions --by WORKTREE` names their claimant.
 """
 
 from __future__ import annotations
@@ -61,13 +61,18 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
-from typing import Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import answer_evidence
 from commitment_store import CommitmentWriteError, hold_rows, read_lines, writing
 import hourly_runtime
+import triage_roles
 import json_output
+
+if TYPE_CHECKING:
+    import lead_decisions
 
 
 ReportKind = Literal["ask", "done", "info"]
@@ -123,6 +128,7 @@ class Claim:
     lead_takeover: str | None = None
     session: str | None = None
     call: str | None = None
+    pane: str | None = None
 
     def view(self) -> dict:
         return {"by": self.by, "at": self.at,
@@ -253,7 +259,7 @@ def parsed_claims(text: str) -> dict[str, Claim]:
             lead = record.get("lead_takeover")
             found[record["id"]] = Claim(record["id"], record["by"], record["ts"],
                                         lead_takeover=lead if isinstance(lead, str) else None,
-                                        session=record.get("session"), call=record.get("call"))
+                                        session=record.get("session"), call=record.get("call"), pane=record.get("pane"))
     return found
 
 
@@ -503,9 +509,10 @@ def print_answer_details(item: dict, answers: Mapping[str, dict]) -> None:
             print("  " + shlex.join(["timeline.py", "--lane", source_of(item), "--since", record["ts"]]))
 
 
-def inbox_entries(inbox: Path) -> list[dict]:
+def inbox_entries(inbox: Path, *, through: int = -1) -> list[dict]:
     """Every complete JSON object line of the inbox, in append order."""
-    data = inbox.read_bytes()
+    with inbox.open("rb") as stream:
+        data = stream.read(through)
     entries = []
     for raw in data[:complete_end(data)].splitlines():
         try:
@@ -840,6 +847,55 @@ def checked_answer_ids(value: str, entries: list[dict]) -> list[str]:
     return ids
 
 
+def record_inbox_answers(args: argparse.Namespace, ids: list[str], entries: list[dict]) -> None:
+    import answer_sync
+    import lead_decisions
+
+    handoff = answer_sync.handoff_keys(ids, entries, args.handed_off_file.expanduser(), args.handoffs_dir.expanduser())
+    required = handoff.since
+    decisions: dict[str, str | lead_decisions.Decision] = {}
+    for value in args.decision:
+        key, sep, text = value.partition("=")
+        if not sep or not key.strip() or not text.strip() or key.strip() in decisions:
+            raise ValueError("--decision requires one nonempty KEY=ANSWER per key")
+        decisions[key.strip()] = text.strip()
+    for path in args.decision_file:
+        rows, bad = lead_decisions.answers(path.read_text(encoding="utf-8"))
+        if bad or not rows:
+            raise ValueError("invalid --decision-file" + ("".join(f"\nline {item.number}: {item.reason}"
+                                                               for item in bad) or ": no answers"))
+        for row in rows:
+            if row.decision in decisions or row.decision not in required:
+                raise ValueError(f"duplicate or unrelated decision: {row.decision}")
+            if (since := required[row.decision]) and datetime.fromisoformat(row.decided_at) <= since:
+                raise ValueError(f"{row.decision}: decided_at must be after the handoff")
+            decisions[row.decision] = row
+    if not required and not decisions:
+        if ids:
+            record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
+        return
+    try:
+        answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions, handoff=handoff,
+                           state_file=args.state_file, decisions_file=args.decisions_file,
+                           handed_off_file=args.handed_off_file)
+    except answer_sync.MissingHandoffAnswers as error:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="decisions-", suffix=".jsonl",
+                                         delete=False) as template:
+            for key in error.keys:
+                print(json.dumps({"decision": key, "answer": ""}, ensure_ascii=False), file=template)
+        retry = [sys.executable, __file__, "answered", ",".join(ids), "--state-file", str(args.state_file.expanduser()),
+                 "--decisions-file", str(args.decisions_file.expanduser()), "--handed-off-file", str(args.handed_off_file.expanduser()),
+                 "--handoffs-dir", str(args.handoffs_dir.expanduser())]
+        for value in args.decision:
+            retry.extend(["--decision", value])
+        for path in args.decision_file:
+            retry.extend(["--decision-file", str(path)])
+        if args.note:
+            retry.extend(["--note", args.note])
+        retry.extend(["--decision-file", template.name])
+        raise ValueError(f"{error}\n{template.name} の answer を記入してください。\n{shlex.join(retry)}") from error
+
+
 @dataclass(frozen=True)
 class Reissue:
     """A later ask of the same lane that withdrew an ask (or some of its questions) or names its id: the lane may
@@ -927,6 +983,7 @@ def same_answer_session(sender: Mapping[str, str | None] | None, source: Mapping
 def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: str | None = None,
                    sender: Mapping[str, str | None] | None = None, sent_text: str | None = None,
                    answer_at: str | None = None, transcript_input: str | None = None,
+                   decision_ids: Mapping[str, str] | None = None,
                    hold_id: str | None = None, hold_due_at: str | None = None,
                    notes: Mapping[str, str] | None = None, require_unanswered: Iterable[str] = ()) -> None:
     """Append one line per answered id with its source worktree/session; lock concurrent writers' lines whole.
@@ -947,6 +1004,7 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
                 raise ValueError("すでに承認または補足が記録されています。--withdraws で確認全体を取り下げてから作り直してください。")
             ids = [key for key in ids if key not in closed and key.partition(":")[0] not in closed]
         lines = [json.dumps({"id": answer, "ts": stamp, "how": how, "sender": source,
+                               **({"decision_ids": decision_ids} if decision_ids else {}),
                                **({"note": note_by_id[answer]} if note_by_id[answer] else {}),
                                **({"sent_text": sent_text} if sent_text is not None else {}),
                                **({"input": transcript_input} if transcript_input is not None else {}),
@@ -980,11 +1038,17 @@ def open_claim_keys(asks: Iterable[OpenAsk]) -> frozenset[str]:
         ask.report["id"], *(f"{ask.report['id']}:{number}" for number in ask.open_questions)))
 
 
-def claim_conflicts(claims: dict[str, Claim], ids: Iterable[str], by: str, open_keys: frozenset[str]) -> list[Claim]:
+def claimant_pane() -> str | None:
+    return os.environ.get("ORCA_PANE_KEY") or os.environ.get("ORCA_TERMINAL_HANDLE")
+
+
+def claim_conflicts(claims: dict[str, Claim], ids: Iterable[str], by: str, open_keys: frozenset[str],
+                    *, pane: str | None = None) -> list[Claim]:
     import ask_state
 
     return list({claim.id: claim for claimed in ids for claim in overlapping_claims(claims, claimed, open_keys)
-                 if not ask_state.same_workspace(claim.by, by)}.values())
+                 if not ask_state.same_workspace(claim.by, by)
+                 or (pane and claim.pane and pane != claim.pane)}.values())
 
 
 @dataclass(frozen=True)
@@ -997,7 +1061,7 @@ class ClaimPermission:
 def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: str | None = None, *,
                       state_file: Path | None = None, orca: str | None = None,
                       claims: dict[str, Claim] | None = None, open_keys: frozenset[str] = frozenset(),
-                      take_over: bool = False,
+                      take_over: bool = False, mixed_call: bool = False,
                       now: datetime | None = None) -> dict[str, ClaimPermission]:
     import ask_state
     import handoff
@@ -1007,6 +1071,10 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
     reports = {report.get("id"): report for report in entries if report.get("kind") == "ask"}
     superseded = superseded_backlog_asks(entries)
     gate = None
+    hourly = triage_roles.load_roles().get("hourly")
+    hourly_workspace = hourly.workspace if hourly else Path.home() / "orca/workspaces/orca/triage-hourly"
+    hourly_reviews = not mixed_call and ask_state.same_workspace(by, str(hourly_workspace)) and all(
+        backlog_confirmation(reports.get(key.partition(":")[0], {})) for key in keys)
     permissions = {}
     for key in keys:
         ask_id = key.partition(":")[0]
@@ -1025,9 +1093,13 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
             permissions[key] = ClaimPermission(True, "送り元の作業場・端末の記録なし")
             continue
         if gate is None:
-            gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca)
-        if reason := gate.recent_send(sources):
-            permissions[key] = ClaimPermission(False, reason)
+            gate = handoff.lead_gate(since, allow_lead=by, state_file=state_file, orca=orca, sends_only=hourly_reviews)
+        asked = asked_at(report)
+        if reason := gate.recent_send(sources, after=asked):
+            prefix = f"質問の受信（{asked.astimezone(scan_sessions.JST):%H:%M:%S}）以降に " if asked else ""
+            permissions[key] = ClaimPermission(False, prefix + reason)
+        elif backlog_confirmation(report) and ask_state.same_workspace(by, str(hourly_workspace)):
+            permissions[key] = ClaimPermission(True, "Backlog の投稿承認は定時タブで確認")
         elif gate.stopped_watch and ask_id in gate.unseen:
             permissions[key] = ClaimPermission(True, gate.stopped_watch)
         elif not gate.refusal:
@@ -1056,10 +1128,11 @@ def claim_permissions(ids: Iterable[str], entries: list[dict], by: str, since: s
 
 def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: str | None = None, *,
                     state_file: Path | None = None, orca: str | None = None,
-                    claims: dict[str, Claim] | None = None, open_keys: frozenset[str] = frozenset()) -> None:
+                    claims: dict[str, Claim] | None = None, open_keys: frozenset[str] = frozenset(),
+                    mixed_call: bool = False) -> None:
     refused = [f"{key}: {item.reason}" for key, item in claim_permissions(
         sorted(ids), entries, by, since, state_file=state_file, orca=orca,
-        claims=claims, open_keys=open_keys).items() if not item.allowed]
+        claims=claims, open_keys=open_keys, mixed_call=mixed_call).items() if not item.allowed]
     if refused:
         raise ValueError("\n".join([*refused, "指揮が伺うため、この回では重ねて伺わないでください"]))
 
@@ -1067,11 +1140,12 @@ def check_claim_lead(ids: Iterable[str], entries: list[dict], by: str, since: st
 
 def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str],
                   take_over: bool = False, *, expected: tuple[Claim, ...] | None = None,
-                  live_inbox: Path | None = None, session: str | None = None, call: str | None = None) -> list[Claim]:
+                  live_inbox: Path | None = None, session: str | None = None, call: str | None = None,
+                  checked_at: datetime | None = None, pane: str | None = None) -> list[Claim]:
     """Append one claim line per id under a lock, unless another worktree already claims an open ask or
     question they cover: then return those claims and write nothing, so two tabs never both go on to ask."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    stamp = (checked_at or datetime.now().astimezone()).isoformat(timespec="seconds")
     with ExitStack() as locks:
         if live_inbox is not None:
             inbox = locks.enter_context(live_inbox.open("rb"))
@@ -1094,7 +1168,7 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
         if stream is not None:
             fcntl.flock(stream, fcntl.LOCK_EX)
         held = read_claims(path)
-        taken = claim_conflicts(held, ids, by, open_keys)
+        taken = claim_conflicts(held, ids, by, open_keys, pane=pane)
         if session is not None:
             taken = list(dict.fromkeys([*taken, *(claim for ident in ids for claim in overlapping_claims(held, ident, open_keys)
                                                    if claim.session is not None
@@ -1112,6 +1186,8 @@ def record_claims(path: Path, ids: list[str], by: str, open_keys: frozenset[str]
             previous = held.get(claimed) or held.get(claimed.partition(":")[0])
             lead = expected[0].by if expected else previous.lead_takeover if previous and previous.by == by else None
             record: dict[str, str | None] = {"id": claimed, "by": by, "ts": stamp}
+            if claimant_pane := pane or (previous.pane if previous and previous.by == by and not take_over else None):
+                record["pane"] = claimant_pane
             if lead:
                 record["lead_takeover"] = lead
             if session is not None:
@@ -1223,13 +1299,21 @@ def ask_user_question(question: dict) -> dict:
 
 def question_batch(questions: list[PendingQuestion], after: str | None = None,
                    order: list[str] | None = None, claims: dict[str, Claim] | None = None,
-                   provider: str = "claude") -> dict:
+                   provider: str = "claude", *, by: str | None = None, ask_id: str | None = None,
+                   pane: str | None = None) -> dict:
     """The next questions after the id `after` in `order` (every structured question, answered or not, so
     a batch answered since it was printed still pages on), with where each came from and what is left.
     A question another worktree claimed is left out and listed under `claimed`."""
+    import ask_state
+
+    if ask_id is not None:
+        questions = [question for question in questions if question.report["id"] == ask_id]
     claims = claims or {}
     taken = {question.id: claim for question in questions
              if (claim := question_claim(claims, question.report["id"], int(question.id.rsplit(":", 1)[1])))}
+    own = {key for key, claim in taken.items() if by and (not pane or not claim.pane or pane == claim.pane) and (
+        ask_state.same_workspace(claim.by, by) or ask_state.same_workspace(by, claim.by))}
+    taken = {key: claim for key, claim in taken.items() if key not in own}
     claimed = [{"id": question_id, **claim.view()} for question_id, claim in taken.items()]
     pairs = {question.report["id"] for question in questions if backlog_confirmation_pair(question.report)}
     pending = {question.id for question in questions}
@@ -1245,11 +1329,11 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
             raise ValueError(f"no structured question has id {after}")
         place = {question_id: index for index, question_id in enumerate(order)}
         cursor = place[after]
-        ask_id, _, number = after.partition(":")
-        if number == "1" and ask_id in pairs - blocked_pairs:
+        previous_ask, _, number = after.partition(":")
+        if number == "1" and previous_ask in pairs - blocked_pairs:
             cursor -= 1
         questions = [question for question in questions if place.get(question.id, -1) > cursor]
-    batch = questions[:QUESTIONS_PER_BATCH]
+    batch = questions if ask_id is not None else questions[:QUESTIONS_PER_BATCH]
     if batch and batch[-1].report["id"] in pairs and batch[-1].id.endswith(":1"):
         batch.pop()
     left = len(questions) - len(batch)
@@ -1261,7 +1345,8 @@ def question_batch(questions: list[PendingQuestion], after: str | None = None,
         "questions": shown,
         "items": [{"id": question.id, "source": source_of(question.report), "host": question.report.get("host") or "",
                    "handle": question.report.get("handle") or "", "ts": question.report.get("ts") or "",
-                   "issue": question.question.get("issue") or ""} for question in batch],
+                   "issue": question.question.get("issue") or "",
+                   **({"claimed_by_self": True} if question.id in own else {})} for question in batch],
         "remaining": left, "next_after": batch[-1].id if left else None, "claimed": claimed,
         **({"incomplete_backlog_reviews": sorted(incomplete)} if incomplete else {}),
         **({"claude_only_backlog_reviews": sorted(claude_only)} if claude_only else {}),
@@ -1321,7 +1406,6 @@ def held_until_signal(me: str, holds: Path) -> dict[str, str]:
 
 
 def sends_to(me: str, handles: set[str], events: Path) -> dict[str, list[datetime]]:
-    """When this tab sent to each of `handles`, from the send records in orca-board's event log."""
     found: dict[str, list[datetime]] = {handle: [] for handle in handles}
     if not events.exists():
         return found
@@ -1335,6 +1419,77 @@ def sends_to(me: str, handles: set[str], events: Path) -> dict[str, list[datetim
                     and (sent := asked_at(item))):
                 found[item["to"]].append(sent)
     return found
+
+
+BOARD_SENDER = "三浦さん（ボード）"
+BOARD_SENDER_MARKERS = tuple(json.dumps(BOARD_SENDER, ensure_ascii=ascii_only).encode()
+                             for ascii_only in (False, True))
+
+
+def board_sends(events: Path, offset: int) -> tuple[int, list[tuple[str, str]]]:
+    sends = []
+    try:
+        with events.open("rb") as stream:
+            if offset > stream.seek(0, os.SEEK_END):
+                offset = 0
+            stream.seek(offset)
+            for raw in stream:
+                if not raw.endswith(b"\n"):
+                    break
+                offset += len(raw)
+                if (any(marker in raw for marker in BOARD_SENDER_MARKERS) and (item := entry(raw))
+                        and item.get("type") == "send" and item.get("from") == BOARD_SENDER
+                        and item.get("to") and not str(item.get("text") or "").startswith(f"{BOARD_SENDER}からの指示 [")):
+                    sends.append(item)
+    except FileNotFoundError:
+        return offset, []
+    ids = {item["intent_id"] for item in sends if item.get("intent_id")}
+    intents = {}
+    if ids:
+        journal = events.with_name(events.name + ".delivery")
+        try:
+            with journal.open("rb") as stream:
+                for raw in stream:
+                    if (item := entry(raw)) and item.get("type") == "send-intent" and item.get("id") in ids:
+                        intents[item["id"]] = item
+        except FileNotFoundError:
+            pass
+    waits = []
+    for send in sends:
+        at = asked_at(intents.get(send.get("intent_id"), send)) or asked_at(send)
+        if at:
+            waits.append((str(send["to"]), at.isoformat()))
+    return offset, waits
+
+
+def board_replies(events: Path, state: dict, reports: list[dict], new_data: bytes) -> dict[str, tuple[dict, str]]:
+    initial = "offset" not in state
+    offset, new_waits = board_sends(events, state.get("offset", 0))
+    pending: dict[str, list[datetime]] = {}
+    for handle, ts in [*state.get("pending", []), *new_waits]:
+        pending.setdefault(handle, []).append(datetime.fromisoformat(ts))
+    notified = set(state.get("notified", []))
+    replies = {}
+    if pending:
+        fresh = {item.get("id") for raw in new_data.splitlines() if (item := entry(raw))} if initial else set()
+        for report in reports:
+            handle = str(report.get("handle") or "")
+            if (handle not in pending or report.get("kind") != "info" or not (identifier := report.get("id"))
+                    or report.get("step") in ("board-answer", "board-answer-recorded")
+                    or not (reported := asked_at(report))):
+                continue
+            sent = max((at for at in pending[handle] if at <= reported), default=None)
+            if sent is None:
+                continue
+            remaining = [at for at in pending.pop(handle) if at > reported]
+            if remaining:
+                pending[handle] = remaining
+            if identifier not in notified and (not initial or identifier in fresh):
+                replies[identifier] = (report, f"{sent.astimezone():%H:%M} のボードの回答への返事")
+            notified.add(identifier)
+    state.update(offset=offset, pending=[[handle, at.isoformat()] for handle, times in pending.items() for at in times],
+                 notified=sorted(notified))
+    return replies
 
 
 def last_reports(inbox: Path, end: int) -> dict[str, dict]:
@@ -1368,14 +1523,32 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
     return reasons
 
 
-def new_lines(inbox: Path, start: int, data: bytes, me: str | None) -> list[tuple[str, bool]]:
-    """A summary line per new ask and done, and per info this tab waits on (`waited_reasons`) with its reason,
-    each with whether it is an ask."""
-    items = [item for item in map(entry, data.splitlines()) if item]
+def new_lines(inbox: Path, start: int, data: bytes, me: str | None, *,
+              confirmed_through: int = 0,
+              replies: dict[str, tuple[dict, str]] | None = None) -> list[tuple[str, bool]]:
+    """A summary line per new ask, board answer and done, and per info this tab waits on (`waited_reasons`) with its reason,
+    each with whether it needs the short batching interval."""
+    items, ends = [], []
+    end = start
+    for raw in data.splitlines(keepends=True):
+        end += len(raw)
+        if item := entry(raw):
+            items.append(item)
+            ends.append(end)
     waits_on = me and any(item.get("kind") == "info" for item in items)
     reasons = waited_reasons(items, last_reports(inbox, start), me) if waits_on else [None] * len(items)
-    return [(summary_line(item) + (f"  [{reason}]" if reason else ""), item.get("kind") == "ask")
-            for item, reason in zip(items, reasons) if item.get("kind") in WATCHED_KINDS or reason]
+    replies = dict(replies or {})
+    lines = []
+    for item, reason, end in zip(items, reasons, ends):
+        if reply := replies.pop(item.get("id"), None):
+            reason = reply[1]
+        answer = item.get("kind") == "info" and item.get("step") == "board-answer"
+        shared = item.get("kind") in WATCHED_KINDS or answer
+        if (shared and end > confirmed_through) or (reason and not shared):
+            line = summary_line(item) + (f"  [{reason}]" if reason else "")
+            lines.append((line, item.get("kind") == "ask" or answer))
+    lines.extend((f"{summary_line(report)}  [{reason}]", False) for report, reason in replies.values())
+    return lines
 
 
 def batch_line(lines: list[str]) -> str:
@@ -1387,19 +1560,31 @@ def watch_state(cursor: Path) -> Path:
     return cursor.with_name(cursor.name + ".watch.json")
 
 
-def watch_status(cursor: Path) -> dict[str, bool | str | None]:
+def confirmed_watch_state(cursor: Path) -> Path:
+    return cursor.with_name(cursor.name + ".confirmed.json")
+
+
+def watch_cursors(cursor: Path) -> list[Path]:
     cursor = cursor.expanduser()
-    try:
-        with cursor.with_name(cursor.name + ".lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except FileNotFoundError:
-        active = False
-    except BlockingIOError:
-        active = True
-    else:
-        active = False
-    _, _, last_exit = load_watch_state(cursor)
-    return {"active": active, "last_exit_at": last_exit}
+    return [cursor, *(lock.with_name(lock.stem) for lock in cursor.parent.glob(f"{cursor.name}.term_*.lock"))]
+
+
+def watch_status(cursor: Path) -> dict[str, bool | str | None]:
+    active = False
+    exits = []
+    for scoped in watch_cursors(cursor):
+        path = scoped.with_name(scoped.name + ".lock")
+        try:
+            with path.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            pass
+        except BlockingIOError:
+            active = True
+        _, _, last_exit = load_watch_state(scoped)
+        if last_exit:
+            exits.append(last_exit)
+    return {"active": active, "last_exit_at": max(exits, key=datetime.fromisoformat, default=None)}
 
 
 def load_watch_state(cursor: Path) -> tuple[set[str], set[tuple[str, str, str]], str | None]:
@@ -1412,78 +1597,228 @@ def load_watch_state(cursor: Path) -> tuple[set[str], set[tuple[str, str, str]],
 
 
 def save_watch_state(cursor: Path, reminded: set[str], announced: set[tuple[str, str, str]],
-                     open_ids: set[str], last_exit_at: str | None) -> None:
-    temporary = watch_state(cursor).with_name(watch_state(cursor).name + ".tmp")
-    temporary.write_text(json.dumps({"reminded": sorted(reminded & open_ids),
-                                     "announced": sorted(key for key in announced if key[0] in open_ids),
-                                     "last_exit_at": last_exit_at},
-                                    ensure_ascii=False), encoding="utf-8")
-    temporary.replace(watch_state(cursor))
+                     open_ids: set[str], last_exit_at: str | None, *, position: int | None = None) -> None:
+    save_watch_checkpoint(watch_state(cursor), {
+        "reminded": sorted(reminded & open_ids),
+        "announced": sorted(key for key in announced if key[0] in open_ids),
+        "last_exit_at": last_exit_at, "position": position,
+    })
 
 
-def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions) -> None:
-    """Print each new ask and done, and each info this tab waits on, whatever its source, then each ask unanswered
+def save_watch_checkpoint(path: Path, state: dict) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def inherit_lead_watch(cursor: Path, seed: Path, reminded: set[str], announced: set[tuple[str, str, str]]) -> int:
+    initialized = cursor.exists()
+    try:
+        confirmed_through = int(seed.read_text().strip())
+    except FileNotFoundError:
+        if not initialized:
+            raise
+        confirmed_through = 0
+    if not initialized:
+        save(cursor, confirmed_through)
+    for prior in watch_cursors(seed):
+        try:
+            state = json.loads(confirmed_watch_state(prior).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        confirmed_through = max(confirmed_through, state["position"])
+        reminded.update(state["reminded"])
+        announced.update(tuple(key) for key in state["announced"])
+    return confirmed_through
+
+
+def process_parent(pid: int) -> tuple[int, str] | None:
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+        if not out:
+            return None
+        ppid_str, _, comm = out.partition(" ")
+        return (int(ppid_str), Path(comm.strip()).name) if ppid_str.isdigit() else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def effective_parent_pid(ppid: int) -> int:
+    pid = ppid
+    visited: set[int] = set()
+    while pid > 1 and pid not in visited:
+        visited.add(pid)
+        parent = process_parent(pid)
+        if parent is None:
+            return pid
+        grandparent, comm = parent
+        if comm not in ("uv", "env"):
+            return pid
+        pid = grandparent
+    return pid
+
+
+def watch_process_info(pid: int) -> tuple[int, str] | None:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+        if not out:
+            return None
+        ppid_str, _, cmd = out.partition(" ")
+        return (int(ppid_str), cmd.strip()) if ppid_str.isdigit() else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def format_watch_lock_error(cursor: Path, raw: str) -> str:
+    fallback = f"another watch reads {cursor}: stop it before starting this one"
+    if not raw:
+        return fallback
+    try:
+        info = json.loads(raw)
+    except ValueError:
+        return fallback
+    if not isinstance(info, dict) or not isinstance(pid := info.get("pid"), int) or isinstance(pid, bool):
+        return fallback
+    proc = watch_process_info(pid)
+    if proc is None:
+        return fallback
+    live_parent, cmd = proc
+    if "inbox_read.py" not in cmd or "watch" not in cmd.split():
+        return fallback
+    ppid = effective_parent_pid(live_parent)
+    details: list[str] = []
+    if ppid == 1:
+        details.append("親 PID 1＝起動元の shell が終了した孤立プロセス")
+    else:
+        details.append(f"親 PID {ppid}")
+    if started := info.get("started_at"):
+        try:
+            started_label = datetime.fromisoformat(str(started)).astimezone().strftime("%H:%M:%S")
+        except ValueError:
+            started_label = str(started)
+        details.append(f"{started_label} 開始")
+    if handle := info.get("handle"):
+        details.append(f"端末 {handle}")
+    meta = f"（{'、'.join(details)}）" if details else ""
+    return (f"another watch reads {cursor}: PID {pid}{meta}。"
+            f"kill {pid} で止めてから起動してください"
+            "（命令行は inbox_read.py watch なので pkill -f 'inbox watch' は一致しません）")
+
+
+def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, seed: Path | None = None,
+          acknowledge: bool = False) -> None:
+    """Print each new ask, board answer and done, and each info this tab waits on, whatever its source, then each ask unanswered
     `remind_after` minutes, once per ask; the lines that come within `batch_seconds` go out as one line, or within
-    `hold_seconds` while none of them is a new ask.
+    `hold_seconds` while none of them is a new ask or board answer.
     The cursor and the reminded asks are saved only once that line is out, so a watch stopped earlier misses
     nothing; with `exit_on_event` the watch then ends."""
-    if not cursor.exists():
+    if not (cursor.exists() or seed and seed.exists()):
         raise ValueError(f"watch reads only after an initialized cursor: run initialize with "
-                         f"TRIAGE_READ_OFFSET={cursor} first")
+                         f"TRIAGE_READ_OFFSET={seed or cursor} first")
+    if acknowledge and seed is None:
+        raise ValueError("--acknowledge requires the lead watch cursor and an Orca terminal")
     # The tab starts the watch again each time it ends; a second one would print every line twice.
-    with cursor.with_name(cursor.name + ".lock").open("a") as lock:
+    with cursor.with_name(cursor.name + ".lock").open("a+", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError(f"another watch reads {cursor}: stop it before starting this one") from None
-        me = os.environ.get("ORCA_TERMINAL_HANDLE")
-        if not me:
-            print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・done だけを出す）",
-                  file=sys.stderr)
-        reminded, announced, last_exit = load_watch_state(cursor)
-        position = saved = int(cursor.read_text().strip())
-        batch: list[str] = []
-        urgent = False
-        batch_started = 0.0
-        while True:
-            data = bytes_after(inbox, position)
-            complete = complete_end(data)
-            tagged = new_lines(inbox, position, data[:complete], me) if complete else []
-            lines = [line for line, _ in tagged]
-            urgent = urgent or any(ask for _, ask in tagged)
-            position += complete
-            now = datetime.now().astimezone()
-            claims = read_claims(claims_path())
-            asks = open_asks(inbox_entries(inbox), answered_ids(answers))
-            for ask in asks:
-                claim = ask_claim(ask, claims)
-                if claim:
-                    if (key := (ask.report["id"], claim.by, claim.at)) not in announced:
-                        announced.add(key)
-                        lines.append(f"伺い中 {claim.by}: {summary_line(ask.report)}")
-                    continue
-                age = minutes_since(ask.at, now)
-                if age is not None and age >= options.remind_after and ask.report["id"] not in reminded:
-                    reminded.add(ask.report["id"])
-                    lines.append(f"unanswered {age} min: {summary_line(ask.report)}")
-            if lines and not batch:
-                batch_started = time.monotonic()
-            batch.extend(lines)
-            gather = options.batch_seconds if urgent else max(options.batch_seconds, options.hold_seconds)
-            if options.once or not batch or time.monotonic() - batch_started >= gather:
-                if batch:
-                    print(batch_line(batch), flush=True)
-                if batch or position != saved:
-                    save(cursor, position)
-                    if batch and options.exit_on_event:
-                        last_exit = now.isoformat(timespec="seconds")
-                    save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks}, last_exit)
-                    saved = position
-                if options.once or batch and options.exit_on_event:
+            lock.seek(0)
+            raise ValueError(format_watch_lock_error(cursor, lock.read().strip())) from None
+        lock_info = {
+            "pid": os.getpid(),
+            "ppid": os.getppid(),
+            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "handle": os.environ.get("ORCA_TERMINAL_HANDLE") or "",
+        }
+        lock.seek(0)
+        lock.truncate()
+        lock.write(json.dumps(lock_info, ensure_ascii=False))
+        lock.flush()
+        try:
+            if acknowledge:
+                state_file = watch_state(cursor)
+                state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+                if (position := state.get("position")) is None:
+                    raise ValueError("this terminal has no watch notification to acknowledge")
+                save_watch_checkpoint(confirmed_watch_state(cursor), state)
+                print(f"acknowledged watch notifications through {position}")
+                return
+            reminded, announced, last_exit = load_watch_state(cursor)
+            confirmed_through = inherit_lead_watch(cursor, seed, reminded, announced) if seed is not None else 0
+            me = os.environ.get("ORCA_TERMINAL_HANDLE")
+            if not me:
+                print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
+                      file=sys.stderr)
+            position = saved = int(cursor.read_text().strip())
+            board_checkpoint = cursor.with_name(cursor.name + ".board-replies.json")
+            try:
+                board = json.loads(board_checkpoint.read_text(encoding="utf-8")) if me else {}
+            except FileNotFoundError:
+                board = {}
+            saved_board = board.copy()
+            batch: list[str] = []
+            urgent = False
+            batch_started = 0.0
+            while True:
+                if options.exit_on_event and effective_parent_pid(os.getppid()) == 1:
                     return
-                batch = []
-                urgent = False
-            time.sleep(options.interval)
+                data = bytes_after(inbox, position)
+                complete = complete_end(data)
+                entries = inbox_entries(inbox, through=position + complete)
+                replies = board_replies(events_path(), board, entries, data[:complete]) if me else {}
+                tagged = new_lines(inbox, position, data[:complete], me, confirmed_through=confirmed_through,
+                                   replies=replies)
+                lines = [line for line, _ in tagged]
+                urgent = urgent or any(immediate for _, immediate in tagged)
+                position += complete
+                now = datetime.now().astimezone()
+                claims = read_claims(claims_path())
+                asks = open_asks(entries, answered_ids(answers))
+                for ask in asks:
+                    claim = ask_claim(ask, claims)
+                    if claim:
+                        if (key := (ask.report["id"], claim.by, claim.at)) not in announced:
+                            announced.add(key)
+                            lines.append(f"伺い中 {claim.by}: {summary_line(ask.report)}")
+                        continue
+                    age = minutes_since(ask.at, now)
+                    if age is not None and age >= options.remind_after and ask.report["id"] not in reminded:
+                        reminded.add(ask.report["id"])
+                        lines.append(f"unanswered {age} min: {summary_line(ask.report)}")
+                if lines and not batch:
+                    batch_started = time.monotonic()
+                batch.extend(lines)
+                gather = options.batch_seconds if urgent else max(options.batch_seconds, options.hold_seconds)
+                if options.once or not batch or time.monotonic() - batch_started >= gather:
+                    if batch:
+                        print(batch_line(batch), flush=True)
+                        if options.exit_on_event:
+                            last_exit = now.isoformat(timespec="seconds")
+                        save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks}, last_exit,
+                                         position=position)
+                    if batch or position != saved:
+                        save(cursor, position)
+                        saved = position
+                    if board != saved_board:
+                        save_watch_checkpoint(board_checkpoint, board)
+                        saved_board = board.copy()
+                    if options.once or batch and options.exit_on_event:
+                        return
+                    batch = []
+                    urgent = False
+                time.sleep(options.interval)
+        finally:
+            lock.seek(0)
+            lock.truncate()
+            lock.flush()
 
 
 def owner_line(run: dict) -> str:
@@ -1530,7 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
                              "the cursor stands: print each match's header (id, time, source; acknowledged ones "
                              "marked 既読) and the lines holding WORD")
     watch_command = actions.add_parser(
-        "watch", help="the lead's watch: print a summary line per new ask and done, and per info this tab "
+        "watch", help="the lead's watch: print a summary line per new ask, board answer and done, and per info this tab "
                       "($ORCA_TERMINAL_HANDLE) waits on: from a lane on hold until its release signal "
                       "(send --hold-until signal:<this tab>), or a lane's first report since this tab sent to it; "
                       "print `unanswered <n> min: <line>` once per ask left unanswered --remind-after minutes; "
@@ -1539,13 +1874,15 @@ def main(argv: list[str] | None = None) -> int:
     watch_command.add_argument("--batch-seconds", type=float, default=30,
                                help="seconds to gather lines into one line (default: %(default)s)")
     watch_command.add_argument("--hold-seconds", type=float,
-                               help="seconds to keep lines other than a new ask before they go out; a new ask "
-                                    f"sends them at once (default: {WAKING_HOLD_SECONDS} with --exit-on-event, "
+                               help="seconds to keep lines other than a new ask or board answer; either "
+                                    f"uses --batch-seconds (default hold: {WAKING_HOLD_SECONDS} with --exit-on-event, "
                                     "whose line wakes the tab; otherwise 0, the --batch-seconds behavior)")
     watch_command.add_argument("--remind-after", type=int, default=REMIND_AFTER_MINUTES,
                                help="minutes before an unanswered ask is named (default: %(default)s)")
     ending = watch_command.add_mutually_exclusive_group()
     ending.add_argument("--once", action="store_true", help="read once and exit")
+    ending.add_argument("--acknowledge", action="store_true",
+                        help="confirm this lead terminal's last watch notification after reading its output")
     ending.add_argument("--exit-on-event", action="store_true",
                         help="exit after the first line: run it as a background command, which has no deadline "
                              "in a local session and wakes the tab when it exits, and start it again then")
@@ -1572,24 +1909,31 @@ def main(argv: list[str] | None = None) -> int:
     answered.add_argument("--note", default="", help="why, kept with the record")
     answered.add_argument("--decision", action="append", default=[], metavar="KEY=ANSWER",
                           help="answer each decision of a keyed handoff explicitly; repeat per key")
+    answered.add_argument("--decision-file", type=Path, action="append", default=[], metavar="FILE",
+                          help="answers to this handoff's keys as lead_decisions.py record-many JSON Lines; repeat per file")
     answered.add_argument("--state-file", type=Path, default=Path("~/.cache/orca-session-triage/hourly-state.json"))
     answered.add_argument("--handed-off-file", type=Path, default=Path("~/.cache/orca-session-triage/handed-off.jsonl"))
     answered.add_argument("--handoffs-dir", type=Path, default=Path("~/.cache/orca-session-triage/handoffs"))
     answer_evidence.add_arguments(answered)
     claim = actions.add_parser("claim", help="record that a worktree is asking the user these asks now, before "
                                              "it asks: open-asks marks them 伺い中, watch stops reminding of "
-                                             "them, and questions leaves them out")
-    claim.add_argument("ids", help="comma-separated ask ids, or <ask id>:<question number>")
+                                             "them, and questions omits them unless --by matches. Each claimed "
+                                             "Backlog review pair also prints one AskUserQuestion JSON line")
+    claim.add_argument("ids", nargs="+", help="ask IDs separated by spaces or commas; use <ask id>:<question number> for one question")
     claim.add_argument("--by", required=True, help="the worktree asking them")
     claim.add_argument("--take-over", action="store_true",
                        help="claim them even though another worktree claims one; only when it is not asking")
     claim.add_argument("--since", metavar="HH:MM|ISO",
-                       help="refuse if the lead sent to any of these worktrees at or after this time")
+                       help="refuse lead sends at or after both this time and the ask")
     questions = actions.add_parser(
         "questions", help="print, as JSON, the next 4 unanswered structured questions: `questions` to pass to "
                           "AskUserQuestion, `items` naming each one's id and source, `remaining`, and "
                           "`next_after` for the following batch")
-    questions.add_argument("--after", metavar="ID", help="start after this question id (a batch's next_after)")
+    page = questions.add_mutually_exclusive_group()
+    page.add_argument("--after", metavar="ID", help="start after this question id (a batch's next_after)")
+    page.add_argument("--id", action="append", metavar="ASK_ID[,ASK_ID]",
+                      help="only the named asks' unanswered questions, without pagination; repeat or separate IDs with commas")
+    questions.add_argument("--by", metavar="WORKTREE", help="include this worktree's own claims")
     from triage_providers import PROVIDERS
     questions.add_argument("--provider", choices=PROVIDERS, default="claude",
                            help="format the batch for the provider's native input tool")
@@ -1632,11 +1976,17 @@ def main(argv: list[str] | None = None) -> int:
             (read_ids if args.ids else read_text if args.text is not None else read)(inbox, cursor, options)
             return 0
         if args.action == "watch":
+            lead_cursor = None
+            handle = os.environ.get("ORCA_TERMINAL_HANDLE", "")
+            if cursor.expanduser() == LEAD_WATCH_CURSOR.expanduser() and re.fullmatch(r"term_[\w-]+", handle):
+                lead_cursor = cursor.expanduser()
+                cursor = lead_cursor.with_name(f"{lead_cursor.name}.{handle}")
             watch(inbox, cursor, answers_path(), WatchOptions(
                 once=args.once, exit_on_event=args.exit_on_event, interval=args.interval,
                 batch_seconds=args.batch_seconds, remind_after=args.remind_after,
                 hold_seconds=args.hold_seconds if args.hold_seconds is not None
-                else WAKING_HOLD_SECONDS if args.exit_on_event else 0))
+                else WAKING_HOLD_SECONDS if args.exit_on_event else 0), seed=lead_cursor,
+                  acknowledge=args.acknowledge)
             return 0
         if args.action == "lane-answers":
             import lane_input
@@ -1665,14 +2015,16 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "claim":
                 if not args.by.strip():
                     raise ValueError("--by names the worktree asking")
-                ids = checked_answer_ids(args.ids, entries)
-                paired = {item["id"] for item in entries if item.get("id") and backlog_confirmation_pair(item)}
+                ids = checked_answer_ids(",".join(args.ids), entries)
+                paired = {item["id"]: item for item in entries if item.get("id") and backlog_confirmation_pair(item)}
                 ids = list(dict.fromkeys(key.partition(":")[0] if key.partition(":")[0] in paired else key
                                          for key in ids))
                 by = args.by.strip()
+                pane = claimant_pane()
                 permissions = claim_permissions(ids, entries, by, args.since, now=now, claims=claims,
                                                 open_keys=open_keys, take_over=args.take_over)
                 claimed = 0
+                reviews = []
                 for ident, permission in permissions.items():
                     if not permission.allowed:
                         print(f"inbox-read: claim 拒否 {ident} | {permission.reason}。重ねて伺わないでください",
@@ -1680,7 +2032,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     try:
                         taken = record_claims(claims_path(), [ident], by, open_keys, args.take_over,
-                                              expected=permission.previous, live_inbox=inbox if any(
+                                              checked_at=now, expected=permission.previous, pane=pane, live_inbox=inbox if any(
                                                   entry.get("id") == ident.partition(":")[0]
                                                   and backlog_confirmation(entry) for entry in entries) else None)
                     except ValueError as error:
@@ -1692,8 +2044,12 @@ def main(argv: list[str] | None = None) -> int:
                               "（伺っていないと分かったときだけ --take-over）", file=sys.stderr)
                         continue
                     print(f"claim 記録 {ident} | {permission.reason}")
+                    if ident in paired:
+                        reviews.append({"questions": [ask_user_question(q) for q in questions_of(paired[ident])]})
                     claimed += 1
                 print(f"claimed: {claimed} by {by}")
+                for review in reviews:
+                    print(json.dumps(review, ensure_ascii=False))
                 return 0 if claimed == len(permissions) else 2 if claimed else 1
             elif args.action == "answered":
                 already_answered = 0
@@ -1716,24 +2072,7 @@ def main(argv: list[str] | None = None) -> int:
                     ids = [ask.report["id"] for ask in earlier
                            if answer_evidence.answers_to(ask.report, found, ask.open_questions, shared)]
                     refused = [ask for ask in earlier if ask.report["id"] not in ids]
-                import answer_sync
-                decisions = {}
-                for value in args.decision:
-                    key, sep, text = value.partition("=")
-                    if not sep or not key.strip() or not text.strip() or key.strip() in decisions:
-                        raise ValueError("--decision requires one nonempty KEY=ANSWER per key")
-                    decisions[key.strip()] = text.strip()
-                required = answer_sync.handoff_keys(ids, entries, args.handed_off_file.expanduser(),
-                                                    args.handoffs_dir.expanduser())
-                if required - decisions.keys():
-                    raise ValueError("keyed handoff requires --decision KEY=ANSWER for each key: "
-                                     + ", ".join(sorted(required)))
-                if decisions:
-                    answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions,
-                                       state_file=args.state_file, decisions_file=args.decisions_file,
-                                       handed_off_file=args.handed_off_file)
-                elif ids:
-                    record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
+                record_inbox_answers(args, ids, entries)
                 print(f"answered: {len(ids) + already_answered}")
                 for ask in refused:
                     print(f"not marked, no answer after it names this ask or each open question: "
@@ -1746,10 +2085,18 @@ def main(argv: list[str] | None = None) -> int:
                           file=sys.stderr)
                     return 1
             elif args.action == "questions":
+                selected: list[str | None] = [None]
+                if args.id:
+                    if any(":" in value for value in args.id):
+                        raise ValueError("--id requires ask IDs without question numbers")
+                    selected = list(checked_answer_ids(",".join(args.id), entries))
                 order = [question.id for question in pending_questions(
-                    open_asks(entries, frozenset(), include_superseded=True))]
-                print(json.dumps(question_batch(pending_questions(asks), args.after, order, claims, args.provider),
-                                 ensure_ascii=False, indent=2))
+                    open_asks(entries, frozenset(), include_superseded=True))] if args.after else None
+                pending, pane = pending_questions(asks), claimant_pane()
+                for ask_id in selected:
+                    print(json.dumps(question_batch(pending, args.after, order, claims, args.provider,
+                                                    by=args.by, ask_id=ask_id, pane=pane),
+                                     ensure_ascii=False, indent=2 if len(selected) == 1 else None))
             elif args.json or args.out:
                 claims = checked_claims(claims, now, args.orca, args.claude_projects)
                 asks = close_held_notices(asks, answers_path())

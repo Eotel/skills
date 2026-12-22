@@ -69,17 +69,21 @@ completion notice names (the notice carries no output). A Monitor stops after
 30 minutes at most, `persistent` included; in a local session a background
 command has no deadline and wakes the tab when it exits. With `--exit-on-event`
 the watch lets a done, a waited info, a reminder or 伺い中 wait up to 10 minutes for the
-next notice, so one wake covers several; a new ask ends the wait at once. One watch reads the
-cursor at a time: a second one is refused while the first runs. The cursor is
-the lead's own, which `initialize` starts once (watch
-refuses a missing one, and refuses to run without `TRIAGE_READ_OFFSET`, so it
-never skips `info` on the scheduled run's cursor).
+next notice, so one wake covers several; a new ask or board answer switches to the short batch interval.
+Initialize `lead-watch.offset` once. After reading a watch's output, run
+`TRIAGE_READ_OFFSET="$HOME/.cache/orca-session-triage/lead-watch.offset" scripts/inbox_read.py watch --acknowledge`
+in the same Orca terminal before restarting the watch. A replacement terminal skips acknowledged
+shared notifications, reminders and claim notices. It still checks for replies to its own sends.
+Unacknowledged notifications can appear again after handover.
+One watch per terminal can run at a time.
+Claim a question before presenting it. Only the terminal that acquired the claim can proceed.
 When the lead's watch stops with unread asks, the hourly run may claim them.
 `claim --take-over` can also take an unread ask claimed by the lead for at
-least 15 minutes. Recent lead sends to an ask's source still block its claim.
+least 15 minutes. Recent lead sends to an ask's source still block its claim
+if sent at or after the ask.
 Confirm each recorded ID in the output before presenting a batch. Exit 2
 indicates a partial batch and exit 1 indicates that every claim was refused.
-It prints every new `ask` and `done`, whatever its source, as a summary line;
+It prints every new `ask`, board answer (`info` with `step=board-answer`) and `done`, whatever its source, as a summary line;
 each `info` the lead waits on, with why: from a lane held until the lead's release
 signal (`send --hold-until signal:<the lead's handle>`), or a lane's first report
 since the lead sent to it; and `unanswered <n> min: <line>` once per ask left
@@ -123,12 +127,35 @@ open question, or a delivered answer. It names the rest with the answers that
 mention only the lane or its PR numbers: confirm each one, then mark it by id.
 When rephrasing a lane's question for AskUserQuestion, include its ask ID in the
 question. Use `<ask id>:<number>` for a specific question in a multi-question ask.
-Never rephrase a backlog-post confirmation (an ask whose `backlog_report` phase is
-`review`), and do not add a `後続` citation to it: backlog-post permits the post
-only for an answer to the question and option exactly as `inbox_read.py questions`
-prints them, read from the transcripts of the worktrees its `approval_worktrees`
-lists. The AskUserQuestion hook refuses a question bound to such an ask whose
-text, option labels or `multiSelect` differ, and names the question to ask.
+The lead asks on Orca Board with `triage-notify --kind ask --waits-on 三浦さん --questions`.
+Split multiple selections into single-choice questions. Leave a lane’s answerable ask on the board.
+For an ordinary ask that requires the user's decision (for example a production write),
+a missing `waits_on` labels it as waiting on the lead even when the board can accept an answer.
+Use `"$ORCA_BRIEFS_BIN/send" "$handle" --file "$request"` without `--ask` to request
+re-registration from its author. State that this grants no approval. The author checks that
+the ask is still open and runs `"$ORCA_BRIEFS_BIN/triage-notify" --kind ask --waits-on 三浦さん --withdraws "$id" --questions "$questions" --file "$body"`
+with the original text and choices. For partially answered asks, replace only the remaining parts by ID.
+To add advice to the current ask, run `python3 ~/ghq/github.com/Eotel/orca-board/orca_board/commitments.py annotate "$id" "$note"`.
+For a formal Backlog posting confirmation (`backlog_report` phase `review`),
+collect the posting decision and the separate supplement answer together.
+
+- **Orca Board posting confirmation.** Have the user submit both answers from
+  the confirmation detail screen. For `backlog-post` to accept the
+  `orca-board backlog review` record as approval, the review ID and digest must
+  match the confirmation, both answers must be valid, and the posting decision
+  must be `この内容で投稿を許可`.
+- **Hourly Claude tab.** Use a worktree listed in `approval_worktrees`, even
+  while the lead watch runs. Claim the original questions with
+  `scripts/inbox_read.py claim "$id" --by triage-hourly` and send the scheduled
+  handoff. Pass the JSON line printed for the pair directly to AskUserQuestion.
+  To retrieve the pair again, use the `questions` array from
+  `scripts/inbox_read.py questions --id "$id" --by triage-hourly`.
+  `backlog-post` checks the answers in the authorized worktree's transcript.
+  Keep the question text, option labels, and `multiSelect` exactly as printed
+  and omit any `後続` citation. The AskUserQuestion hook rejects mismatches and
+  names the question to ask. For this tab, follow the paired-question handoff
+  below.
+
 If the Backlog confirmation includes a separate question for additional instructions, use both
 questions in a dedicated Claude Code AskUserQuestion call and relay the two answers with their
 question numbers. The Codex question reader lists these confirmations under
@@ -142,10 +169,15 @@ each hourly question whose `covers` names that ask and each known
 questions they cover; a whole-ask question waits for every part. A correction to one part
 updates that part even after the whole ask was delivered. The inbox keeps delivery history
 and reuses the recorded wording and time when the same session relays it.
-For a handoff with decision keys, `inbox_read.py answered` requires
-`--decision KEY=ANSWER` for every key and writes those answers to
-`lead_decisions.py`. New decision text is checked against its recording time.
-A replay of an identical decision uses its existing time. Missing answers write nothing and print the keys.
+For a handoff with decision keys, `scripts/inbox_read.py answered` counts
+explicit decisions recorded after the handoff. Supply the remaining keys with
+`--decision KEY=ANSWER` or `--decision-file FILE` in the JSON Lines format of
+`scripts/lead_decisions.py record-many`. If any are missing, the command prints
+a template path and retry commands without recording answers.
+Replaying a file without timestamps for the same handoff preserves later corrections.
+If a related hourly question already has an answer, correct it first with
+`scripts/hourly_state.py answered` and `--replace-reason-file`. Then update the handoff
+with `scripts/inbox_read.py answered` using `--decision KEY=ANSWER` or a new `decided_at` in the file.
 
 For a decision from before delivery provenance was recorded, a matching `send --ask` entry
 with the same answer and timestamp identifies an automatic decision. If the logs do not establish
@@ -242,17 +274,16 @@ At the start, run
 `~/.claude/skills/orca-session-triage/scripts/hourly_read.py`.
 It runs cleanup, lead-state, open-asks, unanswered decisions, pending hourly
 state, the last handoff, scan, backlog-watch, Asana status, topic checks, and
-tracker gaps in parallel. After a successful scan it runs stale-asks against that scan,
-and `close-finished`, which closes the closable tabs of finished worktrees and
-names each tab they keep (`references/cleanup.md`, "Closing tabs in a kept
-worktree"). Each
-invocation prints its unique directory under `~/.cache/orca-session-triage/reads`
+tracker gaps in parallel. After a successful scan it runs stale-asks,
+requests-needing-owner, and pr-followups against that scan. Each invocation
+prints its unique directory under `~/.cache/orca-session-triage/reads`
 and writes `results.json` there; its last line prints that path and shape.
 `results.json` is a JSON array (not an object) with one record per command,
 each with the keys `name`, `command`, `exit_code`, `stdout` and `stderr` (paths
 of the command's output files), `result` (the path of its JSON result, or
 null), `error`, `retry`, `compared_to`, `changes`, `read_at` (Unix seconds),
-`next_offset`, and `gh_warning`. At startup the command reads the effective API login with
+`next_offset`, `gh_warning`, `started_at`, `finished_at` (Unix seconds), and
+`elapsed_seconds`. At startup the command reads the effective API login with
 `gh api user --jq .login`. A login other than Eotel or a failed lookup appears at the
 start of standard output and on the GitHub reads in `results.json`. Standard output lists
 the exit codes, one line per open ask, the stale-asks summary, and the read
@@ -263,19 +294,39 @@ runs once more with that timeout. A scan that exits 124 at any load retries once
 the connection to GitHub responds.
 Backlog Watch keeps exit 124 when its notification cursor advanced or could
 not be checked. Its initial output remains available.
-The record retains the original and retry output and exit codes. A successful
-scan, including a successful retry, runs stale-asks, requests-needing-owner,
-pr-followups, and close-finished. If the scan times out and cannot be recovered,
-the output shows an `--resume-scan` command for running those four commands against a
-complete saved scan. Inspect every nonzero or
+The record retains the original and retry output, timing, and exit codes.
+If the scan times out and cannot be recovered, the output shows an
+`--resume-scan` command that runs the followups against a complete saved scan.
+Inspect every nonzero or
 skipped exit status before using the results.
 If Claude Code moves the command to the background, wait for its final
 `results:` line before consuming the read.
+
+After publishing that line, the reader starts `close-finished` in a separate
+process using the same scan. The `close-finished` record in `results.json` links
+to `cleanup-result.json` for the final exit code and timing. See
+`cleanup-summary.log` for the summary and
+`close-finished.stdout` for individual outcomes and the deferred count.
+`close-finished.stderr` records exclusions for open board items. The cleanup
+process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
+and the available cleanup outcomes. It rechecks current board protections before
+including a worktree in either file. If the board check fails, the run records
+the error in `cleanup-result.json` and does not publish a cleanup ask.
+`hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
+`--dir` it uses that run and exits 3 for a pending result or lock contention.
+An overlapping run leaves the previous completed cleanup available. Group the
+remaining requests into one ask for Miura-san and include the recommended
+choice first. See `cleanup.md` for the checks performed before closing tabs or
+removing worktrees.
 
 For an individual read, `inbox_read.py open-asks --out FILE`,
 `handoff.py lead-state --out FILE`, and `hourly_state.py stale-asks --from
 SCAN_JSON --out FILE` publish complete JSON atomically without stdout.
 `open-asks --out` implies JSON. `stale-asks --summary` is a separate text mode.
+To inspect saved results, run `scripts/hourly_read.py show NAME [--state STATE] [--key KEY]`.
+The commands at the end of the report specify the run directory with `--dir`.
+Without it, `show` uses the current run. Each line gives the key, state, JST
+timestamp if recorded, and the first 160 characters.
 
 `cleanup_hourly_tabs.py` checks Orca's run, terminal and agent records before closing previous
 scheduled tabs. Each per-tab `keep` or `closed` line includes the run's scheduled
@@ -304,9 +355,14 @@ line of its final message that asks the user something as
 `carry: HANDLE: LINE`; add each to this run's list of what awaits the user
 (the handoff, when another tab leads). When Orca has no provider session ID,
 the script requires one transcript whose scheduled prompt matches the run's
-start time. A tab Orca detached from
-the window (`orphaned`) whose run recorded no pane is matched by the provider
-session Orca's agent hooks saved for its recorded pane. Each tab gets one
+start time. When a run has no pane key, cleanup matches a connected tab by
+the provider session ID and transcript saved by Orca's agent hooks. It requires
+a unique match and a live agent record for that pane. If several connected
+tabs share the conversation, only a pane explicitly named in the run can
+close. For a detached tab
+(`orphaned`), the saved pane record and matching transcript suffice.
+The latest run, tabs with an open inbox ask or active hold, and interrupted
+sessions stay open. Each tab gets one
 `closed:` or `keep:` line with the reason. Inspect `keep:` output and retry on
 a later hourly run; leave the workspace open.
 
@@ -352,9 +408,11 @@ to three days away, and deadline changes made by someone else in the last
 24 hours. Use these alerts in the hourly report. Route tracker fixes from
 the `gaps` rows.
 
-Use the `顧客への未返信の候補` list in the same summary for the final report.
-The run saves the keys in `customer-reply-candidates.json`. It includes Backlog Watch
-`返信` and `担当確認` rows and tracker deadlines of today or earlier in Japan.
+Use the `最終報告の『顧客への未返信』に書く課題キー` list in the same summary for the final report.
+The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
+`返信` and `担当確認` rows, tracker deadlines of today or earlier in Japan (`期限`), and unstarted (`未対応`) Backlog gaps assigned to me (`mine: 1`, `need: 対応`) with no workspace (`書いた workspace なし`) unless marked `ignored` by a `tracker:<KEY>` `放置` decision.
+For `返信` rows whose `request_id` matches the previous run, `queue` carries over `first_seen_at`, valid `artifact`, and `previous_presentations` while requiring a fresh presentation record for the current run; a newer customer comment resets the item to `pending`.
+Before running reads, `hourly_read.py` checks `later_runs` and exits with code 3 when a later non-`skipped_precheck` scheduled run already started (pass `--force` to override).
 
 The 15-minute stall check also reports new external Backlog comments on issues
 written to by a worktree classified as blocked or waiting. When the comment is
@@ -398,7 +456,8 @@ keys only after that check passes, so a refused handoff is not counted.
 `--decision-ask KEY=ID` binds a decision to its inbox ask (repeat per key).
 The lead defaults to the shared state's appointed worktree; `--lead-worktree`
 overrides it, and `--state-file` selects the shared state for both `send` and
-`lead-state`. `handoff.py lead-state` prints JSON with `worktree` (path),
+`lead-state`. Both display timestamps in JST (+09:00).
+`handoff.py lead-state` prints JSON with `worktree` (path),
 `agents` (states and stop times), `final` (the lead's newest message of its
 own and its time, also while a turn runs or after an API error such as a usage
 limit ended it), `api_error` (that error's text, or null), `transcript` (the
@@ -595,6 +654,12 @@ until the lead observes that its recorded symptom is gone. Then:
   (a decision shown in its text, a wait carried from an earlier run) with
   `hourly_state.py presented`, so the next run reads it from `pending` and
   `stale-asks` as 提示済み・未回答 instead of from this run's transcript.
+  Use the item's `stale-asks` `id` as the key, and for an `unasked` row
+  (`row:<identity>`) its `since` too, so the next `stale-asks` shows the row
+  once. Do not make a new key for a wait that already has one. When the lane
+  has spoken again and its `row:` key is still open with the earlier
+  last-message `since`, `presented` refuses it: close the earlier wait with
+  `presented-close`, then record the new one.
 - When nothing needs the user, end with one line and no question.
 - Last, run `~/.claude/skills/orca-session-triage/scripts/hourly_state.py
   comment --result "<what the run did>"`, so the board shows the last run
@@ -667,12 +732,21 @@ cursors. After this change is merged and installed, run
 once, then `status-alerts` and inspect `~/.cache/orca-briefs/triage-alert.log`.
 Activation starts at the current complete inbox line; later arrivals are
 notified. Existing reports remain available to the hourly reader.
+The same service saves new `done` reports in its cleanup queue and checks
+them six minutes after the report timestamp. It retries connection failures and
+retains the queue across service restarts. It verifies the sender tab and merged PR, then
+uses the checks in [Closing worktrees](cleanup.md). The worker logs its result
+to `triage-alert.log` while ask notifications continue. Restart the existing
+alert service after updating the skill so it loads the worker:
+`launchctl kickstart -k "gui/$(id -u)/com.eotel.orca-session-triage.alert"`.
 
 With terminal-notifier 3.x (nix-config installs it through zerobrew), pressing
 the notification runs `orca terminal switch` for the sender's agent tab, adding
 `--environment` when the ask came from a paired Mac. Without it, or when the tab
-is gone, the notification only shows the ask. Activation records the PATH of
-`orca` and `terminal-notifier`, so after installing terminal-notifier run
+is gone, the notification only shows the ask. Activation resolves `gh` and adds
+its directory to the service PATH for the merged-PR checks. The PATH also includes
+`orca`, `terminal-notifier`, and `/usr/local/bin` (for `docker`). After installing
+terminal-notifier or updating the service PATH, run
 `launchctl bootout gui/$(id -u)/com.eotel.orca-session-triage.alert`, remove
 `~/Library/LaunchAgents/com.eotel.orca-session-triage.alert.plist`, and run
 `activate-alerts` again. On a Mac where `terminal-notifier -diagnose` reports
@@ -693,7 +767,11 @@ once and allow notifications; a request from a terminal tab is refused.
 3. 運用担当者へ未提示、提示済み・未回答、回答後も次の作業が停滞している
    依頼を確認する。最新の回答、決定、実際の着手で解消した項目を除き、
    元の質問 ID、決定キー、依頼 ID を再利用する。
-4. 未解消分は定時の報告で運用担当者に直接提示する。未提示の項目を先にし、
+4. 定時の報告には `waiting-list.md` の一覧から解消した項目を除いて貼り付ける。
+   「予約の復旧確認」では予定していた処理の実行履歴を確認し、未実行なら復旧の要否を報告する。
+   保存済みの結果から再生成するには
+   `scripts/hourly_state.py waiting-list --from stale-asks.json --out waiting-list.md` を使う。
+   受信箱の回答や取り下げは解消の候補として確認する。未提示の項目を先にし、
    課題リンク、停滞内容、最終更新と経過時間、必要な回答または次の作業、
    担当を記載する。長い一覧は5件ずつに分ける。提示済みの項目は一覧に残し、
    新しく判断が必要な項目だけ推奨と理由を添えて質問する。
@@ -703,21 +781,33 @@ once and allow notifications; a request from a terminal tab is refused.
 
 顧客の最新依頼ごとに、依頼に対応する Backlog の返信コメントを確認する。
 未返信の依頼は毎時の冒頭で「この課題にどう回答するか」として提示する。
-事実を確認できたら回答案を、確認待ちなら理由、次の担当、途中報告案を提示する。
+事実を確認できたら回答案を、確認待ちなら理由、次の担当、途中報告案を提示し、
+`~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py` で
+`customer-reply-candidates.json` のキューに成果物と三浦さんへの提示記録を保存する。
+- 回答案の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --draft-file <FILE>`（または `--draft`）
+- 確認待ちの記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --waiting-reason <理由> --next-owner <次の担当> --interim-report-file <FILE>`（または `--interim-report`）
+- 提示記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py present --file <PATH> --key <KEY> --channel ask_user_question|report|board_ask|backlog_prepare_report [--ref <ID>]`（`record` に `--present-channel` を添えて同時に記録することもできる。成果物を後から差し替えた場合は再提示が必須で、`--channel report` は最終報告本文に回答案または確認待ち 3 項目の記載があることを照合する）
+- 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH> [--report-file <REPORT.md>]`（未処理や `backlog-watch` 取得失敗が残れば終了コード 1。`--channel report` の提示は `--report-file` または Stop hook で課題キーごとの記載範囲に成果物があることを照合するまで未確認になる）
 実際の返信コメントか、その依頼に対する運用担当者の明示的な除外
 （「こちらで返信する」「返信不要」など）を確認するまで、同じ判断依頼 ID を
 毎回掲載する。既読、担当設定、下書き、指揮への引き継ぎ、将来の期限、
 依存タスクや本番確認の待機中も掲載する。新たな顧客依頼は別途判定する。
 
-Stop hook は同じ定時の回の `customer-reply-candidates.json` と最終報告を照合し、
-報告にない課題キーを表示する。運用担当者が除外を決めた場合は、決定キー
-`customer-reply-exclude:backlog:課題キー` に `除外: 理由` を記録する。
-この除外は当該回の開始以降に記録した判断に適用する。
+Stop hook は同じ定時の回の `customer-reply-candidates.json` を `customer_reply_queue.py` と
+同じ規則で判定し、課題キーの列挙だけで成果物または三浦さんへの提示記録が欠ける `返信` 依頼が
+残っていれば「未処理 N 件」として終了を止める。最終報告にない課題キーもあわせて表示する。
+運用担当者が除外を決めた場合は、決定キー `customer-reply-exclude:backlog:課題キー::comment-<ID>`
+（コメント ID 不明時は `customer-reply-exclude:backlog:課題キー`）に `除外: 理由` を記録する。
+キー単独の除外は最新依頼の時刻より後（分精度の依頼時刻は次の分以降、依頼時刻が不明な場合は当該回の開始以降）に記録した判断に適用する。
+キューの全件と最終報告を確認して通過した回は `<state_dir>/<session_id>/customer-reply-passed` に記録し、
+同じ read に対する後続の発言や後続の turn では再照合しない。
+後の定時の回が既読位置を所有している場合は照合せず、後続回の注意を通知して終了を許可する。
 
 指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask`
 で引き継ぐ。 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
 API エラーを確認し、指揮が停止中なら定時のタブから担当へ直接送信できる。
 その場合は同じ内容を `triage-notify --kind info` で指揮に通知する。
+例外として、`handoff.py send` は引き継ぎに `backlog-watch` の「返信」行で「担当へ未送達」の印がある課題を含み、その作業場に担当のタブがある場合は、指揮が稼働中でも社外コメントの URL を直接送信して本文へ「担当へ送達（HH:MM）」と記載する（タブが無い場合や送信失敗時はその課題だけを `triage-notify --kind ask --waits-on 指揮` で送る）。
 受信箱は定時用カーソルで参照する。定時タブの入力通知はタブ外の watch サービスを使う。
 
 ## The automation
@@ -778,5 +868,5 @@ Run `inbox_read.py open-asks` after input. It reconciles formal Codex input
 for questions claimed by the configured workspace. It records each confirmed
 answer under the original ask ID and number. A missing, skipped or unreceived
 answer keeps its question open. Relay confirmed answers through the existing
-`send --ask <id>:<n>` path. With Claude, use the existing AskUserQuestion
-and hook workflow.
+`send --ask <id>:<n>` path. In the hourly Claude tab, use the existing AskUserQuestion
+and hook workflow. The lead uses Orca Board.

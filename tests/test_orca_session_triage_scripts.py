@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from email.message import Message
 from types import ModuleType
@@ -734,10 +735,35 @@ class CodexRolloutTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def rollout(self, name: str, cwd: str, rows: list[dict]) -> Path:
+    def rollout(self, name: str, cwd: str, rows: list[dict], *, interactive: bool = False) -> Path:
         path = self.root / "2026" / "10" / "01" / name
-        write_jsonl(path, [codex_row("2026-10-01T00:00:00Z", "session_meta", {"cwd": cwd})] + rows)
+        metadata = {"cwd": cwd}
+        if interactive:
+            metadata.update(source="cli", originator="codex-tui")
+        write_jsonl(path, [codex_row("2026-10-01T00:00:00Z", "session_meta", metadata)] + rows)
         return path
+
+    def test_live_codex_tab_recovers_its_latest_old_rollout(self) -> None:
+        cwd = "/w/app/completed"
+        recent_cwd = "/w/app/recent"
+        for name, path, age in [("old", cwd, 7), ("oldest", cwd, 8),
+                                ("recent", recent_cwd, 0), ("recent-old", recent_cwd, 6)]:
+            rollout = self.rollout(f"rollout-{name}.jsonl", path, [
+                codex_user("2026-10-01T01:00:00Z", "go"),
+                codex_assistant("2026-10-01T01:00:01Z", name),
+            ], interactive=True)
+            modified = NOW - age * 86400
+            os.utime(rollout, (modified, modified))
+        automated = self.rollout("rollout-exec.jsonl", cwd, [
+            codex_user("2026-10-04T01:00:00Z", "run a check"),
+            codex_assistant("2026-10-04T01:00:01Z", "Automated check complete"),
+        ])
+        os.utime(automated, (NOW, NOW))
+        rows = scan.read_codex([self.root], NOW - 86400, worktree_paths={cwd, recent_cwd},
+                               live_codex_paths={cwd, recent_cwd})
+        self.assertEqual([Path(row["rollout"]).name for row in rows[cwd]], ["rollout-old.jsonl"])
+        self.assertEqual([Path(row["rollout"]).name for row in rows[recent_cwd]], ["rollout-recent.jsonl"])
+
 
     def test_groups_rollouts_by_cwd_and_keeps_unanswered_requests(self) -> None:
         self.rollout("rollout-a.jsonl", "/w/app/one", [
@@ -868,6 +894,16 @@ def judging(table: dict[str, dict]) -> Callable[[str], dict]:
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_idle_shell_in_registered_main_checkout_is_a_close_candidate(self) -> None:
+        path = "/var/folders/example/tmp.bench/repos/checkout"
+        rows = scan.build_inventory([worktree(path, main=True)],
+                                    [terminal(path, None, "term_shell", "maintenance",
+                                              preview="checkout\n❯", quiet_minutes=90),
+                                     terminal(path, None, "term_service", "Harness service coordinator: fixture",
+                                              preview="checkout\n❯", quiet_minutes=90)],
+                                    self.projects, {}, "", now=NOW)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["closable"], ["term_shell"])
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.projects = Path(self.tmp.name)
@@ -924,7 +960,8 @@ class ClassifyTests(unittest.TestCase):
     def test_another_macs_shells_without_output_close_when_their_screen_ends_at_a_bare_prompt(self) -> None:
         # MBP16 lists 23 of its 24 shell tabs with neither preview nor output time.
         remote: dict = {**worktree("/remote/shells", "working"), "_environment": "macbook-pro-16"}
-        terms = [{**terminal(remote["path"], None, handle), "_environment": "macbook-pro-16", "lastOutputAt": None}
+        terms = [{**terminal(remote["path"], None, handle, preview="stale terminal preview"),
+                  "_environment": "macbook-pro-16", "lastOutputAt": None}
                  for handle in ("idle", "busy")]
         screens = {("macbook-pro-16", "idle"): {"source": "screen", "tail": ["direnv: loading .envrc", "➜", ""]},
                    ("macbook-pro-16", "busy"): {"source": "screen", "tail": ["➜", "Receiving objects: 42%"]}}
@@ -1439,6 +1476,12 @@ class ClassifyTests(unittest.TestCase):
                 [card] = row["done_cards"]
                 self.assertEqual(card["composer_empty"], empty)
                 self.assertEqual(row.get("draft_tabs", []), [] if empty else ["term_codex"])
+
+    def test_codex_warning_line_below_the_model_line_is_not_a_draft(self) -> None:
+        footer = ["", "  GPT-6.2-Sol high · ~/orca/workspaces/app/composer · 結果を確認する · Main [default]", "",
+                  "  ⚠ 2 warnings · f2 to view"]
+        self.assertTrue(scan.composer_empty({"source": "screen", "tail": ["›", *footer]}, "codex"))
+        self.assertFalse(scan.composer_empty({"source": "screen", "tail": ["› keep this draft", *footer]}, "codex"))
 
     def test_a_hook_that_fails_for_a_missing_file_is_named_with_its_host_and_path(self) -> None:
         # Another Mac lost two hook scripts overnight: every Bash call and stop printed this, and nobody noticed.
@@ -2017,6 +2060,64 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(judged, ["PR #3691 を merge し、devel の ETL ホストで fetch しました。\n確かめていないのは次の 2 つです。"])
         for path in ("/w/limited", "/w/reworded", "/w/wrapped"):
             self.assertEqual((rows[path]["class"], rows[path]["stop"]["kind"]), ("stalled", "usage_limit"))
+
+    def test_antigravity_limit_identifies_a_working_pane_without_terminal_identity(self) -> None:
+        lane = worktree("/w/agy", "working", "antigravity")
+        lane["agents"][0]["paneKey"] = "a:1"
+        tab = in_pane(terminal("/w/agy", None), "a:1")
+        self.assertEqual(scan.screen_targets([lane], [tab], set()), [tab])
+
+    def test_antigravity_limit_is_past_after_another_agent_finishes(self) -> None:
+        lane = worktree("/w/agy")
+        lane["agents"] = [done_agent("codex", "b:1", "Finished", minutes_ago=5)]
+        tabs = [terminal("/w/agy", "antigravity", "term_a", quiet_minutes=60),
+                in_pane(terminal("/w/agy", "codex", "term_b"), "b:1")]
+        [result] = scan.build_inventory([lane], tabs, self.projects, {}, "要判断", now=NOW, judge=judging({}),
+                                        screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
+        self.assertIsNone(result["stop"])
+
+    def test_antigravity_limit_keeps_first_observation_across_menu_redraws(self) -> None:
+        lane = worktree("/w/agy", "done", "antigravity")
+        tab = terminal("/w/agy", "antigravity", "term_a")
+        history = {}
+        for elapsed in (0, 1200):
+            tab["lastOutputAt"] = (NOW + elapsed) * 1000 if elapsed else None
+            [result] = scan.build_inventory([lane], [tab], self.projects, {}, "要判断", now=NOW + elapsed,
+                                            judge=judging({}), interruption_times=history,
+                                            screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
+            self.assertEqual(scan.parse_time(result["stop"]["stopped_at"]).timestamp(), NOW)
+        lane["agents"] = [{"agentType": "antigravity", "paneKey": "other:1", "state": "working",
+                           "stateStartedAt": (NOW + 500) * 1000}]
+        [result] = scan.build_inventory([lane], [tab], self.projects, {}, "要判断", now=NOW + 1300,
+                                        judge=judging({}), interruption_times=history,
+                                        screens={(None, "term_a"): {"source": "screen", "tail": ["Quota limit reached"]}})
+        self.assertIsNone(result["stop"])
+
+    def test_antigravity_limit_uses_wrapped_rows_and_its_own_terminal_clock(self) -> None:
+        tab = terminal("/w/agy", "antigravity", "term_a", quiet_minutes=60)
+        frame = {"source": "screen", "tail": ["✗ You have exhausted your quota on this", "model."],
+                 "tailRows": [{"trailingSpaces": 1}, {"wrapped": True}]}
+        [lane] = scan.build_inventory(
+            [worktree("/w/agy", "done", "antigravity")], [tab, terminal("/w/agy", None, "term_b")],
+            self.projects, {}, "要判断", now=NOW, judge=judging({}), screens={(None, "term_a"): frame})
+        self.assertEqual(lane["stop"]["stopped_at"], scan.iso_time(tab["lastOutputAt"]))
+
+    def test_antigravity_limit_only_stops_the_latest_turn(self) -> None:
+        for error in ("Quota limit reached  (Gemini Teams Premium)", "✗ You have exhausted your quota on this model.",
+                      "Your organization's prepaid balance is insufficient."):
+            for resumed in (False, True):
+                with self.subTest(error=error, resumed=resumed):
+                    lines = ["● Ran tests", error, "> Upgrade", "  Switch model", "  Not now"]
+                    if resumed:
+                        lines.append("● Working again")
+                    [lane] = scan.build_inventory(
+                        [worktree("/w/agy", "done", "antigravity")], [terminal("/w/agy", "antigravity", "term_a")],
+                        self.projects, {}, "要判断", now=NOW, judge=judging({}),
+                        screens={(None, "term_a"): {"source": "screen", "tail": lines}})
+                    if resumed:
+                        self.assertIsNone(lane["stop"])
+                    else:
+                        self.assertEqual((lane["class"], lane["stop"]["kind"]), ("stalled", "usage_limit"))
 
     def test_a_past_connection_error_does_not_stall_a_tab_showing_a_new_reply_and_running_line(self) -> None:
         error = "API Error: Your computer went to sleep mid-response. The response above may be incomplete."
@@ -2810,9 +2911,9 @@ class NextStepFactTests(unittest.TestCase):
         self.assertEqual(result["/w/no-session-open"], ("finished", ["no local work beyond open PR head"]))
 
     def test_open_pr_cleanup_uses_published_head_not_upstream(self) -> None:
-        names = ("clean", "human-replied", "dirty", "unpushed", "other-head", "unknown-unpushed")
+        names = ("clean", "human-replied", "dirty", "unpushed", "other-head", "unknown-unpushed", "main")
         rows = [{"path": "/w/" + name, "class": "stalled", "reasons": [scan.NO_SESSION_REASON],
-                 "linked_pr": None, "claude": None, "codex": []} for name in names]
+                 "linked_pr": None, "claude": None, "codex": [], "main": name == "main"} for name in names]
 
         def git_lookup(path: str) -> dict:
             name = path.rsplit("/", 1)[-1]
@@ -2830,7 +2931,8 @@ class NextStepFactTests(unittest.TestCase):
         self.assertEqual({name: (row["class"], row.get("open_pr_cleanup", False)) for name, row in result.items()},
                          {"clean": ("finished", True), "human-replied": ("finished", True),
                           "dirty": ("stalled", False), "unpushed": ("finished", True),
-                          "other-head": ("stalled", False), "unknown-unpushed": ("finished", True)})
+                          "other-head": ("stalled", False), "unknown-unpushed": ("finished", True),
+                          "main": ("stalled", False)})
 
     def test_open_pr_cleanup_keeps_a_checkout_another_lane_committed_or_reviewed_in_lately(self) -> None:
         now = datetime.now(timezone.utc)
@@ -3062,6 +3164,90 @@ class NextStepFactTests(unittest.TestCase):
 
 
 class ScanCommandTests(unittest.TestCase):
+    def test_finished_scheduled_agent_closes_but_automation_checkout_and_other_tabs_stay(self) -> None:
+        saved = self.dir / "scan.json"
+        row = {"path": "/w/app/daily", "repo": "app", "class": "unsure", "verdict": {"class": "finished"},
+               "agent_ownership_observed": True, "scanned_at": "2026-12-02T01:00:00Z",
+               "automation_workspaces": ["daily"], "automation_blocker": "自動実行『daily』の作業場",
+               "agents": [{"state": "done", "turn": "done"}],
+               "terminals": [{"handle": h, "agent": "claude"} for h in ("old", "manual", "draft")],
+               "done_cards": [{"handle": h, "agent": "claude", "composer_empty": True, "draft": h == "draft"}
+                              for h in ("old", "manual", "draft")]}
+        workspace = "repo::/w/app/daily"
+        transcript = self.dir / "old-session.jsonl"
+        write_jsonl(transcript, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T08:00:00Z"}])
+        status = write_agent_status(self.dir / "last-status.db", {"old:leaf": {
+            "worktreeId": workspace, "providerSession": {"id": "old-session", "transcriptPath": str(transcript)}}})
+        run = {"workspaceId": workspace, "trigger": "scheduled", "status": "completed",
+               "usage": {"providerSessionId": "old-session"}}
+        term = {"worktreeId": workspace, "tabId": "old", "leafId": "leaf", "agentIdentity": "claude",
+                "connected": True, "handle": "old"}
+        agent = {"paneKey": "old:leaf", "state": "done", "mainAgent": {"state": "done"}}
+        screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
+        worktrees = [{"worktreeId": workspace, "path": row["path"], "agents": [agent]},
+                     {"worktreeId": "other::/w/app/daily", "path": row["path"], "agents": []}]
+        automation = {"workspaceId": workspace, "workspaceMode": "existing", "name": "daily"}
+        with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(status)}):
+            for runs in ([run, run], [{**run, "trigger": "manual"}], [run]):
+                with patch.object(hourly_runtime, "orca_result", side_effect=[{"automations": [automation]}, {"runs": runs}]):
+                    scan.with_automation_workspaces([row], "orca", worktrees=worktrees, terminals=[term],
+                                                    screens={(None, "old"): screen})
+                self.assertEqual(bool(row["scheduled_tabs"]), runs == [run])
+        saved.write_text(json.dumps([row]))
+        closed = []
+
+        copy = self.dir / "manual" / transcript.name
+        copy.parent.mkdir()
+        copy.write_bytes(transcript.read_bytes())
+        write_agent_status(self.dir / "shared.db", {
+            "old:leaf": {"worktreeId": workspace, "providerSession": {
+                "id": "old-session", "transcriptPath": str(transcript)}},
+            "manual:leaf": {"worktreeId": workspace, "providerSession": {"transcriptPath": str(copy)}}})
+        with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(self.dir / "shared.db")}):
+            for recorded, expected in ((None, {}), ("old:leaf", {"old": "old:leaf"})):
+                self.assertEqual(cleanup_hourly.scheduled_tabs(
+                    "/w/app/daily", [term, {**term, "tabId": "manual", "handle": "manual"}],
+                    [agent, {**agent, "paneKey": "manual:leaf"}], [{**run, "terminalPaneKey": recorded}],
+                    {(None, name): screen for name in ("old", "manual")}, datetime.now(timezone.utc)), expected)
+        missing = write_agent_status(self.dir / "missing.db", {
+            "old:leaf": {"worktreeId": workspace, "providerSession": {"id": "old-session"}},
+            "manual:leaf": {"worktreeId": workspace, "providerSession": {
+                "id": "old-session", "transcriptPath": str(transcript)}}})
+        with patch.dict(os.environ, {"TRIAGE_AGENT_STATUS_FILE": str(missing)}):
+            self.assertEqual(cleanup_hourly.scheduled_tabs(
+                "/w/app/daily", [term, {**term, "tabId": "manual", "handle": "manual"}],
+                [agent, {**agent, "paneKey": "manual:leaf"}], [run],
+                {(None, "manual"): screen}, datetime.now(timezone.utc)), {})
+
+        def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv[1:3] == ["worktree", "ps"]:
+                result = {"worktrees": [{"path": row["path"], "agents": [agent]}]}
+            elif argv[1:3] == ["orchestration", "run-list"]:
+                result = {"runs": [], "nextCursor": None}
+            elif argv[1:3] == ["orchestration", "run-current"]:
+                result = {"run": None}
+            elif argv[1:3] == ["terminal", "read"]:
+                result = {"terminal": screen}
+            else:
+                self.assertEqual(argv[1:3], ["terminal", "close"])
+                closed.append(argv[argv.index("--terminal") + 1])
+                result = {}
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": result}), "")
+
+        args = ["--from", str(saved), "--state-file", str(self.dir / "state.json"),
+                "--inbox", str(self.dir / "inbox"), "--decisions-file", str(self.dir / "decisions")]
+        with patch.object(close_tabs.subprocess, "run", side_effect=orca), redirect_stdout(io.StringIO()) as out:
+            agent["state"] = "working"
+            self.assertEqual(scan.main([*args, "--close-finished"]), 0)
+            self.assertEqual(closed, [])
+            agent["state"] = "done"
+            self.assertEqual(scan.main([*args, "--close-finished"]), 0)
+        self.assertEqual(closed, ["old"], out.getvalue())
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(scan.main([*args, "--rm-specs"]), 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("自動実行", err.getvalue())
+
     def test_a_saved_finished_verdict_does_not_close_waiting_or_draft_tabs(self) -> None:
         saved = self.dir / "scan.json"
         cases = [
@@ -3218,16 +3404,20 @@ class ScanCommandTests(unittest.TestCase):
                     "closable": closable, "meaningful_tabs": [h for h, _ in tabs if h not in closable], **extra}
 
         saved.write_text(json.dumps([
-            row("merged", "finished", ["term_shell", "term_busy"], ("term_shell", None), ("term_busy", None),
-                ("term_draft", "claude"), draft_tabs=["term_draft"]),
+            row("merged", "finished", ["term_busy"], ("term_shell", None), ("term_busy", None),
+                ("term_draft", "claude"), draft_tabs=["term_draft"],
+                run_close_blockers={"term_shell": "端末が担当する Run を照合できない"}),
             row("kept", "finished", ["term_kept"], ("term_kept", None)),
             row("asking", "waiting", ["term_idle"], ("term_idle", None)),
             row("daily", "finished", ["term_auto"], ("term_auto", None), automation_blocker="自動実行『日報』の作業場"),
             row("drifted", "finished", ["term_drift"], ("term_drift", None)),
+            row("paired", "finished", ["term_coordinator", "term_remote_shell"], ("term_coordinator", None),
+                ("term_remote_shell", None), environment="macbook-pro-16"),
         ]))
         fixer = {"pr": "https://github.com/acme/app/pull/9", "worktree": "/w/app/drifted", "commands": ["asana_sync.py"]}
         (self.dir / "topic-check.stdout").write_text(f"{close_tabs.rm_check.TOPIC_FIXER_JSON}{json.dumps(fixer)}\n")
-        screens = {"term_shell": ["~/w/app/merged", "❯"], "term_busy": ["~/w/app/merged", "❯ just test"]}
+        screens = {"term_shell": ["~/w/app/merged", "❯"], "term_busy": ["~/w/app/merged", "❯ just test"],
+                   "term_remote_shell": ["~/w/app/paired", "❯"]}
         write_jsonl(decisions, [{"id": "1", "decision": "remove:/w/app/kept", "answer": "残す（配備の確認まで）",
                                  "decided_at": "2026-12-01T04:00:00Z"}])
         closed: list[str] = []
@@ -3235,6 +3425,15 @@ class ScanCommandTests(unittest.TestCase):
         def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if argv[1:3] == ["worktree", "ps"]:
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"worktrees": []}}), "")
+            if argv[1:3] == ["orchestration", "run-list"]:
+                runs = []
+                if "--environment" in argv:
+                    self.assertEqual(argv[argv.index("--environment") + 1], "macbook-pro-16")
+                    runs.append({"id": "run_service", "coordinator_handle": "term_coordinator"})
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {
+                    "runs": runs, "nextCursor": None}}), "")
+            if argv[1:3] == ["orchestration", "run-current"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"run": None}}), "")
             handle = argv[argv.index("--terminal") + 1]
             if argv[1:3] == ["terminal", "read"]:
                 screen = {"terminal": {"source": "screen", "tail": screens[handle]}}
@@ -3245,13 +3444,15 @@ class ScanCommandTests(unittest.TestCase):
 
         with patch.object(close_tabs.subprocess, "run", side_effect=orca), redirect_stdout(io.StringIO()) as out:
             code = scan.main(["--from", str(saved), "--close-finished", "--decisions-file", str(decisions),
+                              "--state-file", str(self.dir / "state.json"),
                               "--claude-projects", str(self.dir / "projects")])
 
-        self.assertEqual((code, closed), (0, ["term_shell"]))
+        self.assertEqual((code, closed), (0, ["term_shell", "term_remote_shell"]))
         lines = out.getvalue().splitlines()
         self.assertIn("merged: term_shell: CLOSED", lines)
         self.assertIn("merged: term_busy: KEPT -> シェルがプロンプトで止まっていない（走査の後の入力か実行）", lines)
         self.assertIn("merged: term_draft: KEPT -> 未送信の入力", lines)
+        self.assertIn("macbook-pro-16::paired: term_coordinator: KEPT -> Run の状態で管理するコーディネーター端末", lines)
         self.assertTrue(any(line.startswith("kept: term_kept: KEPT -> 指揮の回答: 残す") for line in lines), lines)
         self.assertIn("daily: term_auto: KEPT -> 自動実行『日報』の作業場", lines)
         self.assertIn("drifted: term_drift: KEPT -> topic check で修正担当に指定されています"
@@ -3478,7 +3679,7 @@ class ScanCommandTests(unittest.TestCase):
               patch.object(scan, "read_screens", return_value={(None, term["handle"]): screen}) as screens,
               patch.object(scan, "read_mail", return_value={}),
               patch.object(scan, "worktree_processes", return_value={}),
-              patch.object(scan, "with_automation_workspaces", side_effect=lambda rows, _: rows),
+              patch.object(hourly_runtime, "orca_result", return_value={"automations": []}),
               patch.object(scan, "running_claude_transcripts", return_value={}),
               patch.object(scan, "process_table", return_value={}),
               patch.object(scan.rm_check, "process_table", return_value={}),
@@ -4310,7 +4511,7 @@ class ScanCommandTests(unittest.TestCase):
                   "_environment": "macbook-pro-16"}]
 
         self.assertEqual([term["handle"] for term in scan.screen_targets([waiting, working, remote], terms)],
-                         ["waiting", "remote_shell"])
+                         ["waiting", "remote_shell", "remote_preview"])
 
     def test_row_prints_one_row_with_its_newest_final_message_and_plain_strings(self) -> None:
         saved, checkout = self.saved_scan()
@@ -4672,7 +4873,7 @@ class ScanCommandTests(unittest.TestCase):
              "workspaceId": "repo-id::/w/app/scheduled"},
             {"name": "New workspace", "workspaceMode": "new_per_run", "workspaceId": "repo-id::/w/app/scheduled"}]}
         with patch.object(hourly_runtime, "orca_result", return_value=payload):
-            rows = scan.with_automation_workspaces(rows, "orca")
+            rows = scan.with_automation_workspaces(rows, "orca", worktrees=[], terminals=[], screens={})
         saved = self.dir / "scan.json"
         saved.write_text(json.dumps(rows))
         for named in ([], ["--row=scheduled"]):
@@ -5103,6 +5304,10 @@ class CloseTabsRowCommandTests(unittest.TestCase):
                 if argv[1:3] == ["worktree", "ps"]:
                     stamp = scan.parse_time("2026-10-27T01:01:00Z").timestamp() * 1000
                     result = {"worktrees": [{"path": "/w/moved", "agents": [{"stateStartedAt": stamp}]}]}
+                elif argv[1:3] == ["orchestration", "run-list"]:
+                    result = {"runs": [], "nextCursor": None}
+                elif argv[1:3] == ["orchestration", "run-current"]:
+                    result = {"run": None}
                 else:
                     self.assertEqual(argv[1:3], ["terminal", "close"])
                     closed.append((environment, argv[argv.index("--terminal") + 1]))
@@ -5405,6 +5610,16 @@ class RmCheckTests(unittest.TestCase):
         result = json.loads(completed.stdout)
         self.assertTrue(result["ok"])
         self.assertEqual(result["processes"], [])
+
+    def test_check_excludes_its_shell_in_the_job_but_keeps_another_job(self) -> None:
+        worktree = str(self.wt.resolve())
+        cmd = f"/bin/zsh -lc python3 {rmcheck.__file__} --worktree {worktree}"
+        processes = {9001: (1, cmd), 9002: (1, cmd), 9003: (1, cmd)}
+        cwds = {9001: str(self.main), 9002: str(self.main), 9003: worktree}
+        with (patch.object(rmcheck.os, "getpgrp", return_value=9000),
+              patch.object(rmcheck.os, "getpgid", side_effect={9001: 9000, 9002: 9100, 9003: 9000}.__getitem__)):
+            found = rmcheck.processes_using(worktree, processes, cwds, set())
+        self.assertEqual([item["pid"] for item in found], [9002, 9003])
 
     def test_process_in_a_sibling_with_the_same_name_prefix_does_not_block(self) -> None:
         sibling = self.wt.with_name(self.wt.name + "-other")
@@ -9229,6 +9444,22 @@ class HandoffProposalTests(unittest.TestCase):
                 self.assertEqual("この回の送信" in error, allowed)
                 self.assertEqual("NEXT_OFFSET=" in output, allowed)
 
+    def test_send_exempts_only_hourly_answer_recorded_by_this_session(self) -> None:
+        ask_id = "f439c015-aaaa-bbbb-cccc-000000000001"
+        write_jsonl(self.inbox, [{"id": ask_id, "ts": "2026-11-14T00:00:00Z", "kind": "ask",
+                                  "worktree": "lane", "text": "Publish?"}])
+        self.body.write_text("ask f439c015 は回答済み")
+        for how in (inbox_read.HOURLY_ANSWER, inbox_read.HOURLY_CORRECTION):
+            inbox_read.record_answers(self.root / "answers.jsonl", [ask_id], how, "Publish",
+                                      sender={"worktree": "/w/triage", "session": "run-1"})
+        for session, expected in (("run-1", 0), ("run-2", 1)):
+            with self.subTest(session=session), \
+                    patch.dict(os.environ, {"ORCA_WORKTREE_ID": "repo::/w/triage", "CODEX_THREAD_ID": session}), \
+                    patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+                code, _, error = self.send()
+                self.assertEqual(code, expected, error)
+                self.assertEqual("この回の記録" in error, expected == 0)
+
     def test_lead_state_reads_agents_questions_and_screen_from_the_appointed_worktree(self) -> None:
         self.state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
                                           "lead": {"worktree": "/w/lead"}}))
@@ -9265,12 +9496,12 @@ class HandoffProposalTests(unittest.TestCase):
         result = json.loads(shown)
         self.assertEqual(result["worktree"], "/w/lead")
         self.assertEqual(result["agents"][0]["state"], "done")
-        self.assertEqual(result["agents"][0]["stopped_at"], scan.iso_time(agent["stateStartedAt"]))
-        self.assertEqual(result["final"], {"at": "2026-10-01T01:00:00Z", "text": "latest"})
-        self.assertEqual(result["pending_questions"], [{"id": "pending", "asked_at": "2026-10-01T02:00:00Z", **question}])
+        self.assertEqual(result["agents"][0]["stopped_at"], scan.jst_timestamp(scan.iso_time(agent["stateStartedAt"])))
+        self.assertEqual(result["final"], {"at": "2026-10-01T10:00:00+09:00", "text": "latest"})
+        self.assertEqual(result["pending_questions"], [{"id": "pending", "asked_at": "2026-10-01T11:00:00+09:00", **question}])
         self.assertEqual(result["terminals"], [{"handle": "lead-tab", "screen_tail": ["latest", "❯"]}])
         self.assertEqual([(item["text"], item["enqueued_at"]) for item in result["queued_input"]],
-                         [("undelivered", "2026-10-01T02:01:00Z")])
+                         [("undelivered", "2026-10-01T11:01:00+09:00")])
         self.assertIsInstance(result["queued_input"][0]["minutes"], int)
         self.assertEqual(run.call_count, 3)
 
@@ -9312,12 +9543,12 @@ class HandoffProposalTests(unittest.TestCase):
         self.assertIn("id=after | Merge? | Wait", summary)
         self.assertNotIn("id=before", summary)
         result = json.loads(shown)
-        self.assertEqual(result["final"], {"at": "2026-11-09T01:10:00Z", "text": "まとめました"})
-        self.assertEqual(result["answered"], [{"id": "after", "asked_at": "2026-11-09T01:20:00Z",
-                                               "answered_at": "2026-11-09T01:21:00Z", "answers": {"Merge?": "Wait"},
+        self.assertEqual(result["final"], {"at": "2026-11-09T10:10:00+09:00", "text": "まとめました"})
+        self.assertEqual(result["answered"], [{"id": "after", "asked_at": "2026-11-09T10:20:00+09:00",
+                                               "answered_at": "2026-11-09T10:21:00+09:00", "answers": {"Merge?": "Wait"},
                                                "notes": {"Merge?": "CI の後で"}}])
         self.assertEqual(result["transcript"], str(self.projects / "-w-lead" / "lead.jsonl"))
-        self.assertEqual(result["user_messages"], [{"at": "2026-11-09T01:30:00Z", "text": "続けて"}])
+        self.assertEqual(result["user_messages"], [{"at": "2026-11-09T10:30:00+09:00", "text": "続けて"}])
 
     def test_lead_state_clears_only_a_connection_error_followed_by_a_new_reply_and_running_line(self) -> None:
         self.state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
@@ -9368,10 +9599,10 @@ class HandoffProposalTests(unittest.TestCase):
 
         self.assertEqual(code, 0, err)
         result = json.loads(shown)
-        self.assertEqual(result["user_messages"], [{"at": "2026-11-14T01:00:00Z", "text": "MUSE は出してよい"}])
+        self.assertEqual(result["user_messages"], [{"at": "2026-11-14T10:00:00+09:00", "text": "MUSE は出してよい"}])
         self.assertEqual([(item["at"], item["kind"]) for item in result["matches"]], [
-            ("2026-11-14T01:00:00Z", "user"), ("2026-11-14T01:02:00Z", "assistant"),
-            ("2026-11-14T01:03:00Z", "AskUserQuestion"), ("2026-11-14T01:04:00Z", "tool_result")])
+            ("2026-11-14T10:00:00+09:00", "user"), ("2026-11-14T10:02:00+09:00", "assistant"),
+            ("2026-11-14T10:03:00+09:00", "AskUserQuestion"), ("2026-11-14T10:04:00+09:00", "tool_result")])
         self.assertIn("release", result["matches"][2]["text"])
         self.assertEqual(result["matches"][3]["text"], "muse: CI passed")
 
@@ -9395,7 +9626,7 @@ class HandoffProposalTests(unittest.TestCase):
                 args, 0, json.dumps({"result": replies[tuple(args[1:-1])]}))):
             _, shown, _ = self.call("lead-state")
             partial = json.loads(shown)["pending_questions"][0]
-            self.assertEqual(partial["questions"][0]["answered_elsewhere"], "2026-11-14T01:02:00Z")
+            self.assertEqual(partial["questions"][0]["answered_elsewhere"], "2026-11-14T10:02:00+09:00")
             self.assertNotIn("answered_elsewhere", partial["questions"][1])
             self.assertNotIn("close_selector", partial)
             write_jsonl(self.root / "answers.jsonl", [
@@ -9405,7 +9636,7 @@ class HandoffProposalTests(unittest.TestCase):
 
         self.assertEqual(code, 0, err)
         call = json.loads(shown)["pending_questions"][0]
-        self.assertEqual(call["answered_elsewhere"], "2026-11-14T01:03:00+00:00")
+        self.assertEqual(call["answered_elsewhere"], "2026-11-14T10:03:00+09:00")
         self.assertEqual(call["questions"][1]["answer_source"], "ask-answers ask-one:2")
         self.assertEqual([shlex.split(command) for command in call["close_selector"]], [[
             str(Path(handoff.NOTIFY).with_name("close-selector").expanduser()), "term_lead", "release's approval", "merge"]])
@@ -9479,7 +9710,7 @@ class HandoffProposalTests(unittest.TestCase):
         self.assertIn("指揮の今（lead）", body)
         self.assertIn("last reply", body)
         self.assertIn("pending instruction", body)
-        self.assertRegex(body, r"2026-10-01T01:00:00Z、\d+ 分経過")
+        self.assertRegex(body, r"2026-10-01T10:00:00\+09:00、\d+ 分経過")
 
 
 class HourlyStateTests(unittest.TestCase):
@@ -9696,6 +9927,196 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(sum(row["row"] == "/w/release" for row in rows), 1)
         release = next(row for row in rows if row["row"] == "/w/release")
         self.assertEqual((release["state"], release["evidence"][0]["answer"]), ("settled", "検証環境"))
+
+    def test_stale_asks_and_waiting_list_show_a_row_presented_under_its_id_once_and_other_waits_apart(self) -> None:
+        earlier, at, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z", "2026-12-16T08:09:34.684Z"
+        saved = self.source("scan.json", json.dumps([
+            {"path": "/w/presented", "repo": "app", "class": "waiting",
+             "claude": {"final_at": at, "final_text": "受入端末を決めてください"}},
+            {"path": "/w/spoke-again", "repo": "app", "class": "waiting",
+             "claude": {"final_at": later, "final_text": "配備先を選んでください"}},
+            {"path": "/w/two-waits", "repo": "app", "class": "waiting",
+             "claude": {"final_at": at, "final_text": "PR #5 を merge しますか"}},
+        ]))
+        self.source("inbox.jsonl", "")
+        for key, owner, since, text in (("row:/w/presented", "/w/presented", at, "受入端末を決めてください"),
+                                        ("row:/w/spoke-again", "/w/spoke-again", earlier, "検証環境を選んでください"),
+                                        ("user:two-waits::login", "/w/two-waits", at, "本番にログインしてください")):
+            self.call("presented", "--key", key, "--owner", owner, "--since", since,
+                      "--text-file", self.source("item.txt", text))
+        stale = self.root / "stale-asks.json"
+        code, _, error = self.run_main("stale-asks", "--from", saved, "--out", str(stale))
+        self.assertEqual(code, 0, error)
+        self.assertEqual(sorted((row["row"], row["state"]) for row in json.loads(stale.read_text())), [
+            ("/w/presented", "提示済み・未回答"),
+            ("/w/spoke-again", "unasked"), ("/w/spoke-again", "提示済み・未回答"),
+            ("/w/two-waits", "unasked"), ("/w/two-waits", "提示済み・未回答")])
+        code, output, error = self.run_main("waiting-list", "--from", str(stale),
+                                            "--out", str(self.root / "waiting-list.md"))
+        self.assertEqual(code, 0, error)
+        self.assertIn("未提示 2 件、提示済み・未回答 3 件", output)
+
+    def test_stale_asks_keeps_the_row_and_name_of_a_row_presented_under_its_id_without_an_owner(self) -> None:
+        at = "2026-12-16T07:51:20.172Z"
+        saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting",
+                                                      "claude": {"final_at": at, "final_text": "受入端末を決めてください"}}]))
+        self.source("inbox.jsonl", "")
+        self.call("presented", "--key", "row:/w/lane", "--since", at,
+                  "--text-file", self.source("item.txt", "受入端末を決めてください"))
+        code, rows = self.call("stale-asks", "--from", saved)
+        self.assertEqual(code, 0)
+        self.assertEqual([(row["state"], row["row"], row["name"]) for row in rows],
+                         [("提示済み・未回答", "/w/lane", "lane")])
+
+    def test_stale_asks_keeps_the_reports_of_the_awaited_worker_on_a_row_presented_under_its_id(self) -> None:
+        at, done = "2026-12-16T07:51:20.172Z", "d0e1f2a3-1234-4567-8888-123456789abc"
+        saved = self.source("scan.json", json.dumps([{
+            "path": "/w/lane", "repo": "app", "class": "waiting",
+            "verdict": {"class": "waiting", "waits_on": "app/worker の配備", "next_step": "配備後に画面を確かめる"},
+            "claude": {"final_at": at, "final_text": "worker の配備を待っています"}}]))
+        write_jsonl(self.root / "inbox.jsonl", [{"id": done, "kind": "done", "repo": "app", "worktree": "worker",
+                                                 "ts": "2026-12-16T08:10:00Z", "text": "配備しました"}])
+        self.call("presented", "--key", "row:/w/lane", "--owner", "/w/lane", "--since", at,
+                  "--text-file", self.source("item.txt", "worker の配備を待っています"))
+        code, rows = self.call("stale-asks", "--from", saved)
+        self.assertEqual(code, 0)
+        self.assertEqual([(row["state"], [report["id"] for report in row["waiting_reports"]], row.get("next_step"))
+                          for row in rows], [("提示済み・未回答", [done], "配備後に画面を確かめる")])
+
+    def test_presented_reads_handoffs_from_the_default_log_under_the_home_directory(self) -> None:
+        for module in dict.fromkeys((hourly_state.lead_decisions, hourly_state.answer_evidence.lead_decisions)):
+            default = patch.object(module, "HANDED_OFF_LOG", Path("~/handed-off.jsonl"))
+            default.start()
+            self.addCleanup(default.stop)
+        home = patch.dict(os.environ, {"HOME": str(self.root)})
+        home.start()
+        self.addCleanup(home.stop)
+        at = "2026-12-16T07:51:20Z"
+        ask_id = "a1234567-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": "配備しますか？"}])
+        write_jsonl(self.root / "handed-off.jsonl", [{"decision": "deploy:reports", "ask_id": ask_id, "handed_off_at": at}])
+        item = ("--owner", "/w/lane", "--since", at, "--text-file", self.source("item.txt", "配備しますか？"))
+        self.assertEqual(self.call("presented", "--key", "deploy:reports", *item)[0], 0)
+        code, _, error = self.run_main("presented", "--key", f"ask:lane::{ask_id}", *item)
+        self.assertEqual(code, 1)
+        self.assertIn(f"ask {ask_id} は deploy:reports で提示済みです", error)
+
+    def test_presented_refuses_another_key_for_an_ask_already_presented_and_names_that_key(self) -> None:
+        at = "2026-12-16T07:51:20Z"
+        presented, other = "a1234567-1234-4567-8888-123456789abc", "b7654321-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": text}
+            for ask_id, text in ((presented, "公開先はどこですか？"), (other, "PR #5 を merge しますか？"))])
+        existing = "answer:app/lane::a1234567"
+        self.call("presented", "--key", existing, "--owner", "/w/lane", "--since", at,
+                  "--text-file", self.source("item.txt", "公開先はどこですか？"))
+        before = self.state.read_bytes()
+        line = {"owner": "/w/lane", "since": at, "text": "PR #5 を merge しますか？"}
+        batch = self.root / "batch.jsonl"
+        write_jsonl(batch, [{**line, "key": f"ask:lane::{other}"},
+                            {**line, "key": f"ask:lane::{presented}", "text": "公開先"}])
+        code, _, error = self.run_main("presented-many", "--file", str(batch))
+        self.assertEqual(code, 1)
+        self.assertIn(f"line 2: ask {presented} は {existing} で提示済みです", error)
+        self.assertEqual(self.state.read_bytes(), before)
+        code, _, error = self.run_main("presented", "--key", f"ask:lane::{presented}", "--owner", "/w/lane",
+                                       "--since", at, "--text-file", self.source("item.txt", "公開先"))
+        self.assertEqual(code, 1)
+        self.assertIn(existing, error)
+        self.assertEqual(self.state.read_bytes(), before)
+        write_jsonl(batch, [{**line, "key": f"ask:lane::{other}"}])
+        code, batch_result = self.call("presented-many", "--file", str(batch))
+        self.assertEqual((code, [item["id"] for item in batch_result["items"]]), (0, [f"ask:lane::{other}"]))
+
+    def test_presented_refuses_a_row_key_with_another_since_until_the_earlier_wait_is_closed(self) -> None:
+        earlier, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z"
+
+        def scan(name: str, at: str, text: str) -> str:
+            return self.source(name, json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting",
+                                                  "claude": {"final_at": at, "final_text": text}}]))
+
+        first, saved = scan("first.json", earlier, "検証端末を選んでください"), scan("scan.json", later, "配備先を選んでください")
+        self.source("inbox.jsonl", "")
+        key = ("presented", "--key", "row:/w/lane", "--owner", "/w/lane")
+        self.call(*key, "--from", first, "--since", earlier, "--text-file", self.source("item.txt", "検証端末を選んでください"))
+        before = self.state.read_bytes()
+        latest = ("--from", saved, "--since", later, "--text-file", self.source("item.txt", "配備先を選んでください"))
+        code, _, error = self.run_main(*key, *latest)
+        self.assertEqual(code, 1)
+        self.assertIn("presented-close --key row:/w/lane", error)
+        self.assertEqual(self.state.read_bytes(), before)
+        self.call("presented-close", "--key", "row:/w/lane", "--evidence-file", self.source("why.txt", "担当が再び発言した"))
+        self.assertEqual(self.call(*key, *latest)[0], 0)
+        code, rows = self.call("stale-asks", "--from", saved)
+        self.assertEqual([(row["state"], row["question"]) for row in rows], [("提示済み・未回答", "配備先を選んでください")])
+
+    def test_presented_keeps_the_first_since_of_a_row_without_a_last_message_time_listed_in_a_later_run(self) -> None:
+        saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting"}]))
+        self.source("inbox.jsonl", "")
+        item = ("presented", "--key", "row:/w/lane", "--owner", "/w/lane", "--from", saved,
+                "--text-file", self.source("item.txt", "受入端末を決めてください"))
+        self.call(*item, "--since", "2026-12-16T08:03:05Z")
+        code, listed = self.call(*item, "--since", "2026-12-16T09:03:05Z")
+        self.assertEqual((code, listed["since"]), (0, "2026-12-16T08:03:05+00:00"))
+
+    def test_presented_refuses_a_key_for_the_ask_a_handoff_bound_to_another_presented_key(self) -> None:
+        at = "2026-12-16T07:51:20Z"
+        ask_id = "a1234567-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": "配備しますか？"}])
+        write_jsonl(self.root / "handed-off.jsonl", [{"decision": "deploy:reports", "ask_id": ask_id, "handed_off_at": at}])
+        item = ("--owner", "/w/lane", "--since", at, "--text-file", self.source("item.txt", "配備しますか？"))
+        self.assertEqual(self.call("presented", "--key", "deploy:reports", *item)[0], 0)
+        code, _, error = self.run_main("presented", "--key", f"ask:lane::{ask_id}", *item)
+        self.assertEqual(code, 1)
+        self.assertIn(f"ask {ask_id} は deploy:reports で提示済みです", error)
+
+    def test_presented_still_refuses_a_new_row_wait_after_the_earlier_one_is_listed_again(self) -> None:
+        earlier, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z"
+
+        def scan(name: str, at: str) -> str:
+            return self.source(name, json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting",
+                                                  "claude": {"final_at": at, "final_text": "選んでください"}}]))
+
+        first, saved = scan("first.json", earlier), scan("scan.json", later)
+        self.source("inbox.jsonl", "")
+        key = ("presented", "--key", "row:/w/lane", "--owner", "/w/lane")
+        self.call(*key, "--from", first, "--since", earlier, "--text-file", self.source("old.txt", "検証端末を選んでください"))
+        self.call(*key, "--from", saved, "--since", earlier, "--text-file", str(self.root / "old.txt"))
+        code, _, error = self.run_main(*key, "--from", saved, "--since", later,
+                                       "--text-file", self.source("new.txt", "配備先を選んでください"))
+        self.assertEqual(code, 1)
+        self.assertIn("presented-close --key row:/w/lane", error)
+
+    def test_presented_matches_an_earlier_key_by_the_ask_it_named_when_presented(self) -> None:
+        at = "2026-12-16T07:51:20Z"
+        first, second = "a1234567-1234-4567-8888-123456789abc", "b7654321-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": text}
+            for ask_id, text in ((first, "配備しますか？"), (second, "配備先はどこですか？"))])
+        handed = self.root / "handed-off.jsonl"
+        write_jsonl(handed, [{"decision": "deploy:reports", "ask_id": first, "handed_off_at": at}])
+        item = ("--owner", "/w/lane", "--since", at, "--text-file", self.source("item.txt", "配備しますか？"))
+        self.call("presented", "--key", "deploy:reports", *item)
+        write_jsonl(handed, [{"decision": "deploy:reports", "ask_id": first, "handed_off_at": at},
+                             {"decision": "deploy:reports", "ask_id": second, "handed_off_at": "2026-12-16T08:00:00Z"}])
+        code, _, error = self.run_main("presented", "--key", f"ask:lane::{second}", *item)
+        self.assertEqual(code, 0, error)
+
+    def test_presented_reports_an_answered_ask_instead_of_its_earlier_key(self) -> None:
+        at = "2026-12-16T07:51:20Z"
+        ask_id = "a1234567-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": "公開しますか？"}])
+        item = ("--owner", "/w/lane", "--since", at, "--text-file", self.source("item.txt", "公開しますか？"))
+        self.call("presented", "--key", f"ask:lane::{ask_id}", *item)
+        answered_at = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+        write_jsonl(self.root / "answers.jsonl", [{"id": ask_id, "how": "send", "note": "公開する", "ts": answered_at}])
+        code, _, error = self.run_main("presented", "--key", "answer:app/lane::a1234567", *item)
+        self.assertEqual(code, 1)
+        self.assertIn(f"ask {ask_id} は回答済みです", error)
+        self.assertNotIn("この鍵で記録してください", error)
 
     def test_hourly_reads_publish_complete_json_files_without_stdout(self) -> None:
         saved = self.root / "scan.json"
@@ -9953,6 +10374,10 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(result[0]["state"], "lost_schedule")
         self.assertIn("Release status", result[0]["question"])
+        report = self.root / "waiting-list.md"
+        hourly_state.waiting_list(result, report)
+        self.assertIn("予約の復旧確認 1 件", report.read_text())
+        self.assertIn("Release status", report.read_text())
 
     def test_stale_asks_marks_an_ask_whose_related_issues_are_all_closed(self) -> None:
         saved = self.root / "scan.json"
@@ -10202,7 +10627,8 @@ class HourlyStateTests(unittest.TestCase):
                                  "--question-file", merge)
             _, second = self.call("asked", "--row", "/w/b", "--decision", "publish", "--final-message-file", message,
                                   "--question-file", publish)
-            self.assertEqual(self.call("comment", "--result", "2 問を伺った")[0], 0)
+            code, _ = self.call("comment", "--result", "13:59 の回： 2 問を伺った")
+            self.assertEqual(code, 0)
             # The lead records the answer from its own workspace.
             with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "repo::/w/lead", "ORCA_WORKTREE_PATH": "/w/lead"}):
                 self.call("answered", "--id", first["id"], "--answer-file", answer)
@@ -10496,6 +10922,23 @@ class HourlyStateTests(unittest.TestCase):
             self.assertEqual(kept["user:decision"]["resolution_candidates"][0]["text"], "変更する")
             self.assertFalse(kept["merge:acme/app#12"].get("resolution_candidates"))
             self.assertFalse(kept["user:unrelated"].get("resolution_candidates"))
+
+    def test_an_earlier_inbox_answer_is_a_candidate_without_closing_the_presentation(self) -> None:
+        saved = self.source("scan.json", "[]")
+        key = "answer:lane::abc12345"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": "abc12345-0000", "kind": "ask", "ts": "2026-11-19T00:00:00Z", "worktree": "lane"}])
+        write_jsonl(self.root / "answers.jsonl", [
+            {"id": "abc12345-0000", "ts": "2026-11-19T00:12:00Z", "how": "send", "note": "確認済み"}])
+        self.call("presented", "--key", key, "--text-file", self.source("item.txt", "実行しますか？"),
+                  "--since", "2026-11-19T00:00:00Z")
+        for args in (["pending"], ["stale-asks", "--from", saved]):
+            code, result = self.call(*args)
+            self.assertEqual(code, 0)
+            [item] = result["presented"] if isinstance(result, dict) else result
+            self.assertEqual(item["state"], "提示済み・未回答")
+            [proof] = item["resolution_candidates"]
+            self.assertIn("受信箱で回答済み（11/19 09:12・send）", proof["text"])
 
     def test_stale_asks_marks_an_ask_the_lead_spoke_past_without_its_transcripts_naming_it(self) -> None:
         saved = self.root / "scan.json"
@@ -11088,6 +11531,8 @@ class HourlyStateTests(unittest.TestCase):
             ("/w/fix-login", "stopped_after_answer", "2026-10-28T03:00:00+00:00"),
             ("/w/orca-deeplink-pr", "unasked", "2026-10-28T11:02:30Z")])
         rpt_ui, report, fix_login, deeplink = stale
+        self.assertEqual([item["id"] for item in stale],
+                         [item["ask"]["id"] for item in stale[:3]] + ["row:/w/orca-deeplink-pr"])
         self.assertEqual((report["ask"]["marked"], [answer["source"] for answer in report["candidates"]]),
                          (True, ["lead_decisions answer:report-decisions::figma-3"]))
         self.assertIn("deploy してよい", fix_login["answer"]["text"])
@@ -11176,7 +11621,7 @@ class HourlyStateTests(unittest.TestCase):
                          [("rejected", "lead", "2026-11-05T10:39:58Z", "2026-11-06T00:04:38Z", question["questions"])])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue())["rejected"], [
-            {"id": "after", "asked_at": "2026-11-05T10:39:58Z", "closed_at": "2026-11-06T00:04:38Z", **question}])
+            {"id": "after", "asked_at": "2026-11-05T19:39:58+09:00", "closed_at": "2026-11-06T09:04:38+09:00", **question}])
 
     def test_stale_asks_shows_the_pr_review_beside_its_merge_question(self) -> None:
         review_dir = self.root / "review"
@@ -11811,10 +12256,19 @@ class PrecheckTests(unittest.TestCase):
 
 
 class HourlyCleanupCommandTests(unittest.TestCase):
+    run_pane: str | None = "old:leaf"
+    detached = False
+    resumed = False
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        isolation = patch.dict(os.environ, {"TRIAGE_INBOX": str(self.root / "inbox"),
+                                             "TRIAGE_ASK_ANSWERS": str(self.root / "answers"),
+                                             "TRIAGE_HOLDS": str(self.root / "holds.sqlite")})
+        isolation.start()
+        self.addCleanup(isolation.stop)
         self.transcript = self.root / "old-session.jsonl"
         write_jsonl(self.transcript, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T08:00:00Z"}])
         self.state = self.root / "state.json"
@@ -11827,6 +12281,46 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         self.response_started = True
         self.response_active = False
         self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
+
+    def test_shared_conversation_and_latest_failed_dispatch_without_a_pane_stay_open(self) -> None:
+        workspace = "repo::/w/triage"
+        run = {"workspaceId": workspace, "status": "dispatch_failed", "usage": {"providerSessionId": "old-session"}}
+        newer = {"workspaceId": workspace, "status": "dispatched", "terminalPaneKey": "now:leaf"}
+        sessions = cleanup_hourly.saved_sessions(self.status, "/w/triage")
+        sessions["manual:leaf"] = sessions["old:leaf"]
+        for runs, names in (([run, newer], ["old"]), ([newer, run], ["old", "manual"])):
+            terms = [{"worktreeId": workspace, "tabId": name, "leafId": "leaf",
+                      "connected": True, "handle": name} for name in names]
+            agents = [{"paneKey": f"{name}:leaf", "state": "done", "mainAgent": {"state": "done"}} for name in names]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(list(cleanup_hourly.prior_tabs(runs, terms, agents, "/w/triage", "now:leaf", sessions)), [])
+        latest = self.root / "latest.jsonl"
+        write_jsonl(latest, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T09:00:00Z"}])
+        sessions["manual:leaf"] = cleanup_hourly.PaneSession("latest", latest, {})
+        runs = [{**run, "usage": {"providerSessionId": "latest"}}, {**run, "status": "completed"}]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual([term["handle"] for _, term in cleanup_hourly.prior_tabs(
+                runs, terms, agents, "/w/triage", None, sessions)], ["old"])
+        self.assertIn("keep: manual (run dispatch_failed", output.getvalue())
+
+    def test_detached_tab_resuming_after_screen_read_is_kept(self) -> None:
+        self.detached = True
+        code, shown = self.call()
+        self.assertEqual((code, self.closed), (0, []), shown)
+        self.assertIn("agent or background work is active", shown)
+
+    def test_connected_tab_matches_a_completed_run_without_pane_unless_held_or_asking(self) -> None:
+        self.run_pane = None
+        inbox = self.root / "inbox"
+        for blocked in ("hold", "ask", "restored", None):
+            with self.subTest(blocked=blocked):
+                handle = "previous" if blocked == "restored" else "old"
+                write_jsonl(inbox, [{"kind": "ask", "handle": handle, "id": "open", "worktree": "triage", "host": "local",
+                                     "text": "確認", "ts": "2026-10-26T08:00:00Z"}]
+                            if blocked in ("ask", "restored") else [])
+                with patch.object(scan, "active_holds", return_value={(None, "old"): {}} if blocked == "hold" else {}):
+                    code, shown = self.call()
+                self.assertEqual((code, len(self.closed)), (0, int(blocked is None)), shown)
 
     def test_cleanup_dismisses_only_a_selector_whose_entire_batch_is_recorded_settled(self) -> None:
         questions = ["公開しますか？", "確認を終えましたか？"]
@@ -11867,20 +12361,22 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         elif command == ["automations", "runs", "--id", "hourly"]:
             result = {"runs": [{"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "now:leaf",
                        "workspaceId": "repo::/w/triage", "startedAt": 2},
-                      {"status": "completed", "trigger": "scheduled", "terminalPaneKey": "old:leaf",
+                      {"status": "completed", "trigger": "scheduled", "terminalPaneKey": self.run_pane,
                        "workspaceId": "repo::/w/triage", "startedAt": 1,
                        "usage": {"providerSessionId": "old-session"}}]}
         elif command == ["terminal", "list"]:
             result = {"terminals": [{"worktreeId": "repo::/w/triage", "tabId": name, "leafId": "leaf",
-                       "handle": name, "connected": True} for name in ("now", "old")]}
+                       "handle": name, "connected": True, "orphaned": self.detached} for name in ("now", "old")]}
         elif tuple(command) == WORKTREE_PS:
             if self.ps_failures:
                 self.ps_failures -= 1
                 raise subprocess.CalledProcessError(2, args, stderr="Orca runtime is reconnecting")
-            state = "working" if self.response_active and len(self.sent) >= 2 else "done"
-            result = {"worktrees": [{"path": "/w/triage", "agents": [{"paneKey": "old:leaf", "state": state,
+            state = "working" if self.resumed or self.response_active and len(self.sent) >= 2 else "done"
+            result = {"worktrees": [{"path": "/w/triage", "hostId": "local", "environment": {"id": "local", "name": "local"},
+                       "agents": [{"paneKey": "old:leaf", "state": state,
                        "mainAgent": {"state": state}}]}]}
         elif command[:2] == ["terminal", "read"]:
+            self.resumed = self.detached
             result = self.screen
         elif command[:2] == ["terminal", "send"]:
             self.sent.append(command)
@@ -11922,6 +12418,100 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_cleanup_lock_contention_does_not_publish_a_completed_cleanup_ask(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source, state = work / "scan.json", work / "state.json"
+            source.write_text(json.dumps([
+                {"path": str(work / "lane"), "orca_identity": "fixture", "class": "finished"}
+            ]))
+            args = Namespace(state_file=state, orca="fixture-orca")
+            board = work / "board.sqlite3"
+            with closing(sqlite3.connect(board)) as db, db:
+                db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
+                db.execute("INSERT INTO commitment VALUES ('a', 'hold', ?, NULL, '{}', 'open')", (str(work / "lane"),))
+            with ((work / "state.json.close-finished.lock").open("w") as lock, redirect_stdout(io.StringIO()),
+                  patch.dict(os.environ, {"ORCA_BOARD_DB": str(board)})):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(hourly.run_cleanup(args, source, work), 0)
+            result = json.loads((work / "cleanup-result.json").read_text())
+            self.assertEqual(result["status"], "skipped")
+            self.assertFalse((work / "cleanup-ask.json").exists())
+
+    def test_cleanup_ask_selects_latest_completed_result_while_current_is_pending(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root).resolve()
+            before, current = (parent / name for name in ("20261222T000000Z-before", "20261222T010000Z-current"))
+            before.mkdir()
+            current.mkdir()
+            (parent / "current").symlink_to(current)
+            (current / "results.json").write_text(json.dumps([
+                {"name": "close-finished", "result": str(current / "cleanup-result.json"), "exit_code": None}
+            ]))
+            argv = ["--output-root", root, "show", "cleanup-ask"]
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(hourly.main([*argv, "--dir", str(current)]), 3)
+            self.assertIn("片付けの結果待ち", error.getvalue())
+            (before / "cleanup-ask.json").write_text(json.dumps({"kept_worktrees": [
+                {"decision_key": "remove:/w/keep", "reason": "keep this"}]}))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as origin:
+                self.assertEqual(hourly.main(argv), 0)
+            self.assertIn("keep this", out.getvalue())
+            self.assertIn(str(before / "cleanup-ask.json"), origin.getvalue())
+
+    def test_waiting_list_separates_work_after_an_answer_and_user_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            report = Path(root) / "waiting-list.md"
+            counts = hourly_state.waiting_list([
+                {"id": "a", "state": "stopped_after_answer", "question": "再開待ち"},
+                {"id": "missing", "state": "回答済み・作業場なし"},
+                {"id": "b", "state": "unanswered_user_comment", "question": "進捗の問い合わせ"},
+            ], report)
+            self.assertIn("回答後の停滞 2 件", counts)
+            self.assertIn("担当の未回答 1 件", counts)
+            self.assertIn("提示済み・未回答 0 件", counts)
+            for text in ("再開待ち", "missing", "進捗の問い合わせ"):
+                self.assertIn(text, report.read_text())
+
+    def test_saved_pending_matches_section_and_state(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "pending.json").write_text(json.dumps({
+                "presented": [{"id": "a", "state": "提示済み・未回答"}], "requests": [{"id": "b"}]}))
+            for state in ("presented", "提示済み・未回答"):
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(hourly.main(["show", "pending", "--dir", root, "--state", state]), 0)
+                self.assertEqual(out.getvalue().splitlines(), ["a | 提示済み・未回答 | - | -"])
+
+    def test_waiting_list_and_show_read_the_saved_run_without_starting_another_scan(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            rows = [{"row": f"/w/lane{i}", "state": "unasked", "since": f"2026-12-03T0{i}:00:00Z",
+                     "question": f"判断 {i}"} for i in reversed(range(6))]
+            rows.extend([{"id": "later", "question": "判断済み", "state": "settled"},
+                         {"id": "shown", "question": "回答待ち", "state": "提示済み・未回答",
+                          "since": "2026-12-02T05:00:00Z"}])
+            source = directory / "stale-asks.json"
+            source.write_text(json.dumps(rows))
+            report = directory / "waiting-list.md"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(hourly_state.main(["waiting-list", "--from", str(source), "--out", str(report)]), 0)
+            body = report.read_text()
+            self.assertEqual(body.count("## 未提示"), 2)
+            self.assertLess(body.index("判断 0"), body.index("判断 5"))
+            self.assertLess(body.index("判断 5"), body.index("回答待ち"))
+            self.assertNotIn("判断済み", body)
+            self.assertIn("09:00", body)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(hourly.main(["show", "stale-asks", "--dir", root, "--state", "unasked",
+                                              "--key", "row:/w/lane2"]), 0)
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+            self.assertIn("判断 2", out.getvalue())
+            self.assertIn("11:00", out.getvalue())
+
     def test_timeout_stops_a_scan_grandchild_before_it_can_write_more_output(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
@@ -11970,24 +12560,159 @@ class HourlyReadTests(unittest.TestCase):
 
     def test_customer_reply_candidates_include_assignee_checks_and_deadlines_due_in_japan(self) -> None:
         hourly = load_script("hourly_read")
+        long_answer = "2026/12/05 18:00 next「" + "あ" * 60 + "」"
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)
             backlog, tracker = path / "backlog-watch.stdout", path / "tracker-gaps.json"
-            backlog.write_text("返信 DEMO-1 返信\n担当確認 DEMO-2 担当\n返信不要 DEMO-5 除外\n")
-            tracker.write_text(json.dumps({"backlog_deadlines": [
-                {"key": "DEMO-2", "alerts": ["期限は今日 2026-12-06"]},
-                {"key": "DEMO-3", "alerts": ["期限超過 2026-12-05（1日超過）"]},
-                {"key": "DEMO-4", "alerts": ["期限間近 2026-12-07（あと1日）",
-                                               "期限変更 2026-12-05 → 2026-12-07"]}]}))
+            backlog.write_text(
+                f"返信 DEMO-1 インポート | エラー | 2026/12/05 10:00 顧客 comment-1「前回のログ: A | 答え を確認」 | 15時間00分 | repo/lane-1 | 答え {long_answer}\n"
+                "担当確認 DEMO-2 担当 | 処理済みで自分が担当 | 2026/12/04 09:00 | 40時間00分 | 担当なし | 答え 2026/12/04 12:00 next「A | B」\n"
+                "返信 DEMO-7 未登録 | 2026/12/05 11:00 顧客 comment-3「A | 答え を確認してください」 | 10時間00分 | repo/lane-7\n"
+                "返信不要 DEMO-5 除外 | 2026/12/03 09:00 顧客 comment-2「完了」 | 60時間00分 | 担当なし\n"
+            )
+            tracker.write_text(json.dumps({
+                "backlog_deadlines": [
+                    {"key": "DEMO-2", "alerts": ["期限は今日 2026-12-06"]},
+                    {"key": "DEMO-3", "alerts": ["期限超過 2026-12-05（1日超過）"]},
+                    {"key": "DEMO-4", "alerts": ["期限間近 2026-12-07（あと1日）",
+                                                 "期限変更 2026-12-05 → 2026-12-07"]},
+                ],
+                "gaps": [
+                    {"key": "backlog:DEMO-6", "kind": "backlog", "mine": 1, "need": "対応",
+                     "state": "未着手・開始日・期限日・予定時間が抜け → 書いた workspace なし（triage）",
+                     "since": "2026-12-05T04:00:00Z", "due": None},
+                ],
+            }))
             reads = {"backlog-watch": {"exit_code": 0, "stdout": str(backlog)},
                      "tracker-gaps": {"exit_code": 0, "result": str(tracker)}}
             lines: list[str] = []
             with patch.dict(os.environ, {"ORCA_PANE_KEY": "customer-pane"}):
                 hourly.report_customer_replies(reads, path, datetime.fromisoformat("2026-12-05T16:00:00+00:00"),
                                                lines.append)
-            self.assertEqual(json.loads((path / "customer-reply-candidates.json").read_text()),
-                             {"pane": "customer-pane", "keys": ["DEMO-1", "DEMO-2", "DEMO-3"]})
-            self.assertEqual(lines[1:], ["  DEMO-1", "  DEMO-2", "  DEMO-3"])
+            saved = json.loads((path / "customer-reply-candidates.json").read_text())
+            self.assertEqual(saved["pane"], "customer-pane")
+            self.assertEqual(saved["keys"], ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-6", "DEMO-7"])
+            rows_by_key = {row["key"]: row for row in saved["rows"]}
+            self.assertEqual(rows_by_key["DEMO-1"]["kind"], "返信")
+            self.assertEqual(rows_by_key["DEMO-1"]["owner"], "repo/lane-1")
+            self.assertLessEqual(len(rows_by_key["DEMO-1"]["answer"]), 60)
+            self.assertEqual(rows_by_key["DEMO-7"]["request"], "2026/12/05 11:00（10時間00分）")
+            self.assertEqual(rows_by_key["DEMO-7"]["owner"], "repo/lane-7")
+            self.assertEqual(rows_by_key["DEMO-7"]["answer"], "-")
+            self.assertEqual(rows_by_key["DEMO-2"]["kind"], "担当確認")
+            self.assertEqual(rows_by_key["DEMO-2"]["answer"], "2026/12/04 12:00 next「A | B」")
+            self.assertEqual(rows_by_key["DEMO-3"]["kind"], "期限")
+            self.assertIn("期限超過 2026-12-05", rows_by_key["DEMO-3"]["request"])
+            self.assertEqual(rows_by_key["DEMO-6"]["kind"], "担当なし（起票から 12 時間）")
+            self.assertIn("最終報告の『顧客への未返信』に書く課題キー 全 5 件"
+                          "（返信 2・期限 1・担当確認 1・担当なし 1）。"
+                          "担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する",
+                          lines[0])
+            self.assertEqual([line.split(" | ")[0].strip() for line in lines[1:]],
+                             ["DEMO-1", "DEMO-7", "DEMO-3", "DEMO-2", "DEMO-6"])
+            shown = list(hourly.saved_lines("customer-reply-candidates", path / "customer-reply-candidates.json"))
+            self.assertEqual([(key, section, state) for key, section, state, _, _ in shown], [
+                ("DEMO-1", "返信", "返信"),
+                ("DEMO-7", "返信", "返信"),
+                ("DEMO-3", "期限", "期限"),
+                ("DEMO-2", "担当確認", "担当確認"),
+                ("DEMO-6", "担当なし", "担当なし（起票から 12 時間）"),
+            ])
+            self.assertIn("期限超過 2026-12-05", shown[2][4])
+
+    def test_unowned_open_backlog_gap_stays_across_reads_until_ignored(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root)
+            decisions_log = parent / "lead-decisions.jsonl"
+            now = datetime.fromisoformat("2026-12-21T01:00:00+00:00")
+            base_gaps = [
+                {"key": "DEMO-10", "kind": "backlog", "mine": 1, "need": "対応",
+                 "state": "未着手・開始日・期限日・予定時間が抜け → 書いた workspace なし（triage）",
+                 "since": "2026-12-20T01:00:00Z", "due": None},
+                {"key": "DEMO-11", "kind": "backlog", "mine": 1, "need": "対応",
+                 "state": "対応中・期限日が抜け → 書いた workspace なし（triage）",
+                 "since": "2026-12-20T01:00:00Z", "due": None},
+                {"key": "DEMO-12", "kind": "backlog", "mine": 0, "need": "対応",
+                 "state": "未着手・開始日が抜け → 書いた workspace なし（triage）",
+                 "since": "2026-12-20T01:00:00Z", "due": None},
+                {"key": "DEMO-13", "kind": "backlog", "mine": 1, "need": "対応",
+                 "state": "未着手・期限日が抜け → repo/lane-1",
+                 "since": "2026-12-20T01:00:00Z", "due": None, "workspace": "repo/lane-1"},
+            ]
+
+            def run_read(name: str, history: list[tuple[Path, dict[str, dict]]]) -> tuple[dict, list[dict]]:
+                folder = parent / name
+                folder.mkdir()
+                backlog = folder / "backlog-watch.stdout"
+                tracker = folder / "tracker-gaps.json"
+                backlog.write_text("")
+                tracker.write_text(json.dumps({"gaps": json.loads(json.dumps(base_gaps)), "backlog_deadlines": []}))
+                records = [{"name": "tracker-gaps", "exit_code": 0, "result": str(tracker), "stdout": str(folder / "tg.stdout")}]
+                with patch.dict(os.environ, {"TRIAGE_LEAD_DECISIONS": str(decisions_log), "ORCA_PANE_KEY": "p1"}):
+                    hourly.compare_reads(records, history)
+                    hourly.report_customer_replies(
+                        {"backlog-watch": {"exit_code": 0, "stdout": str(backlog)}, "tracker-gaps": records[0]},
+                        folder, now, lambda _: None)
+                return json.loads((folder / "customer-reply-candidates.json").read_text()), records
+
+            first_cand, first_records = run_read("r1", [])
+            self.assertEqual(first_cand["keys"], ["DEMO-10"])
+            self.assertEqual(first_cand["rows"][0]["kind"], "担当なし（起票から 24 時間）")
+            history = [(parent / "r1", {"tracker-gaps": first_records[0]})]
+            second_cand, _ = run_read("r2", history)
+            self.assertEqual(second_cand["keys"], ["DEMO-10"])
+            write_jsonl(decisions_log, [{"id": "d1", "decision": "tracker:DEMO-10", "answer": "放置: 確認済み",
+                                         "decided_at": "2026-12-21T00:30:00+00:00"}])
+            third_cand, _ = run_read("r3", history)
+            self.assertEqual(third_cand["keys"], [])
+
+    def test_hourly_read_exits_3_without_running_reads_when_later_run_started(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root)
+            orca = parent / "fake-orca"
+            orca.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['automations', 'list']:\n"
+                "    print(json.dumps({'ok': True, 'result': {'automations': ["
+                "{'id': 'a1', 'prompt': '/orca-session-triage hourly', 'workspaceId': 'r::/w/triage'}]}}))\n"
+                "elif args[:2] == ['automations', 'runs']:\n"
+                "    print(json.dumps({'ok': True, 'result': {'runs': [\n"
+                "        {'status': 'dispatched', 'trigger': 'scheduled', 'terminalPaneKey': 'new-pane',\n"
+                "         'workspaceId': 'r::/w/triage', 'scheduledFor': 1797818400000, 'startedAt': 1797818400000},\n"
+                "        {'status': 'dispatched', 'trigger': 'scheduled', 'terminalPaneKey': 'old-pane',\n"
+                "         'workspaceId': 'r::/w/triage', 'scheduledFor': 1797814800000, 'startedAt': 1797814800000},\n"
+                "    ]}}))\n"
+            )
+            orca.chmod(0o755)
+            runs = parent / "reads"
+            with (patch.object(hourly, "run_command", side_effect=AssertionError("must not run")) as mocked_run,
+                  patch.dict(os.environ, {"ORCA_PANE_KEY": "old-pane", "ORCA_WORKTREE_ID": "r::/w/triage"}),
+                  redirect_stdout(io.StringIO()) as out):
+                code = hourly.main(["--workspace", "/w/triage", "--output-root", str(runs), "--orca", str(orca)])
+            self.assertEqual(code, 3)
+            self.assertEqual(mocked_run.call_count, 0)
+            self.assertFalse(runs.exists())
+            self.assertIn("注意: この回の後に", out.getvalue())
+            self.assertIn("この回は古い回です。読み取り・引き継ぎ・報告は後の回が行います。1 行で終えてください",
+                          out.getvalue())
+            called: list[list[str]] = []
+
+            def fail_fast(args: list[str], *, stdout: TextIO, stderr: TextIO, text: bool,
+                          timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                called.append(args)
+                return subprocess.CompletedProcess(args, 1)
+
+            with (patch.object(hourly, "run_command", side_effect=fail_fast),
+                  patch.dict(os.environ, {"ORCA_PANE_KEY": "old-pane", "ORCA_WORKTREE_ID": "r::/w/triage"}),
+                  redirect_stdout(io.StringIO())):
+                code = hourly.main(["--workspace", "/w/triage", "--output-root", str(runs),
+                                    "--orca", str(orca), "--force"])
+            self.assertEqual(code, 1)
+            self.assertTrue(called)
 
     def test_incomplete_pr_lookup_keeps_the_last_detected_issue_and_timestamp(self) -> None:
         hourly = load_script("hourly_read")
@@ -12054,7 +12779,8 @@ class HourlyReadTests(unittest.TestCase):
                     stdout.write("[]")
                 return subprocess.CompletedProcess(args, 0)
 
-            with patch.object(hourly, "run_command", side_effect=run), redirect_stdout(io.StringIO()) as out, \
+            with patch.object(hourly, "run_command", side_effect=run), patch.object(hourly, "start_cleanup"), \
+                    redirect_stdout(io.StringIO()) as out, \
                     redirect_stderr(io.StringIO()) as err:
                 code = hourly.main(["--workspace", "/w/hourly", "--output-root", root])
             self.assertEqual(code, 0, out.getvalue() + err.getvalue())
@@ -12318,6 +13044,7 @@ class HourlyReadTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0)
 
             with (patch.object(hourly, "run_command", side_effect=run), patch("socket.create_connection"),
+                  patch.object(hourly, "start_cleanup"),
                   patch.object(os, "getloadavg", return_value=(301, 0, 0)),
                   patch.dict(os.environ, {"TRIAGE_LEAD_DECISIONS": str(decisions)}), redirect_stdout(io.StringIO()) as out):
                 hourly.main(["--workspace", "/w/triage", "--output-root", root, "--timeout", "40"])
@@ -12386,43 +13113,63 @@ class HourlyReadTests(unittest.TestCase):
                     stdout.seek(0)
                     stdout.write('{"needs_owner":[],"closed_issues":[]}\n')
                 if "--close-finished" in args:
+                    for name in ("results.json", "waiting-list.md", "customer-reply-candidates.json"):
+                        self.assertTrue((directory / "current" / name).is_file(), name)
                     stdout.seek(0)
-                    stdout.write("merged: term_a: KEPT -> 未送信の入力\nmerged: term_b: CLOSED\n")
+                    stdout.write("merged: term_a: KEPT -> 未送信の入力\nmerged: term_b: CLOSED\n"
+                                 "deleted: WORKTREE REMOVED (in_orca=false, on_disk=false)\n"
+                                 "pending: WORKTREE UNCONFIRMED -> Orca=True\n")
                 if "--review-out" in args:
                     Path(args[args.index("--review-out") + 1]).write_text(json.dumps({"rows": [{"path": "/w/a"}]}))
                 return subprocess.CompletedProcess(args, 0)
             with (patch.object(hourly, "run_command", side_effect=run), patch.object(os, "getloadavg", return_value=(1, 0, 0)),
+                  patch.object(hourly, "start_cleanup") as launch,
                   redirect_stdout(io.StringIO()) as out):
                 code = hourly.main(["--workspace", "/w/triage", "--output-root", root])
             self.assertEqual(code, 1)
             run_dir = (directory / "current").resolve()
             result = json.loads((run_dir / "results.json").read_text())
-            self.assertEqual(len(seen), 17)
+            self.assertEqual(len(seen), 16)
             self.assertEqual({item["name"]: item["exit_code"] for item in result}, {
                 "gh-api-user": 0, "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
                 "pending": 0, "handoff-last": 0, "scan": 0, "backlog-watch": 124,
                 "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "stale-asks": 0,
-                "requests-needing-owner": 0, "pr-followups": 0, "close-finished": 0})
+                "requests-needing-owner": 0, "pr-followups": 0, "close-finished": None})
             warning = "gh の API ユーザーが another-account"
             self.assertEqual(out.getvalue().splitlines()[0], warning)
             by_name = {row["name"]: row for row in result}
+            self.assertEqual(by_name["close-finished"]["result"], str(run_dir / "cleanup-result.json"))
             for name in ("gh-api-user", "scan", "asana99-status", "pr-followups"):
                 self.assertEqual(by_name[name]["gh_warning"], warning)
             self.assertIsNone(by_name["inbox"]["gh_warning"])
             self.assertEqual(json.loads((run_dir / "scan.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "lead-state.json").read_text()), [])
             self.assertEqual(json.loads((run_dir / "asana99-status.json").read_text()), [])
+            self.assertTrue((run_dir / "waiting-list.md").is_file())
+            self.assertIn("show stale-asks", out.getvalue())
             self.assertEqual(json.loads((run_dir / "tracker-gaps.json").read_text()), {"gaps": [], "new": [], "gone": []})
             self.assertIn("topic unavailable", (run_dir / "topic-check.stderr").read_text())
             self.assertIn("topic-check: exit 7", out.getvalue())
-            self.assertIn("close-finished: finished の作業場のタブ 閉じた 1 | 残した 1\nmerged: term_b: CLOSED\n",
-                          out.getvalue())
+            self.assertFalse((run_dir / "cleanup-result.json").exists())
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[1:], (run_dir / "scan.json", run_dir))
+            with patch.object(hourly, "run_command", side_effect=run), redirect_stdout(io.StringIO()) as summary:
+                self.assertEqual(hourly.run_cleanup(*launch.call_args.args), 0)
+            cleanup_result = json.loads((run_dir / "cleanup-result.json").read_text())
+            self.assertEqual(cleanup_result["exit_code"], 0)
+            self.assertGreaterEqual(cleanup_result["started_at"], by_name["pr-followups"]["finished_at"])
+            self.assertGreaterEqual(cleanup_result["finished_at"], cleanup_result["started_at"])
+            self.assertTrue((run_dir / "cleanup-ask.json").is_file())
+            self.assertIn("close-finished: 個別に確認したタブ 閉じた 1 | 残した 1\n"
+                          "close-finished: 作業場 削除 1 | 保持 0 | 削除未確認 1\n", summary.getvalue())
+            self.assertIn("merged: term_b: CLOSED\n", summary.getvalue())
             self.assertIn(str(run_dir), out.getvalue())
             self.assertIn(f"review queue: {run_dir.resolve() / 'review-queue.json'}（1 行）／分類: orca-row-classify {run_dir.resolve()}",
                           out.getvalue())
             self.assertEqual(out.getvalue().splitlines()[-1],
                              f"results: {run_dir.resolve() / 'results.json'}（命令ごとの記録の配列。各記録の鍵: "
-                             "name・command・exit_code・stdout・stderr・result・error・retry・compared_to・changes・read_at・next_offset・gh_warning）")
+                             "name・command・exit_code・stdout・stderr・result・error・retry・compared_to・changes・"
+                             "read_at・next_offset・gh_warning・started_at・finished_at・elapsed_seconds）")
 
     def test_a_skipped_stale_asks_record_has_every_key_of_a_run_record(self) -> None:
         hourly = load_script("hourly_read")
@@ -12444,22 +13191,26 @@ class HourlyReadTests(unittest.TestCase):
             prior.parent.mkdir()
             prior.write_text("[]")
             with (patch.object(hourly, "run_command", side_effect=run) as read,
+                  patch.object(hourly, "start_cleanup") as launch,
                   patch("socket.create_connection"), redirect_stdout(io.StringIO()) as report):
                 self.assertEqual(hourly.main(["--workspace", "/w/triage", "--output-root", root]), 1)
                 self.assertEqual(sum("--review-out" in call.args[0] for call in read.call_args_list), 2)
-                recovery = next(line.split("4 命令を実行: ", 1)[1] for line in report.getvalue().splitlines()
-                                if "後続 4 命令を実行:" in line)
+                recovery = next(line.split("実行: ", 1)[1] for line in report.getvalue().splitlines()
+                                if "後続の読み取りと片付けを実行:" in line)
                 args = shlex.split(recovery)[1:]
                 self.assertEqual(args[:2], ["--resume-scan", str(prior)])
                 read.reset_mock()
                 self.assertEqual(hourly.main(args), 0)
-                self.assertEqual(read.call_count, 5)
-                self.assertEqual(sum(str(prior) in call.args[0] for call in read.call_args_list), 4)
+                self.assertEqual(read.call_count, 4)
+                self.assertEqual(sum(str(prior) in call.args[0] for call in read.call_args_list), 3)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[1], prior)
             run_dir = Path(root) / "current"
             result = json.loads((run_dir / "results.json").read_text())
             self.assertEqual({tuple(item) for item in result},
                              {("name", "command", "exit_code", "stdout", "stderr", "result", "error",
-                               "retry", "compared_to", "changes", "read_at", "next_offset", "gh_warning")})
+                               "retry", "compared_to", "changes", "read_at", "next_offset", "gh_warning",
+                               "started_at", "finished_at", "elapsed_seconds")})
             self.assertEqual({item["error"] for item in result[-4:]}, {"skipped: scan failed"})
 
 
@@ -12468,6 +13219,10 @@ class HourlyTabCleanupTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        isolation = patch.dict(os.environ, {"TRIAGE_INBOX": str(self.root / "inbox"),
+                                             "TRIAGE_HOLDS": str(self.root / "holds.sqlite")})
+        isolation.start()
+        self.addCleanup(isolation.stop)
         self.status = write_agent_status(self.root / "last-status.db", {})
 
     def test_unmatched_workspace_tabs_are_kept_with_a_reason(self) -> None:
@@ -12513,6 +13268,8 @@ class HourlyTabCleanupTests(unittest.TestCase):
                    "mentions": ["⏺ The usage limit is resolved. Should I deploy the fix?", "✻ Baked for 9s · done 9:10",
                                 *composer],
                    "draft": [*notice, "✻ Baked for 0s · done 6:00", "─" * 40, "❯ 次の指示", "─" * 40]}
+        screens["restarted"] = screens["manual"] = screens["moved"] = screens["limit"]
+        screens["tool-output"] = ["⎿ Quota limit reached", "✻ Baked for 0s · done 5:00", *composer]
         terms = [{"worktreeId": "repo::/w/triage", "tabId": name, "leafId": "leaf", "handle": name,
                   "connected": True, "lastOutputAt": (time.time() - 3600) * 1000}
                  for name in (*screens, "busy")]
@@ -12526,6 +13283,8 @@ class HourlyTabCleanupTests(unittest.TestCase):
             if args == WORKTREE_PS:
                 return {"worktrees": [{"path": "/w/triage", "agents": agents}]}
             if args[:2] == ("terminal", "read"):
+                if args[3] == "restarted":
+                    next(a for a in agents if a["paneKey"] == "restarted:leaf")["state"] = "working"
                 return {"source": "screen", "tail": screens[args[3]]}
             if args[:2] == ("terminal", "close"):
                 closed.append(args[3])
@@ -12533,7 +13292,11 @@ class HourlyTabCleanupTests(unittest.TestCase):
             raise AssertionError(args)
 
         with tempfile.TemporaryDirectory() as root, \
-                patch.object(cleanup_hourly.hourly_runtime, "scheduled_runs", return_value=[]), \
+                patch.object(cleanup_hourly.hourly_runtime, "scheduled_runs", return_value=[
+                    {"trigger": "manual", "terminalPaneKey": "manual:leaf"},
+                    {"trigger": "manual", "usage": {"providerSessionId": "moved-session"}}]), \
+                patch.object(cleanup_hourly, "saved_sessions", return_value={
+                    "moved:leaf": cleanup_hourly.PaneSession("moved-session", None, {})}), \
                 patch.object(cleanup_hourly.hourly_runtime, "orca_result", side_effect=orca), \
                 redirect_stdout(io.StringIO()) as out:
             code = cleanup_hourly.main(["--workspace", "/w/triage", "--agent-status-file", str(self.status),
@@ -12831,7 +13594,7 @@ class HourlyRunsTests(unittest.TestCase):
                      "workspaceId": "repo::/w/triage"},
                     {"status": "skipped_precheck", "scheduledFor": 1793080800000, "startedAt": 1793080828333,
                      "terminalPaneKey": None, "workspaceId": "repo::/w/triage",
-                     "precheckResult": {"exitCode": 1, "stdout": "skip: a scheduled turn is working\n"}}]
+                     "precheckResult": {"exitCode": 1, "stdout": "skip: a scheduled turn in /w/triage is working\n"}}]
             with patch.object(hourly_runtime, "scheduled_runs", return_value=runs), \
                     patch.object(Path, "home", return_value=home), redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(hourly_runs.main(["--workspace", "/w/triage"]), 0)
@@ -12841,7 +13604,7 @@ class HourlyRunsTests(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines(), [
             f"{local(1793084400000)} | completed | started {local(1793084415827)} | - | pane tab:leaf | {transcript}",
             f"{local(1793080800000)} | skipped_precheck | started {local(1793080828333)}"
-            " | skip: a scheduled turn is working | pane - | -",
+            " | skip: a scheduled turn in /w/triage is working | pane - | -",
         ])
 
     def test_set_prompt_replaces_the_triage_automations_prompt_and_fails_when_orca_reads_back_another(self) -> None:
@@ -12953,6 +13716,140 @@ class InboxWatchServiceTests(unittest.TestCase):
 
 
 class InboxReadTests(unittest.TestCase):
+    def test_distinct_panes_of_the_same_lead_cannot_both_claim_one_ask(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "triage-lead"
+            inbox = Path(root) / "inbox.jsonl"
+            claims = Path(root) / "claims.jsonl"
+            entry = {"id": "12345678-task", "ts": datetime.now().astimezone().isoformat(),
+                     "kind": "ask", "text": "確認", "worktree": "lane",
+                     "questions": [{"question": "確認", "header": "確認", "options": []}]}
+            write_jsonl(inbox, [entry])
+            args = ["claim", "12345678-task", "--by", str(directory)]
+            with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_CLAIMS": str(claims),
+                                         "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl")}):
+                with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:a"}), redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(args), 0)
+                with patch.dict(os.environ, {"ORCA_PANE_KEY": "tab:b"}), redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(args), 1)
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(inbox_read.main(["questions", "--by", str(directory), "--id", entry["id"]]), 0)
+                    self.assertEqual(json.loads(output.getvalue())["questions"], [])
+                    question = hourly_state.Asking("", "", "", "確認", "", ask=f"{entry['id']}:1")
+                    with patch.object(hourly_state, "worktree", return_value=directory):
+                        with self.assertRaisesRegex(ValueError, "重ねて伺わない"):
+                            hourly_state.Inbox(None).check_claims([question], Path(root) / "state.json", "orca")
+                    hook = {"session_id": "session", "tool_use_id": "call", "cwd": str(directory)}
+                    with patch.object(inbox_read, "later_runs", return_value=[]):
+                        result = stopcheck.claim_call(hook, Path(root), {0: [f"{entry['id']}:1"]}, [entry], "orca")
+                    self.assertIsNotNone(result)
+                    self.assertIn("重ねて伺わない", json.dumps(result, ensure_ascii=False))
+            self.assertEqual(len(claims.read_text().splitlines()), 1)
+
+    def test_lead_watch_status_includes_terminal_specific_lock_and_exit(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as root:
+            lead = Path(root) / "lead-watch.offset"
+            terminal = lead.with_name(f"{lead.name}.term_first")
+            stamp = datetime.now(timezone.utc).isoformat()
+            inbox_read.save_watch_state(terminal, set(), set(), set(), stamp)
+            with terminal.with_name(terminal.name + ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(inbox_read.watch_status(lead), {"active": True, "last_exit_at": stamp})
+            self.assertEqual(inbox_read.watch_status(lead), {"active": False, "last_exit_at": stamp})
+
+    def test_two_lead_terminals_can_watch_from_the_same_configured_offset(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as root:
+            inbox = Path(root) / "inbox.jsonl"
+            cursor = Path(root) / "lead-watch.offset"
+            claims = Path(root) / "claims.jsonl"
+            events = Path(root) / "events.jsonl"
+            old = (datetime.now().astimezone() - timedelta(hours=1)).isoformat()
+            now = datetime.now().astimezone().isoformat()
+            write_jsonl(events, [{"type": "send", "from": "term_third", "to": "worker", "ts": old}])
+            write_jsonl(inbox, [
+                {"kind": "info", "ts": now, "handle": "worker", "worktree": "worker", "text": "交代先のタブだけが待つ返信"},
+                {"id": "claimed", "ts": old, "kind": "ask", "worktree": "claimed", "text": "対応中の質問"},
+                {"id": "reminder", "ts": old, "kind": "ask", "worktree": "reminder", "text": "未回答の質問"},
+            ])
+            write_jsonl(claims, [{"id": "claimed", "by": "lead", "ts": old}])
+            cursor.write_text("0\n")
+            cursor.with_name(f"{cursor.name}.term_idle").write_text("0\n")
+            with cursor.with_suffix(".offset.lock").open("a") as previous:
+                fcntl.flock(previous, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(inbox_read, "LEAD_WATCH_CURSOR", cursor), patch.dict(os.environ, {
+                    "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                    "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                    "TRIAGE_ASK_CLAIMS": str(claims),
+                    "ORCA_BOARD_EVENTS": str(events), "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"),
+                }):
+                    for handle in ("term_first", "term_second"):
+                        with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
+                                redirect_stdout(io.StringIO()) as out:
+                            self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                        self.assertIn("対応中の質問", out.getvalue())
+                        self.assertIn("伺い中", out.getvalue())
+                        self.assertIn("unanswered", out.getvalue())
+                    with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_second"}), redirect_stdout(io.StringIO()):
+                        self.assertEqual(inbox_read.main(["watch", "--acknowledge"]), 0)
+                    with inbox.open("a", encoding="utf-8") as log:
+                        log.write(json.dumps({"id": "d2", "ts": datetime.now().astimezone().isoformat(),
+                                              "kind": "ask", "worktree": "lane", "text": "新着の質問"},
+                                             ensure_ascii=False) + "\n")
+                    for handle in ("term_first", "term_second", "term_third", "term_idle"):
+                        with patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": handle}), \
+                                redirect_stdout(io.StringIO()) as out:
+                            self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                        self.assertIn("新着の質問", out.getvalue())
+                        self.assertNotIn("伺い中", out.getvalue())
+                        self.assertNotIn("unanswered", out.getvalue())
+                        self.assertEqual("交代先のタブだけが待つ返信" in out.getvalue(), handle == "term_third")
+                        self.assertNotIn("対応中の質問", out.getvalue())
+            self.assertEqual(cursor.read_text(), "0\n")
+
+    def test_initialized_lead_watch_resumes_without_the_shared_seed_file(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            inbox = path / "inbox.jsonl"
+            seed = path / "lead-watch.offset"
+            seed.with_name(f"{seed.name}.term_existing").write_text("0\n")
+            write_jsonl(inbox, [{"kind": "ask", "id": "after-restart", "ts": datetime.now().astimezone().isoformat(),
+                                 "worktree": "lane", "text": "引き継ぎ後の新着"}])
+            with patch.object(inbox_read, "LEAD_WATCH_CURSOR", seed), patch.dict(os.environ, {
+                "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(seed), "ORCA_TERMINAL_HANDLE": "term_existing",
+                "TRIAGE_ASK_ANSWERS": str(path / "answers.jsonl"), "TRIAGE_ASK_CLAIMS": str(path / "claims.jsonl"),
+            }), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+            self.assertIn("引き継ぎ後の新着", out.getvalue())
+
+    def test_lead_watch_respects_shared_ack_and_notifies_its_unread_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            inbox, seed, events = path / "inbox.jsonl", path / "lead-watch.offset", path / "events.jsonl"
+            seed.write_text("0\n")
+            seed.with_name(f"{seed.name}.term_existing").write_text("0\n")
+            prior = (datetime.now().astimezone() - timedelta(minutes=1)).isoformat()
+            now = datetime.now().astimezone().isoformat()
+            write_jsonl(events, [{"type": "send", "from": "term_existing", "to": "worker", "ts": prior}])
+            write_jsonl(inbox, [
+                {"kind": "info", "ts": now, "handle": "worker", "worktree": "worker", "text": "ペイン固有の未読返信"},
+                {"kind": "ask", "id": "shared-ask", "ts": now, "worktree": "lane", "text": "共有オフセットで確認済み"},
+            ])
+            with patch.object(inbox_read, "LEAD_WATCH_CURSOR", seed), patch.dict(os.environ, {
+                "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(seed), "ORCA_TERMINAL_HANDLE": "term_existing",
+                "TRIAGE_ASK_ANSWERS": str(path / "answers.jsonl"), "TRIAGE_ASK_CLAIMS": str(path / "claims.jsonl"),
+                "ORCA_BOARD_EVENTS": str(events), "TRIAGE_HOLDS": str(path / "holds.sqlite"),
+            }):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(["ack", str(inbox.stat().st_size)]), 0)
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                self.assertNotIn("共有オフセットで確認済み", out.getvalue())
+                self.assertIn("ペイン固有の未読返信", out.getvalue())
+
     def test_lead_watch_and_one_batch_of_claims_report_each_original_id_and_reason(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
@@ -13041,12 +13938,165 @@ class InboxReadTests(unittest.TestCase):
         external.start()
         self.addCleanup(external.stop)
 
+    def test_hourly_records_two_reviews_when_lead_screen_times_out(self) -> None:
+        by = str(Path.home() / "orca/workspaces/orca/triage-hourly")
+        reviews = [{"kind": "ask", "id": name, "worktree": name, "text": "確認", "backlog_report": {"phase": "review"},
+                    "questions": [{"question": f"{name} {title}", "header": title, "options": []}
+                                  for title in ("承認", "補足")]} for name in ("review01", "review02")]
+        questions = [inbox_read.ask_user_question(q) for review in reviews for q in review["questions"]]
+        hook = {"session_id": "session", "tool_use_id": "call", "cwd": by, "tool_name": "AskUserQuestion",
+                "tool_input": {"questions": questions},
+                "tool_response": {"answers": {q["question"]: "許可" if n % 2 == 0 else "なし"
+                                              for n, q in enumerate(questions)}}}
+        keys = [f"{review['id']}:{n}" for review in reviews for n in (1, 2)]
+
+        def orca(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["terminal", "read"]:
+                raise subprocess.TimeoutExpired(command, 10)
+            data = {"worktrees": [{"path": "/w/lead", "worktreeId": "lead"}],
+                    "terminals": [{"worktreeId": "lead", "handle": "lead-tab"}]}
+            return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": data}), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, inbox = root / "state", root / "inbox"
+            state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
+                                         "lead": {"worktree": "/w/lead"}}))
+            write_jsonl(inbox, reviews)
+            with (patch("subprocess.run", side_effect=orca), patch.object(handoff, "HANDOFFS", root / "handoffs"),
+                  patch.dict(os.environ, {"TRIAGE_HOURLY_STATE": str(state), "TRIAGE_INBOX": str(inbox),
+                                          "TRIAGE_ASK_CLAIMS": str(root / "claims"), "CLAUDE_CONFIG_DIR": tmp})):
+                other = {"kind": "ask", "id": "ordinary", "worktree": "worker",
+                         "questions": [{"question": "通常の質問", "header": "選択", "options": []}]}
+                mixed = {**hook, "tool_input": {"questions": [*questions[:2], inbox_read.ask_user_question(other["questions"][0])]}}
+                write_jsonl(inbox, [*reviews, other])
+                denied = stopcheck.claim_call(mixed, root, {0: keys[:1], 1: keys[1:2], 2: ["ordinary:1"]},
+                                              [*reviews, other], "orca")
+                self.assertIsNotNone(denied)
+                self.assertFalse(inbox_read.read_claims(root / "claims"))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(inbox_read.main(["claim", "review01,review02", "--by", by]), 0)
+                planned = [hourly_state.Asking("", "", "", q["question"], "", ask=key)
+                           for q, key in zip(questions, keys)]
+                with patch.dict(os.environ, {"ORCA_WORKTREE_ID": by}):
+                    self.assertTrue(set(keys) <= hourly_state.Inbox(None).check_claims(planned, state, "orca"))
+                    scan, batch = root / "scan", root / "batch"
+                    scan.write_text(json.dumps([{"path": f"/w/{name}", "repo": "app", "class": "waiting"}
+                                                for name in ("review01", "worker")]))
+                    write_jsonl(batch, [{"ask": keys[0], "decision": "approve", "question": "承認"},
+                                        {"ask": keys[1], "decision": "note", "question": "補足"},
+                                        {"row": "/w/worker", "decision": "other", "question": "選択", "final_message": "選択"}])
+                    with redirect_stderr(io.StringIO()) as error, redirect_stdout(io.StringIO()):
+                        code = hourly_state.main(["--state-file", str(state), "asked-many", "--file", str(batch),
+                                                  "--from", str(scan), "--no-comment"])
+                    self.assertEqual(code, 1)
+                    self.assertIn("timed out", error.getvalue())
+                    self.assertFalse(hourly_state.read(state)["questions"])
+                bindings = {n: [key] for n, key in enumerate(keys)}
+                self.assertIsNone(stopcheck.claim_call(hook, root, bindings, reviews, "orca"))
+                stopcheck.record_call_answers(hook, root, reviews, set(), set())
+                answers = inbox_read.answer_records(inbox_read.answers_path())
+                self.assertEqual([answers[key]["note"] for key in keys], ["許可", "なし", "許可", "なし"])
+
+    def test_hourly_claims_only_complete_backlog_reviews_while_lead_is_active(self) -> None:
+        review = {"kind": "ask", "id": "review01", "worktree": "worker",
+                  "questions": [{"question": title, "header": title, "options": []} for title in ("承認", "補足")],
+                  "backlog_report": {"phase": "review"}}
+        by = str(Path.home() / "orca/workspaces/orca/triage-hourly")
+        ids = ["review01:1", "review01:2"]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "hourly-state.json"
+            state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
+                                         "lead": {"worktree": "/w/lead"}}))
+            def orca(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                data = ({"worktrees": [{"path": "/w/lead", "worktreeId": "repo::/w/lead"}]}
+                        if command[1:3] == ["worktree", "ps"] else {"terminals": []})
+                return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": data}), "")
+
+            cursor, inbox, events, claims = (Path(tmp) / name for name in ("cursor", "inbox", "events", "claims"))
+            cursor.write_text("0")
+            write_jsonl(inbox, [review])
+            since = "2026-11-20T10:01:00+09:00"
+            hook = {"session_id": "session", "tool_use_id": "call", "cwd": by,
+                    "tool_input": {"questions": [inbox_read.ask_user_question(q) for q in review["questions"]]}}
+            with (patch("subprocess.run", side_effect=orca), patch.object(handoff.inbox_read, "LEAD_WATCH_CURSOR", cursor),
+                  patch.object(handoff, "HANDOFFS", Path(tmp) / "handoffs"), cursor.with_suffix(".lock").open("a") as lock,
+                  patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp, "TRIAGE_HOURLY_STATE": str(state),
+                                         "TRIAGE_ASK_CLAIMS": str(claims), "ORCA_BOARD_EVENTS": str(events),
+                                         "TRIAGE_INBOX": str(inbox)})):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertTrue(handoff.inbox_read.watch_status(handoff.inbox_read.LEAD_WATCH_CURSOR)["active"])
+                handoff.SavedHandoff("引き継ぎ", "ask", [], since, 0).save(handoff.HANDOFFS, datetime.fromisoformat(since))
+                for claimant in (by, Path(by).name, "/w/other"):
+                    complete = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids))
+                    self.assertEqual(all(item.allowed for item in complete.values()), claimant != "/w/other")
+                write_jsonl(claims, [{"id": "review01", "by": by, "ts": since}])
+                before = claims.read_bytes()
+                write_jsonl(events, [{"type": "send", "source": "send", "worktree": "lead", "to": "worker",
+                                      "ts": "2026-11-20T10:02:00+09:00", "text": "投稿を保留してください"}])
+                for claimant in (by, Path(by).name):
+                    refused = inbox_read.claim_permissions(ids, [review], claimant, open_keys=frozenset(ids))
+                    self.assertFalse(any(item.allowed for item in refused.values()))
+                newer = dict(review, ts="2026-11-20T10:02:01+09:00")
+                allowed = inbox_read.claim_permissions(ids, [newer], by, open_keys=frozenset(ids))
+                self.assertTrue(all(item.allowed for item in allowed.values()))
+                earlier_review = dict(review, ts="2026-11-20T10:01:59+09:00")
+                denied = inbox_read.claim_permissions(ids, [earlier_review], by, open_keys=frozenset(ids))
+                self.assertFalse(any(item.allowed for item in denied.values()))
+                self.assertIn("10:01:59", denied[ids[0]].reason)
+                for stamp in (since, "2026-11-20T10:03:00+09:00"):
+                    handoff.SavedHandoff("引き継ぎ", "ask", [], stamp, 0).save(handoff.HANDOFFS, datetime.fromisoformat(stamp))
+                    result = stopcheck.claim_call(hook, Path(tmp), {0: ids[:1], 1: ids[1:]}, [review], "orca")
+                    self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
+                    self.assertEqual(claims.read_bytes(), before)
+                second = dict(review, id="review02", worktree="worker2", ts="2026-11-20T10:04:00+09:00",
+                              questions=[dict(q, question=f"別の{q['question']}") for q in review["questions"]])
+                write_jsonl(inbox, [review, second])
+                write_jsonl(claims, [{"id": "review01", "by": by, "ts": since},
+                                     {"id": "review02", "by": by, "ts": "2026-11-20T10:05:00+09:00"}])
+                before = claims.read_bytes()
+                sent = "2026-11-20T10:06:00+09:00"
+                handoff.SavedHandoff("引き継ぎ", "ask", [], sent, 0).save(handoff.HANDOFFS, datetime.fromisoformat(sent))
+                hook["tool_input"]["questions"].extend(inbox_read.ask_user_question(q) for q in second["questions"])
+                bindings = {i: [key] for i, key in enumerate([*ids, "review02:1", "review02:2"])}
+                earlier = {"type": "send", "source": "send", "worktree": "lead", "to": "worker2",
+                           "ts": "2026-11-20T10:02:00+09:00", "text": "進捗を報告してください"}
+                write_jsonl(events, [earlier, dict(earlier, to="worker", text="投稿を保留してください")])
+                result = stopcheck.claim_call(hook, Path(tmp), bindings, [review, second], "orca")
+                self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertEqual(claims.read_bytes(), before)
+                write_jsonl(events, [earlier])
+                self.assertIsNone(stopcheck.claim_call(hook, Path(tmp), bindings, [review, second], "orca"))
+                self.assertEqual(set(inbox_read.read_claims(claims)), {"review01", "review02", *ids, "review02:1", "review02:2"})
+                batch = Path(tmp) / "batch.jsonl"
+                os.environ["TRIAGE_ASK_CLAIMS"] = str(batch)
+
+                def clock() -> datetime:
+                    if batch.exists() and batch.read_bytes():
+                        return datetime.fromisoformat("2026-11-20T10:07:02+09:00")
+                    return datetime.fromisoformat("2026-11-20T10:07:00+09:00")
+
+                with patch.object(inbox_read, "datetime", wraps=datetime) as mocked, redirect_stdout(io.StringIO()):
+                    mocked.now.side_effect = clock
+                    self.assertEqual(inbox_read.main(["claim", "review01,review02", "--by", by]), 0)
+                write_jsonl(events, [dict(earlier, ts="2026-11-20T10:07:01+09:00", text="投稿を保留してください")])
+                before = batch.read_bytes()
+                sent = "2026-11-20T10:08:00+09:00"
+                handoff.SavedHandoff("引き継ぎ", "ask", [], sent, 0).save(handoff.HANDOFFS, datetime.fromisoformat(sent))
+                result = stopcheck.claim_call(hook, Path(tmp), bindings, [review, second], "orca")
+                self.assertIn("投稿を保留", result["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertEqual(batch.read_bytes(), before)
+        partial = inbox_read.claim_permissions(ids, [review], by, open_keys=frozenset(ids[:1]))
+        self.assertFalse(any(item.allowed for item in partial.values()))
+
     def test_claim_refuses_when_the_lead_already_sent_to_the_worker(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
             inbox, state, events, claims = (base / name for name in ("inbox", "state.json", "events", "claims"))
             at = "2026-11-20T10:07:00+09:00"
-            write_jsonl(inbox, [{"id": "aaaabbbb", "kind": "ask", "worktree": "lane", "handle": "term_lane"}])
+            write_jsonl(inbox, [{"id": "aaaabbbb", "kind": "ask", "worktree": "lane", "handle": "term_lane"},
+                               {"id": "bbbbcccc", "kind": "ask", "worktree": "lane", "handle": "term_lane",
+                                "backlog_report": {"phase": "review"}}])
             state.write_text(json.dumps({"version": 1, "left": {}, "questions": {}, "handoffs": {},
                                          "lead": {"worktree": "/w/lead", "appointed_at": at}}))
             write_jsonl(events, [{"type": "send", "source": "send", "worktree": "lead", "from": "term_lead",
@@ -13062,7 +14112,7 @@ class InboxReadTests(unittest.TestCase):
                                          "CLAUDE_CONFIG_DIR": str(base)}), \
                     patch.object(hourly_state, "DEFAULT_STATE", str(state)), patch("subprocess.run", side_effect=orca), \
                     redirect_stderr(io.StringIO()) as err:
-                code = inbox_read.main(["claim", "aaaabbbb", "--by", "/w/hourly",
+                code = inbox_read.main(["claim", "aaaabbbb,bbbbcccc", "--by", "triage-hourly",
                                         "--since", "2026-11-20T10:01:00+09:00"])
             self.assertEqual(code, 1, err.getvalue())
             self.assertIn(at, err.getvalue())
@@ -13704,6 +14754,13 @@ class InboxReadTests(unittest.TestCase):
             f"unanswered 30 min: {old} ask h epm/x id=a1"])
         self.assertEqual([line.split("  ")[0] for line in second], [f"{now} done h z id=d2"])
 
+    def test_board_answer_wakes_watch_without_a_hold(self) -> None:
+        data = b'{"kind":"info","text":"progress"}\n{"kind":"info","step":"board-answer","text":"reply"}\n'
+        lines = inbox_read.new_lines(Path("unused"), 0, data, None)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("reply", lines[0][0])
+        self.assertTrue(lines[0][1])
+
     def test_watch_shows_the_info_the_lead_waits_on(self) -> None:
         # 11/15 15:52–16:49: the C3・P4 facts the lead waited on came as info, and its watch showed only ask and done.
         with tempfile.TemporaryDirectory() as root:
@@ -13747,6 +14804,128 @@ class InboxReadTests(unittest.TestCase):
             f"2 件: {at(12)} info h term_held id=問い 3 の調べ  問い 3 の調べ  [待機 h1 の解除待ち]"
             f" ｜ {at(14)} info h term_asked id=問い 4 の調べ  問い 4 の調べ  [{sent:%H:%M} の send への返事]"])
 
+    def test_watch_shows_only_the_first_info_after_the_boards_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
+            events = Path(root) / "events.jsonl"
+            sent = datetime(2026, 12, 21, 10, tzinfo=timezone(timedelta(hours=9))).astimezone()
+            handle = "term_worker"
+            reports = [
+                {"id": f"info-{minute}", "kind": "info", "host": "fixture", "worktree": "worker", "handle": handle,
+                 "ts": (sent + timedelta(minutes=minute)).isoformat(), "text": message}
+                for minute, message in [(-1, "着手"), (1, "回答を確認しました"), (2, "調査中です")]
+            ]
+            question = {**reports[0], "kind": "ask", "id": "follow-up", "ts": sent.isoformat(),
+                        "text": "追加の質問"}
+            write_jsonl(inbox, [reports[0], question, *reports[1:]])
+            cursor.write_text("0\n")
+            write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle, "ts": sent.isoformat()}])
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                           "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
+                           "ORCA_TERMINAL_HANDLE": "term_lead"}
+            with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(inbox_read.main(["watch", "--once", "--remind-after", "9999999"]), 0)
+
+        lines = out.getvalue().strip().removeprefix("2 件: ").split(" ｜ ")
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("追加の質問", lines[0])
+        self.assertIn("回答を確認しました", lines[1])
+        self.assertTrue(lines[1].endswith(f"[{sent:%H:%M} のボードの回答への返事]"), lines)
+
+    def test_watch_recovers_a_board_reply_that_arrived_before_send_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
+            events = Path(root) / "events.jsonl"
+            sent = datetime(2026, 12, 21, 10, microsecond=500000, tzinfo=timezone(timedelta(hours=9))).astimezone()
+            reported = sent + timedelta(seconds=5)
+            confirmed = sent + timedelta(seconds=10)
+            handle = "term_worker"
+            write_jsonl(inbox, [
+                {"id": "older", "kind": "info", "handle": handle, "worktree": "worker",
+                 "ts": sent.replace(microsecond=0).isoformat(), "text": "回答前の経過"},
+                {"id": "first", "kind": "info", "handle": handle, "worktree": "worker",
+                 "ts": reported.isoformat(), "text": "最初の返事"},
+                {"id": "second", "kind": "info", "handle": handle, "worktree": "worker",
+                 "ts": (confirmed + timedelta(seconds=5)).isoformat(), "text": "補足"},
+            ])
+            cursor.write_text("0\n")
+            events.touch()
+            write_jsonl(events.with_name(events.name + ".delivery"), [
+                {"type": "send-intent", "id": "intent-1", "ts": sent.isoformat()},
+            ])
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                           "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
+                           "ORCA_TERMINAL_HANDLE": "term_lead"}
+            with patch.dict(os.environ, environment):
+                with redirect_stdout(io.StringIO()) as before:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                self.assertEqual(before.getvalue(), "")
+                self.assertEqual(int(cursor.read_text()), inbox.stat().st_size)
+
+                write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle,
+                                     "ts": confirmed.isoformat(), "intent_id": "intent-1"}])
+                with redirect_stdout(io.StringIO()) as after:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                with redirect_stdout(io.StringIO()) as repeated:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+
+        self.assertIn("最初の返事", after.getvalue())
+        self.assertIn(f"[{sent:%H:%M} のボードの回答への返事]", after.getvalue())
+        self.assertNotIn("回答前の経過", after.getvalue())
+        self.assertNotIn("補足", after.getvalue())
+        self.assertEqual(repeated.getvalue(), "")
+
+    def test_watch_does_not_treat_a_direct_board_instruction_as_an_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
+            events = Path(root) / "events.jsonl"
+            sent = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+            handle = "term_worker"
+            write_jsonl(inbox, [{"id": "info", "kind": "info", "handle": handle, "worktree": "worker",
+                                 "ts": (sent + timedelta(minutes=1)).isoformat(), "text": "指示を確認しました"}])
+            cursor.write_text("0\n")
+            write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle,
+                                 "ts": sent.isoformat(), "text": "三浦さん（ボード）からの指示 [message-id]\n\nログを確認してください"}])
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                           "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
+                           "ORCA_TERMINAL_HANDLE": "term_lead"}
+            with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_board_reply_matching_uses_the_same_inbox_snapshot_as_watch(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
+            events = Path(root) / "events.jsonl"
+            sent = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+            handle = "term_worker"
+            inbox.touch()
+            cursor.write_text("0\n")
+            write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle, "ts": sent.isoformat()}])
+            report = {"id": "info", "kind": "info", "handle": handle, "worktree": "worker",
+                      "ts": (sent + timedelta(seconds=1)).isoformat(), "text": "最初の返事"}
+            read = inbox_read.inbox_entries
+
+            def append_before_read(path: Path, **kwargs: int) -> list[dict]:
+                write_jsonl(inbox, [report])
+                return read(path, **kwargs)
+
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                           "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
+                           "ORCA_TERMINAL_HANDLE": "term_lead"}
+            with patch.dict(os.environ, environment):
+                with patch.object(inbox_read, "inbox_entries", side_effect=append_before_read):
+                    with redirect_stdout(io.StringIO()) as first:
+                        self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                with redirect_stdout(io.StringIO()) as second:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+        self.assertEqual(first.getvalue(), "")
+        self.assertIn("最初の返事", second.getvalue())
+
     def test_watch_can_end_at_its_first_notice_without_repeating_a_reminder(self) -> None:
         # A background command has no deadline in a local session and wakes the tab when it ends.
         with tempfile.TemporaryDirectory() as root:
@@ -13775,6 +14954,82 @@ class InboxReadTests(unittest.TestCase):
         self.assertTrue(first.getvalue().startswith(f"unanswered 30 min: {old} ask h x id=a1"))
         self.assertEqual(again.getvalue(), "")
         self.assertIn("another watch", second.getvalue())
+
+    def test_watch_lock_conflict_names_pid_and_kill_and_orphan_exit_on_event_exits(self) -> None:
+        script = SCRIPTS / "inbox_read.py"
+        with tempfile.TemporaryDirectory() as root:
+            inbox = Path(root) / "inbox.jsonl"
+            inbox.write_text("")
+            cursor = Path(root) / "watch.offset"
+            cursor.write_text("0")
+            env = {**os.environ, "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                   "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"), "ORCA_TERMINAL_HANDLE": "term_lead1"}
+            holder = subprocess.Popen(
+                [sys.executable, str(script), "watch", "--interval", "0.2"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+            )
+            try:
+                lock_path = cursor.with_name(cursor.name + ".lock")
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not (lock_path.exists() and lock_path.stat().st_size > 0):
+                    time.sleep(0.05)
+                conflict = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                          capture_output=True, text=True, env=env)
+                lock_meta = json.loads(lock_path.read_text(encoding="utf-8"))
+            finally:
+                holder.terminate()
+                holder.wait(timeout=5)
+            self.assertEqual(conflict.returncode, 1)
+            self.assertEqual(lock_meta["pid"], holder.pid)
+            self.assertEqual(lock_meta["handle"], "term_lead1")
+            self.assertIn(f"PID {holder.pid}", conflict.stderr)
+            self.assertIn(f"kill {holder.pid}", conflict.stderr)
+            self.assertIn("端末 term_lead1", conflict.stderr)
+            self.assertIn("pkill -f 'inbox watch'", conflict.stderr)
+
+            # An older watch (or stale dead-PID metadata) must not suggest killing a dead/unrelated PID.
+            once_run = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                      capture_output=True, text=True, env=env)
+            self.assertEqual(once_run.returncode, 0, once_run.stderr)
+            with lock_path.open("a+", encoding="utf-8") as legacy_lock:
+                fcntl.flock(legacy_lock, fcntl.LOCK_EX)
+                legacy_lock.seek(0)
+                legacy_lock.truncate()
+                legacy_lock.write(json.dumps({"pid": 99999999, "ppid": 1, "started_at": "2026-12-21T10:00:00+09:00"}))
+                legacy_lock.flush()
+                stale_conflict = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                                capture_output=True, text=True, env=env)
+            self.assertEqual(stale_conflict.returncode, 1)
+            self.assertIn("another watch reads", stale_conflict.stderr)
+            self.assertNotIn("kill 99999999", stale_conflict.stderr)
+
+            orphan_cursor = Path(root) / "orphan.offset"
+            orphan_cursor.write_text("0")
+            pidfile = Path(root) / "orphan.pid"
+            orphan_env = {**env, "TRIAGE_READ_OFFSET": str(orphan_cursor)}
+            # Launch via the executable path (shebang `uv run`) so parent-ancestry orphan detection is exercised.
+            subprocess.run([
+                sys.executable, "-c",
+                f"import subprocess; p = subprocess.Popen([{str(script)!r}, 'watch', "
+                "'--exit-on-event', '--interval', '0.05'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                f"stderr=subprocess.DEVNULL); open({str(pidfile)!r}, 'w').write(str(p.pid))",
+            ], env=orphan_env, check=True)
+            child_pid = int(pidfile.read_text().strip())
+            deadline = time.monotonic() + 10
+            exited = False
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    exited = True
+                    break
+                time.sleep(0.05)
+            if not exited:
+                os.kill(child_pid, 15)
+            self.assertTrue(exited, f"orphaned --exit-on-event watch PID {child_pid} did not exit")
+            reacquire = subprocess.run([sys.executable, str(script), "watch", "--once"],
+                                       capture_output=True, text=True, env=orphan_env)
+            self.assertEqual(reacquire.returncode, 0, reacquire.stderr)
 
     def test_watch_holds_notices_other_than_an_ask_until_an_ask_comes_or_the_hold_ends(self) -> None:
         # 2026-11-16: the lead woke about 112 times a day on notices; a done can wait, an ask cannot.
@@ -14395,6 +15650,24 @@ class StopCheckTests(unittest.TestCase):
         with (patch.dict(os.environ, {"ORCA_PANE_KEY": "hourly-pane", "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
               patch.object(hourly_state, "DEFAULT_READS", reads),
               patch.object(stopcheck.lead_decisions, "DEFAULT_LOG", log)):
+            for report in ("DEMO-1・2", "DEMO-1〜3", "DEMO-1、2を確認しました。", "DEMO-1、2 は返信済みです。",
+                           "**DEMO-1・2** は返信済み", "`DEMO-1〜3` は返信済み", "DEMO-1、2（返信待ち）",
+                           "| DEMO-1・2 | 対応中 |", "DEMO-1、2〜3", "DEMO-1・2 → 返信待ち",
+                           "DEMO-1・2 ※確認待ち", "DEMO-1 / 2", "DEMO-3／1／2 は返信待ち"):
+                with self.subTest(report=report):
+                    self.assertIsNone(stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca))
+            for report in ("DEMO-1・20", "DEMO-1、2件の取込を確認中", "DEMO-1、2 件を確認中", "DEMO-1、2月末",
+                           "DEMO-1、2:30 に確認", "DEMO-1、2/15 に確認", "DEMO-1〜3時",
+                           "DEMO-1、2週間後に再確認", "DEMO-1、2営業日以内に返信", "DEMO-1、2行を取り込み済み",
+                           "DEMO-1、2〜3営業日で回答", "DEMO-1、2~3 日後", "DEMO-1、2～3営業日で回答",
+                           "DEMO-1、2-3営業日で回答", "DEMO-1、2％の差異を確認", "DEMO-1 / 2 件を確認中"):
+                with self.subTest(report=report):
+                    reason = stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca)
+                    self.assertIn("DEMO-2", reason or "")
+            reason = stopcheck.customer_reply_reason({**hook, "last_assistant_message": "DEMO-2"}, orca)
+            self.assertIn("全2件", reason or "")
+            self.assertIn("DEMO-1、DEMO-2", reason or "")
+            self.assertIn("今回の不足", reason or "")
             blocked = stopcheck.decide(hook, self.root, orca=orca)
             self.assertEqual(blocked["decision"], "block")
             self.assertIn("DEMO-1", blocked["reason"])
@@ -14413,6 +15686,116 @@ class StopCheckTests(unittest.TestCase):
                                                 "transcript_path": str(transcript)}, self.root, orca=orca))
             with patch.dict(os.environ, {"ORCA_PANE_KEY": "other-pane"}):
                 self.assertIsNone(stopcheck.decide(hook, self.root, orca=orca))
+
+    def test_customer_reply_passed_skips_recheck_for_same_read_but_not_interrupted_run(self) -> None:
+        started = datetime.fromisoformat("2026-12-06T02:00:00+00:00")
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
+            {"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "hourly-pane",
+             "workspaceId": "repo1::/w/triage", "scheduledFor": int(started.timestamp() * 1000),
+             "startedAt": int(started.timestamp() * 1000)}]})
+        reads = self.root / "reads"
+        folder = reads / "20261206T021000Z-hourly"
+        folder.mkdir(parents=True)
+        (folder / "customer-reply-candidates.json").write_text(json.dumps({"pane": "hourly-pane", "keys": ["DEMO-1", "DEMO-2"]}))
+        inbox = self.root / "inbox.jsonl"
+        cursor = self.root / "read.offset"
+        write_jsonl(inbox, [{"id": "ask-1", "kind": "ask", "worktree": "lane-1", "text": "確認"}])
+        cursor.write_text("0")
+        log = self.root / "lead-decisions.jsonl"
+        env = {"ORCA_PANE_KEY": "hourly-pane", "ORCA_WORKTREE_ID": "repo1::/w/triage",
+               "TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor)}
+        with (patch.dict(os.environ, env),
+              patch.object(hourly_state, "DEFAULT_READS", reads),
+              patch.object(stopcheck.lead_decisions, "DEFAULT_LOG", log)):
+            # (a) Full report passes customer_reply_reason while unread ask blocks; follow-up after ask passes without keys.
+            transcript_a = self.root / "a.jsonl"
+            write_jsonl(transcript_a, [user("/orca-session-triage hourly"), assistant(text("DEMO-1 と DEMO-2"))])
+            blocked = stopcheck.decide({"session_id": "sa", "cwd": "/w/triage", "transcript_path": str(transcript_a)},
+                                       self.root, orca=orca)
+            self.assertEqual(blocked["decision"], "block")
+            self.assertIn("unread ask", blocked["reason"])
+            self.assertNotIn("DEMO-1", blocked["reason"])
+            cursor.write_text(str(inbox.stat().st_size))
+            write_jsonl(transcript_a, [user("/orca-session-triage hourly"), assistant(text("DEMO-1 と DEMO-2")),
+                                       assistant(text("ask を処理しました。"))])
+            self.assertIsNone(stopcheck.decide({"session_id": "sa", "cwd": "/w/triage",
+                                                "transcript_path": str(transcript_a), "stop_hook_active": True},
+                                               self.root, orca=orca))
+            # (b) Hourly turn passes, then a later prompt turn in the same session ends without keys.
+            transcript_b = self.root / "b.jsonl"
+            write_jsonl(transcript_b, [user("/orca-session-triage hourly"), assistant(text("DEMO-1 と DEMO-2"))])
+            self.assertIsNone(stopcheck.decide({"session_id": "sb", "cwd": "/w/triage", "transcript_path": str(transcript_b)},
+                                               self.root, orca=orca))
+            write_jsonl(transcript_b, [user("/orca-session-triage hourly"), assistant(text("DEMO-1 と DEMO-2")),
+                                       user("古い作業場を整理して"), assistant(text("整理しました。"))])
+            self.assertIsNone(stopcheck.decide({"session_id": "sb", "cwd": "/w/triage", "transcript_path": str(transcript_b)},
+                                               self.root, orca=orca))
+            # (c) Interrupted before reporting and resumed with continue still requires every key.
+            transcript_c = self.root / "c.jsonl"
+            write_jsonl(transcript_c, [user("/orca-session-triage hourly"), assistant(text("中断しました")),
+                                       user("continue"), assistant(text("再開しました。"))])
+            resumed = stopcheck.decide({"session_id": "sc", "cwd": "/w/triage", "transcript_path": str(transcript_c)},
+                                       self.root, orca=orca)
+            self.assertEqual(resumed["decision"], "block")
+            self.assertIn("DEMO-1", resumed["reason"])
+            # Keys mentioned only in another section (e.g. GitHub) do not pass or record customer-reply-passed.
+            for label, other_section in (
+                ("markdown", "## GitHub\n- DEMO-1・DEMO-2 の PR を確認\n\n## 顧客への未返信\nなし"),
+                ("same-level", "## 顧客への未返信\nなし\n\n## GitHub\n- DEMO-1・DEMO-2"),
+                ("bold", "**顧客への未返信**\nなし\n\n**GitHub**\n- DEMO-1・DEMO-2"),
+            ):
+                with self.subTest(section=label):
+                    blocked_other = stopcheck.decide({"session_id": f"sd-{label}", "cwd": "/w/triage",
+                                                      "last_assistant_message": other_section}, self.root, orca=orca)
+                    self.assertEqual(blocked_other["decision"], "block")
+                    self.assertIn("DEMO-1", blocked_other["reason"])
+                    self.assertFalse((self.root / f"sd-{label}" / "customer-reply-passed").exists())
+            same_level = stopcheck.decide({"session_id": "sd-range", "cwd": "/w/triage", "last_assistant_message":
+                                           "## 顧客への未返信\nなし\n\n## GitHub\n- DEMO-1・DEMO-2"}, self.root, orca=orca)
+            self.assertIn("照合した範囲: 「## 顧客への未返信」から 3 行（「## GitHub」の行で終了）", same_level["reason"])
+            # Mixed Markdown title + bold customer-reply section and bold category subheadings pass.
+            for label, report_ok in (
+                ("mixed", "# 定時報告\n\n**顧客への未返信**\n- DEMO-1・DEMO-2\n\n**GitHub**\n- 異常なし"),
+                ("bold-sub", "**顧客への未返信**\n\n**返信**\n- DEMO-1\n\n**担当確認**\n- DEMO-2\n\n**GitHub**\n- 異常なし"),
+                ("bold-groups", "## 顧客への未返信\n- DEMO-1\n\n**回答案が要るもの**\n- DEMO-2\n\n## GitHub\n- 異常なし"),
+                ("lettered-groups", "## 顧客への未返信\n**すでに除外の決定があるもの**\n- DEMO-1\n"
+                                    "**C. 追跡から外れているもの**\n- DEMO-2"),
+                ("no-section", "## 14:40 定時の最終報告\n- DEMO-1\n- DEMO-2"),
+            ):
+                with self.subTest(section=label):
+                    self.assertIsNone(stopcheck.decide({"session_id": f"sf-{label}", "cwd": "/w/triage",
+                                                        "last_assistant_message": report_ok}, self.root, orca=orca))
+            # Failing cursor_owner lookup must not skip verifying saved candidates.
+            with patch.object(stopcheck.hourly_runtime, "cursor_owner",
+                              side_effect=subprocess.TimeoutExpired(["orca"], 15)):
+                reason = stopcheck.customer_reply_reason({"session_id": "se", "cwd": "/w/triage",
+                                                          "last_assistant_message": "報告のみ"}, orca, self.root / "se")
+            self.assertIn("DEMO-1", reason or "")
+
+    def test_customer_reply_reason_skips_and_notifies_when_later_run_owns_cursor(self) -> None:
+        earlier = datetime.fromisoformat("2026-12-06T02:00:00+00:00")
+        later = datetime.fromisoformat("2026-12-06T03:00:00+00:00")
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
+            {"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "new-pane",
+             "workspaceId": "repo1::/w/triage", "scheduledFor": int(later.timestamp() * 1000),
+             "startedAt": int(later.timestamp() * 1000)},
+            {"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": "old-pane",
+             "workspaceId": "repo1::/w/triage", "scheduledFor": int(earlier.timestamp() * 1000),
+             "startedAt": int(earlier.timestamp() * 1000)}]})
+        reads = self.root / "reads"
+        folder = reads / "20261206T021000Z-old"
+        folder.mkdir(parents=True)
+        (folder / "customer-reply-candidates.json").write_text(json.dumps({"pane": "old-pane", "keys": ["DEMO-1"]}))
+        notices: list[str] = []
+        hook = {"session_id": "s-old", "cwd": "/w/triage", "last_assistant_message": "古い回のため終了します。"}
+        with (patch.dict(os.environ, {"ORCA_PANE_KEY": "old-pane", "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
+              patch.object(hourly_state, "DEFAULT_READS", reads)):
+            self.assertIsNone(stopcheck.customer_reply_reason(hook, orca, self.root / "s-old", notices))
+            self.assertTrue(any("注意: この回の後に" in line for line in notices))
+            result = stopcheck.decide(hook, self.root, orca=orca)
+            self.assertIsNotNone(result)
+            self.assertNotIn("decision", result)
+            self.assertIn("注意: この回の後に", result["systemMessage"])
 
     def test_hourly_question_hook_rejects_questions_without_kana_or_kanji(self) -> None:
         orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
@@ -14509,6 +15892,37 @@ class StopCheckTests(unittest.TestCase):
         # The record went with the earlier call: an answer to another question in the same session names nothing.
         self.assertIsNone(decided(later, "toolu_b"))
 
+    def test_lead_board_only_blocks_questions_in_the_lead_workspace(self) -> None:
+        lead = Path.home() / "orca/workspaces/orca/triage-lead"
+        hook = {"tool_name": "AskUserQuestion", "cwd": str(lead / "src")}
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "", "ORCA_WORKTREE_PATH": ""}):
+            result = stopcheck.question_decision(hook, "unused", self.root)["hookSpecificOutput"]
+            self.assertEqual(result["permissionDecision"], "deny")
+            self.assertIn("triage-notify --kind ask --waits-on 三浦さん --questions", result["permissionDecisionReason"])
+            self.assertIsNone(stopcheck.question_decision(dict(hook, tool_name="Bash"), "unused", self.root))
+            self.assertIsNone(stopcheck.question_decision(dict(hook, cwd="/w/triage-lead"), "unused", self.root))
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": f"repo::{lead}"}):
+            self.assertIsNotNone(stopcheck.question_decision(dict(hook, cwd="/tmp"), "unused", self.root))
+
+    def test_lead_board_follows_reassignment_and_worktree_path(self) -> None:
+        root = Path.home() / "orca/workspaces/orca"
+        appointed = self.root / "new-lead"
+        alternate = self.root / "other.json"
+        alternate.write_text(json.dumps({"lead": {"worktree": str(appointed)}}))
+        hook = {"tool_name": "AskUserQuestion", "cwd": "/tmp"}
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "", "ORCA_WORKTREE_PATH": str(appointed),
+                                    "TRIAGE_HOURLY_STATE": str(alternate)}):
+            self.assertIsNotNone(stopcheck.question_decision(hook, "unused", self.root))
+            os.environ["ORCA_WORKTREE_PATH"] = str(root / "triage-lead")
+            self.assertIsNone(stopcheck.question_decision(hook, "unused", self.root))
+
+        with patch.dict(os.environ, {"ORCA_WORKTREE_ID": "", "ORCA_WORKTREE_PATH": str(appointed),
+                                    "TRIAGE_STATE_DIR": str(self.dir), "TRIAGE_HOURLY_STATE": ""}):
+            Path(stopcheck.HOURLY_STATE).write_text(alternate.read_text())
+            self.assertIsNotNone(stopcheck.question_decision(hook, "unused", self.dir))
+            os.environ["ORCA_WORKTREE_PATH"] = str(root / "triage-lead")
+            self.assertIsNone(stopcheck.question_decision(hook, "unused", self.dir))
+
     def test_hourly_question_hook_requires_a_handoff_from_this_run(self) -> None:
         orca = self.fake_orca([triage_automation("a1", "/w/triage")], {"a1": [
             {"status": "completed", "trigger": "scheduled", "terminalPaneKey": "older",
@@ -14520,7 +15934,7 @@ class StopCheckTests(unittest.TestCase):
                     "options": [{"label": "残す", "description": "今のままにします"}]}]}}
         state = self.root / "state"
         state.mkdir()
-        with patch.dict(os.environ, {"ORCA_PANE_KEY": "current"}):
+        with patch.dict(os.environ, {"ORCA_PANE_KEY": "current", "TRIAGE_HOURLY_STATE": str(state / "hourly-state.json")}):
             # With no lead appointed, the run asks the user itself.
             self.assertIsNone(stopcheck.question_decision(hook, orca, state, self.root))
             (state / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/lead"}}))
@@ -14548,7 +15962,7 @@ class StopCheckTests(unittest.TestCase):
                     "options": [{"label": "保存", "description": "ファイルを保存します"}]}]}}
         (config / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/lead"}}))
         with patch.dict(os.environ, {"ORCA_PANE_KEY": "current", "CLAUDE_CONFIG_DIR": str(config),
-                                     "CLAUDE_PID": "123"}):
+                                     "CLAUDE_PID": "123", "TRIAGE_HOURLY_STATE": str(config / "hourly-state.json")}):
             for stamp in ("2026-10-26T08:59:59+00:00", "2026-10-26T09:00:00+00:00"):
                 with self.subTest(stamp=stamp):
                     sent = datetime.fromisoformat(stamp)
@@ -14630,7 +16044,7 @@ class StopCheckTests(unittest.TestCase):
         ask = {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane",
                "ts": "2026-11-25T03:00:00+00:00", "questions": [question]}
         replacement = {**ask, "id": new_id, "ts": "2026-11-25T03:01:00+00:00", "withdraws": [ask_id]}
-        (self.root / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/triage"}}))
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {})
         hook = {"tool_name": "AskUserQuestion", "cwd": "/w/triage", "session_id": "test",
                 "tool_use_id": "toolu_1", "tool_input": {"questions": [{
                     **question, "question": f"ask {ask_id}:1 配備しますか？"}]}}
@@ -14640,7 +16054,7 @@ class StopCheckTests(unittest.TestCase):
               patch.object(stopcheck.lane_input, "inferred_answers", return_value={}),
               patch.object(stopcheck.lane_input, "direct_prompts", return_value={}),
               patch.object(stopcheck.inbox_read, "later_runs", return_value=[])):
-            result = stopcheck.question_decision(hook, "unused-orca", self.root)
+            result = stopcheck.question_decision(hook, orca, self.root)
         assert result is not None
         reason = result["hookSpecificOutput"]["permissionDecisionReason"]
         for fragment in (ask_id + ":1", "app/lane", "取り下げ", "新しい ask", new_id):
@@ -14652,7 +16066,7 @@ class StopCheckTests(unittest.TestCase):
             {"label": "配備", "description": "配備する"}, {"label": "保留", "description": "保留する"}]}
         ask = {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane",
                "ts": "2026-11-25T03:00:00+00:00", "questions": [question]}
-        (self.root / "hourly-state.json").write_text(json.dumps({"lead": {"worktree": "/w/triage"}}))
+        orca = self.fake_orca([triage_automation("a1", "/w/triage")], {})
         hook = {"tool_name": "AskUserQuestion", "cwd": "/w/triage", "session_id": "test", "tool_use_id": "toolu_2",
                 "tool_input": {"questions": [{"header": "返信", "question": f"ask {ask_id[:8]} はどう返しますか？",
                                               "options": [{"label": "今すぐ", "description": "すぐ出す"},
@@ -14665,7 +16079,7 @@ class StopCheckTests(unittest.TestCase):
               patch.object(stopcheck.lane_input, "direct_prompts",
                            side_effect=lambda asks, orca: {key: typed[key] for key in asks if key in typed}),
               patch.object(stopcheck.inbox_read, "later_runs", return_value=[])):
-            result = stopcheck.question_decision(hook, "unused-orca", self.root)
+            result = stopcheck.question_decision(hook, orca, self.root)
         assert result is not None
         reason = result["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("来週にしてください", reason)

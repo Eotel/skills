@@ -96,12 +96,20 @@ class CloseTabsTests(unittest.TestCase):
             ({"source": "screen", "tail": ["› Ask Codex to do anything", "  GPT-6.1-Sol xhigh · ~/orca/workspaces/app/fix"]}, True),
             ({"source": "screen", "tail": ["› Ask Codex to do anything", "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix",
                                           "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, True),
+            ({"source": "screen", "tail": ["› Ask Codex to do anything",
+                                          "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix-contract-",
+                                          "1201 · 91% context left",
+                                          "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, True),
             ({"source": "screen", "tail": ["›", "  typed on the next line",
                                           "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix",
                                           "  ← for agents · ? for shortcuts     ⚠ 2 warnings · f2 to view"]}, False),
+            ({"source": "screen", "tail": ["› Ask Codex to do anything", "  unsent second line",
+                                          "  GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix"]}, False),
         ]
         for screen, expected in frames:
             with (self.subTest(screen=screen), patch.object(tabs, "agent_changes", return_value=[]),
+                  patch.object(close_tabs.hourly_runtime, "orca_result",
+                               return_value={"runs": [], "nextCursor": None, "run": None}),
                   patch.object(tabs, "close") as closed, patch.object(close_tabs.scan_sessions, "read_screens",
                                                                    return_value={(None, "term_agent"): screen})):
                 result, _ = close_tabs.close_one([row], "term_agent", tabs, self.projects, self.inbox,
@@ -121,6 +129,189 @@ class CloseTabsTests(unittest.TestCase):
         self.assertEqual(tabs.closed, [])
         self.assertIn("term_agent: KEPT -> 走査の後に動いた（", out)
         self.assertIn((SCANNED_AT + timedelta(minutes=11, seconds=58)).astimezone().strftime("%H:%M:%S"), out)
+
+    def test_disconnected_terminal_without_a_process_closes_without_a_frame(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0].update(agent="codex", disconnected=True)
+        tabs = close_tabs.OrcaTabs("unused")
+        metadata = {"handle": "term_agent", "connected": False, "writable": False,
+                    "orphaned": False, "ptyId": None, "incarnationId": None, "verdict": "exited"}
+        with (patch.object(tabs, "agent_changes", return_value=[]),
+              patch.object(tabs, "run", return_value={"terminals": [metadata], "truncated": False}) as inventory,
+              patch.object(close_tabs.hourly_runtime, "orca_result",
+                           return_value={"runs": [], "nextCursor": None, "run": None}),
+              patch.object(tabs, "close") as closed,
+              patch.object(close_tabs.scan_sessions, "read_screens", return_value={}) as frames):
+            ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                               close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertTrue(ok, message)
+        inventory.assert_called_once_with(None, "terminal", "list", "--worktree", f"path:{self.worktree}",
+                                          "--limit", "10000")
+        frames.assert_not_called()
+        closed.assert_called_once_with(None, "term_agent")
+
+    def test_current_working_agent_stays_even_if_it_started_before_the_scan(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0]["pane"] = "tab:leaf"
+        tabs = FakeTabs({(None, str(self.worktree)): [
+            close_tabs.AgentChange("tab:leaf", SCANNED_AT - timedelta(minutes=1), "working"),
+        ]})
+        ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                           close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok, message)
+        self.assertEqual(tabs.closed, [])
+
+    def test_disconnected_pane_with_unverifiable_pty_stays_open(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0]["disconnected"] = True
+        tabs = close_tabs.OrcaTabs("unused")
+        metadata = {"handle": "term_agent", "connected": False, "writable": False,
+                    "orphaned": False, "ptyId": None, "incarnationId": None}
+        for facts, truncated in [({}, False), ({"verdict": "unverifiable"}, False),
+                                 ({"verdict": "live", "connected": True}, False),
+                                 ({"verdict": "exited", "handle": "different"}, False),
+                                 ({"verdict": "exited"}, True)]:
+            with (self.subTest(facts=facts, truncated=truncated), patch.object(tabs, "agent_changes", return_value=[]),
+                  patch.object(tabs, "run", return_value={"terminals": [{**metadata, **facts}], "truncated": truncated}),
+                  patch.object(tabs, "close") as closed,
+                  patch.object(close_tabs.scan_sessions, "read_screens") as frames):
+                ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                                   close_tabs.Caller(None, None, None), self.dir / "state.json")
+                self.assertFalse(ok, message)
+                closed.assert_not_called()
+                frames.assert_not_called()
+
+    def test_a_service_coordinator_is_left_to_its_run(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0].update(agent=None, title="Harness service coordinator: fixture")
+        tabs = FakeTabs()
+        ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                           close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok, message)
+        self.assertEqual(tabs.closed, [])
+
+    def test_coordinator_stays_open_after_the_shell_changes_its_title(self) -> None:
+        scan = close_tabs.scan_sessions
+        tabs = close_tabs.OrcaTabs("fixture-orca")
+        for environment in (None, "macbook-pro-16"):
+            with self.subTest(environment=environment):
+                terms = [{"handle": handle, "title": "zsh", "worktreeId": "web", "connected": True, "lastOutputAt": 1000,
+                          "preview": "$", "_environment": environment} for handle in ("term_agent", "term_shell")]
+                worktrees = [{"path": str(self.worktree), "worktreeId": "web", "isMainWorktree": True, "agents": [],
+                              "_environment": environment}]
+                saved = scan.build_inventory(worktrees, terms, self.dir, {}, "要判断", now=4000)
+                saved[0]["scanned_at"] = SCANNED_AT.isoformat()
+                self.assertIn("term_agent", saved[0]["closable"])
+
+                def run_list(orca: str, *args: str, timeout: float, env: dict[str, str] | None = None) -> dict:
+                    self.assertEqual(orca, tabs.orca)
+                    where = ("--environment", environment) if environment else ()
+                    if args == ("orchestration", "run-current", "--from", "term_shell", "--full", *where):
+                        self.assertIsNotNone(env)
+                        self.assertNotIn("ORCA_TERMINAL_HANDLE", env or {})
+                        self.assertNotIn("ORCA_PANE_KEY", env or {})
+                        return {"run": None}
+                    common = ("orchestration", "run-list", "--limit", "100", *where, "--full")
+                    if args == common:
+                        return {"runs": [{"id": "unbound", "coordinator_handle": None}], "nextCursor": "next"}
+                    self.assertEqual(args, (*common, "--cursor", "next"))
+                    return {"runs": [{"id": "run_new", "coordinator_handle": "term_agent"}], "nextCursor": None}
+
+                with (patch.object(scan.hourly_runtime, "orca_result", side_effect=run_list) as pages,
+                      patch.object(tabs, "agent_changes", return_value=[]),
+                      patch.object(tabs, "close") as closed, patch.object(scan, "read_screens") as frames):
+                    ok, message = close_tabs.close_one(saved, "term_agent", tabs, self.projects, self.inbox,
+                                                      close_tabs.Caller(None, None, None), self.dir / "state.json")
+                    self.assertFalse(ok, message)
+                    self.assertIn("コーディネーター", message)
+                    self.assertEqual(pages.call_count, 2)
+                    closed.assert_not_called()
+                    frames.assert_not_called()
+                    frames.return_value = {(environment, "term_shell"): {"source": "screen", "tail": ["$"]}}
+                    ok, message = close_tabs.close_one(saved, "term_shell", tabs, self.projects, self.inbox,
+                                                       close_tabs.Caller(None, None, None), self.dir / "state.json")
+                    self.assertTrue(ok, message)
+                    closed.assert_called_once_with(environment, "term_shell")
+                    self.assertEqual(pages.call_count, 3)
+
+    def test_run_lookup_records_the_cli_error_and_keeps_the_shell(self) -> None:
+        row = json.loads(self.scan.read_text())[0]
+        row["terminals"][0]["agent"] = None
+        tabs = close_tabs.OrcaTabs("fixture-orca")
+        error = close_tabs.subprocess.CalledProcessError(1, "orca", stderr="consumer_fenced")
+        incomplete = {"runs": [], "nextCursor": "next"}
+        recovered = {"runs": [], "nextCursor": None}
+        caller = close_tabs.Caller(None, None, None)
+        with (patch.object(close_tabs.hourly_runtime, "orca_result",
+                           side_effect=[incomplete, error, recovered,
+                                        {"run": {"id": "run_new", "coordinator_handle": "term_previous"}}]),
+              patch.object(close_tabs.scan_sessions, "read_screens",
+                           return_value={(None, "term_agent"): {"source": "screen", "tail": ["$"]}}),
+              patch.object(tabs, "agent_changes", return_value=[]), patch.object(tabs, "close") as closed):
+            ok, message = close_tabs.close_one([row], "term_agent", tabs, self.projects, self.inbox,
+                                               caller, self.dir / "state.json")
+            self.assertFalse(ok, message)
+            self.assertIn("consumer_fenced", message)
+            fresh = close_tabs.OrcaTabs("fixture-orca")
+            with patch.object(fresh, "agent_changes", return_value=[]), patch.object(fresh, "close") as next_close:
+                ok, message = close_tabs.close_one([row], "term_agent", fresh, self.projects, self.inbox,
+                                                   caller, self.dir / "state.json")
+                self.assertFalse(ok, message)
+                self.assertIn("コーディネーター", message)
+                next_close.assert_not_called()
+            closed.assert_not_called()
+
+    def test_hold_registered_during_final_run_lookup_keeps_the_tab(self) -> None:
+        row = json.loads(self.scan.read_text())[0]
+        row["terminals"][0]["agent"] = None
+        tabs = close_tabs.OrcaTabs("fixture-orca")
+        holds = {}
+
+        def lookup(orca: str, command: str, action: str, *args: str, **options: object) -> dict:
+            if action == "run-list":
+                return {"runs": [], "nextCursor": None}
+            self.assertEqual(action, "run-current")
+            holds[(None, "term_agent")] = {}
+            return {"run": None}
+
+        with (patch.object(close_tabs.hourly_runtime, "orca_result", side_effect=lookup),
+              patch.object(close_tabs.scan_sessions, "active_holds", return_value=holds),
+              patch.object(close_tabs.scan_sessions, "read_screens",
+                           return_value={(None, "term_agent"): {"source": "screen", "tail": ["$"]}}),
+              patch.object(tabs, "agent_changes", return_value=[]), patch.object(tabs, "close") as closed):
+            ok, message = close_tabs.close_one([row], "term_agent", tabs, self.projects, self.inbox,
+                                               close_tabs.Caller(None, None, None), self.dir / "state.json")
+        self.assertFalse(ok, message)
+        self.assertIn("保留中のタブ", message)
+        closed.assert_not_called()
+
+    def test_structured_session_uses_live_inventory_and_keeps_unmatched_coordinators(self) -> None:
+        scan = close_tabs.scan_sessions
+        page = {"runs": [{"id": "run_1", "coordinator_handle": "term_previous"}], "nextCursor": None}
+        terminal = {"handle": "term_shell", "connected": True}
+        inventory = {"terminals": [terminal, {"handle": "term_previous", "connected": True}], "truncated": False}
+        incomplete = {"terminals": [terminal], "truncated": False}
+        disconnected = {"terminals": [{**terminal, "connected": False, "verdict": "exited", "writable": False}],
+                        "truncated": False}
+        with (patch.dict(os.environ, {"ORCA_AGENT_SESSION_ID": "fixture-session"}),
+              patch.object(scan.hourly_runtime, "orca_result", side_effect=[
+                  page, inventory, page, incomplete, {"runs": [], "nextCursor": None}, disconnected]) as orca):
+            self.assertIsNone(scan.coordinator_close_blocker("fixture-orca", "paired", "term_shell"))
+            self.assertIn(scan.RUN_LOOKUP_FAILED,
+                          scan.coordinator_close_blocker("fixture-orca", "paired", "term_shell") or "")
+            self.assertIsNone(scan.coordinator_close_blocker("fixture-orca", "paired", "term_shell"))
+        self.assertEqual([call.args[1:3] for call in orca.call_args_list],
+                         [("orchestration", "run-list"), ("terminal", "list")] * 3)
+        self.assertTrue(all("--environment" in call.args and "paired" in call.args for call in orca.call_args_list))
+
+    def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:
+        scan = close_tabs.scan_sessions
+        prompt = "› Ask Codex to do anything"
+        lines = [*prompt, *"GPT-6.2-Sol xhigh · ~/orca/workspaces/app/fix"]
+        frame = {"source": "screen", "tail": lines, "tailRows": [
+            {"wrapped": index not in (0, len(prompt)), "trailingSpaces": 0} for index in range(len(lines))]}
+        self.assertTrue(scan.composer_empty(frame, "codex"))
+        self.assertTrue(scan.has_draft({**frame, "draft": "send later"}))
 
     def test_a_transcript_rewritten_after_the_scan_with_no_new_entry_closes(self) -> None:
         # Claude Code appends untimed bookkeeping (bridge-session, cost-state) to an idle session's transcript.
@@ -304,6 +495,10 @@ if sys.argv[1:3] == ["terminal", "close"]:
     print(json.dumps({{"ok": True, "result": {{}}}}))
 elif sys.argv[1:3] == ["terminal", "read"]:
     print(json.dumps({{"ok": True, "result": {{"source": "screen", "tail": ["────", "❯", "────"]}}}}))
+elif sys.argv[1:3] == ["orchestration", "run-list"]:
+    print(json.dumps({{"ok": True, "result": {{"runs": [], "nextCursor": None}}}}))
+elif sys.argv[1:3] == ["orchestration", "run-current"]:
+    print(json.dumps({{"ok": True, "result": {{"run": None}}}}))
 else:
     other = int(time.time() * 1000) if state.exists() else {before}
     print(json.dumps({{"ok": True, "result": {{"worktrees": [

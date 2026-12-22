@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import socket
 import subprocess
 import sys
@@ -46,6 +47,7 @@ import unicodedata
 import answer_evidence
 from commitment_store import read_document
 import ask_state
+import customer_reply_queue
 import handoff
 import hourly_state
 import inbox_read
@@ -61,6 +63,7 @@ HOURLY_STATE = hourly_state.DEFAULT_STATE
 TRIAGE_PROMPT = "/orca-session-triage"
 # Kept in the session's state directory: how far the transcript was read and which artifacts are still watched.
 WATCH_STATE = "artifact-watches.json"
+CUSTOMER_REPLY_PASSED = "customer-reply-passed"
 # `liveSubscription` of an Artifact publish result that leaves a live watch running.
 LIVE_SUBSCRIPTIONS = ("arming", "connected")
 # Claude Code's notice that a watch ended on its own (connection lost, artifact not found).
@@ -76,6 +79,9 @@ def read_json(path: Path) -> object:
 
 
 VERDICT_CLASSES = ("waiting", "blocked", "in_progress", "done_unmerged", "finished")
+KEY_SUFFIX = re.compile(
+    r"([・、〜～~]|[ \t　]+/[ \t　]+|[ \t　]*／[ \t　]*)([0-9]{1,10})(?:[〜～~]([0-9]{1,10}))?"
+    r"(?=[ \t　]*(?:$|[\r\nをはがとのにもでへ→⇒※_・、。！？!?\x60*|()（）「」【】\[\]<>]|[:：/／.,](?![0-9])|／[ \t　]*[0-9]))")
 BACKLOG_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-\d+(?![\w-])", re.ASCII)
 
 
@@ -100,9 +106,16 @@ def question_decision(hook_input: dict[str, Any], orca: str, state_dir: Path,
     if hook_input.get("tool_name") != "AskUserQuestion" or not hook_input.get("cwd"):
         return None
     workspace = hook_input["cwd"]
-    document = read_json(state_dir / "hourly-state.json")
+    document = read_json(Path(os.environ.get("TRIAGE_HOURLY_STATE") or HOURLY_STATE).expanduser())
     state = document if isinstance(document, dict) else {}
     lead = hourly_state.appointed_lead(state)
+    root = (os.environ.get("ORCA_WORKTREE_ID", "").partition("::")[2]
+            or os.environ.get("ORCA_WORKTREE_PATH") or workspace)
+    target = (lead or Path.home() / "orca/workspaces/orca/triage-lead").resolve()
+    if Path(root).resolve().is_relative_to(target):
+        return deny(["指揮の質問はボードで受け付けます。担当の通常の ask はそのまま回答を待ちます。複数選択は単一選択の質問に分けてください。Backlog の正式な投稿承認は定時タブで承認と補足を同時に確認してください。"
+                     "新しい質問は例の内容を差し替え、推奨案を先頭にして登録してください。\n"
+                     """triage-notify --kind ask --waits-on 三浦さん --questions '[{"context":"機能と影響を説明します。","header":"確認","question":"どちらにしますか？","options":[{"label":"案A","description":"案Aの効果"},{"label":"案B","description":"案Bの効果"}],"recommended":"案A","multiSelect":false}]'"""])
     bindings: dict[int, list[str]] = {}
     if lead and ask_state.same_workspace(str(lead), workspace):
         entries = hourly_state.inbox_entries()
@@ -707,13 +720,27 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
             changes.append(f"ask {', '.join(wanted)}。{hourly_runtime.later_run_note(run)}")
     if changes:
         return deny(list(dict.fromkeys(changes)))
-    live_inbox = inbox_read.paths()[0] if any(inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))
-                                             for key in wanted) else None
+    reviews = [key for key in wanted if inbox_read.backlog_confirmation(originals.get(key.partition(":")[0], {}))]
+    questions = (hook_input.get("tool_input") or {}).get("questions") or []
+    reviews_only = reviews == wanted and all(bindings.get(index) for index in range(len(questions)))
+    live_inbox = inbox_read.paths()[0] if reviews else None
     paired = any(inbox_read.backlog_confirmation_pair(originals.get(key.partition(":")[0], {})) for key in wanted)
     try:
+        if reviews:
+            claims = inbox_read.read_claims(inbox_read.claims_path())
+            for ask_id in dict.fromkeys(key.partition(":")[0] for key in reviews):
+                parts = [key for key in reviews if key.partition(":")[0] == ask_id]
+                starts = [at for key in parts for claim in inbox_read.overlapping_claims(claims, key, open_keys)
+                          if (at := scan_sessions.parse_time(claim.at)) is not None]
+                since = min(starts).isoformat() if starts else None
+                permissions = inbox_read.claim_permissions(parts, entries, cwd, since, orca=orca, open_keys=open_keys,
+                                                            mixed_call=not reviews_only)
+                if blocked := list(dict.fromkeys(item.reason for item in permissions.values() if not item.allowed)):
+                    return deny(blocked)
         taken = inbox_read.record_claims(inbox_read.claims_path(), wanted, cwd, open_keys, live_inbox=live_inbox,
                                          session=hook_input["session_id"] if paired else None,
-                                         call=hook_input["tool_use_id"] if paired else None)
+                                         call=hook_input["tool_use_id"] if paired else None,
+                                         pane=inbox_read.claimant_pane())
     except ValueError as error:
         return deny([str(error)])
     if taken:
@@ -951,10 +978,12 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
     """
     if not hook_input.get("session_id"):
         return None
+    session = Path(state_dir) / hook_input["session_id"]
     notices: list[str] = []
     pending = [reason for reason in (unread_ask_reason(hook_input.get("cwd"), orca, notices),
                                     hourly_shells.stop_reason(orca, hook_input["session_id"]),
-                                    customer_reply_reason(hook_input, orca)) if reason]
+                                    customer_reply_reason(hook_input, orca, session, notices),
+                                    undelivered_answer_reason(hook_input, notices)) if reason]
     message = {"systemMessage": "\n".join(notices)} if notices else {}
     if hook_input.get("stop_hook_active"):
         try:
@@ -964,7 +993,6 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
         except Exception:
             pass
         return {"decision": "block", "reason": "\n".join(pending), **message} if pending else message or None
-    session = Path(state_dir) / hook_input["session_id"]
     # Review and live-watch notices block once; pending checks also run on repeated stops.
     reasons = [*pending, watched(session, hook_input.get("transcript_path"))]
     queue = read_json(session / "review-queue.json")
@@ -974,7 +1002,50 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
     return {"decision": "block", "reason": " ".join(reasons), **message} if reasons else message or None
 
 
-def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
+def reported_keys(report: str, expected: list[str]) -> set[str]:
+    found = set(BACKLOG_KEY.findall(report))
+    for match in BACKLOG_KEY.finditer(report):
+        prefix, _, number = match.group().rpartition("-")
+        offset = match.end()
+        while part := KEY_SUFFIX.match(report, offset):
+            offset = part.end()
+            if part[1] not in "〜～~":
+                number = part[2]
+                found.add(f"{prefix}-{number}")
+            if part[1] in "〜～~" or part[3]:
+                end = part[3] or part[2]
+                found.update(key for key in expected if key.startswith(prefix + "-")
+                             and int(number) <= int(key.split("-")[-1]) <= int(end))
+                number = end
+    return found
+
+
+HEADING_LINE = customer_reply_queue.HEADING_LINE
+BOLD_HEADING_LINE = customer_reply_queue.BOLD_HEADING_LINE
+CUSTOMER_REPLY_SUBHEADING = customer_reply_queue.CUSTOMER_REPLY_SUBHEADING
+section_heading = customer_reply_queue.section_heading
+customer_reply_section = customer_reply_queue.customer_reply_section
+
+
+def passed_customer_reply_reads(session: Path | None) -> set[str]:
+    if session is None:
+        return set()
+    with suppress(OSError):
+        return {line.strip() for line in (session / CUSTOMER_REPLY_PASSED).read_text(encoding="utf-8").splitlines()
+                if line.strip()}
+    return set()
+
+
+def record_customer_reply_passed(session: Path | None, read_name: str, passed: set[str]) -> None:
+    if session is None or read_name in passed:
+        return
+    with suppress(OSError):
+        session.mkdir(parents=True, exist_ok=True)
+        retro.atomic_text(session / CUSTOMER_REPLY_PASSED, "\n".join(sorted(passed | {read_name})) + "\n")
+
+
+def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = None,
+                          notices: list[str] | None = None) -> str | None:
     pane = os.environ.get("ORCA_PANE_KEY")
     if not pane:
         return None
@@ -991,18 +1062,32 @@ def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
         break
     else:
         return None
-    if not keys:
+    if not keys and not customer_reply_queue.queue_items_from_document(data) and data.get("backlog_ok") is not False:
+        return None
+    read_name = path.parent.name
+    state_token = customer_reply_queue.passed_state_token(read_name, data)
+    passed = passed_customer_reply_reads(session)
+    if state_token in passed:
         return None
     try:
         run = hourly_runtime.own_run(orca) or {}
         started_ms = run.get("startedAt") or run.get("scheduledFor")
         if not isinstance(started_ms, (int, float)):
             return None
-        read_started = datetime.strptime(path.parent.name.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        read_started = datetime.strptime(read_name.split("-", 1)[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
         if read_started.timestamp() + 1 < started_ms / 1000:
             return None
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return None
+    try:
+        mine, owner = hourly_runtime.cursor_owner(orca)
+        if not mine and owner and owner in hourly_runtime.later_runs(orca):
+            note = hourly_runtime.later_run_note(owner)
+            if notices is not None and note not in notices:
+                notices.append(note)
+            return None
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        pass
     report = hook_input.get("last_assistant_message")
     if not isinstance(report, str):
         report = ""
@@ -1017,21 +1102,272 @@ def customer_reply_reason(hook_input: dict, orca: str) -> str | None:
                                            and block.get("type") == "text" and isinstance(block.get("text"), str))
                         if report.strip():
                             break
-    missing = set(keys) - set(BACKLOG_KEY.findall(report))
-    if not missing:
-        return None
+    required = set(keys)
+    section, scope = customer_reply_section(report)
+    reported = reported_keys(section, keys)
+    missing = required - reported
     try:
         decisions = lead_decisions.latest(lead_decisions.records(lead_decisions.DEFAULT_LOG.expanduser()))
     except (OSError, ValueError):
         decisions = {}
-    for key in sorted(missing):
-        decision = decisions.get(f"customer-reply-exclude:backlog:{key}")
-        if (decision and re.match(r"^除外[:：]\s*\S", decision.answer.strip())
-                and (at := scan_sessions.parse_time(decision.decided_at)) and at.timestamp() >= started_ms / 1000):
-            missing.remove(key)
+    run_started = datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
+    if data.get("run_started_source") != "orca":
+        customer_reply_queue.sync_run_started(path, run_started)
+    queue_evaluation = customer_reply_queue.evaluate_document(
+        data, decisions=decisions, run_started=run_started, report_text=report,
+    )
     if missing:
-        return "最終報告の「顧客への未返信」に課題キーがありません。報告に追記してください。 " + "、".join(sorted(missing))
+        for key in sorted(required):
+            decision = decisions.get(f"customer-reply-exclude:backlog:{key}")
+            if (decision and re.match(r"^除外[:：]\s*\S", decision.answer.strip())
+                    and (at := scan_sessions.parse_time(decision.decided_at)) and at.timestamp() >= started_ms / 1000):
+                required.remove(key)
+        missing = required - reported
+    reasons: list[str] = []
+    if not queue_evaluation.is_done:
+        reasons.append(customer_reply_queue.format_pending_message(queue_evaluation, path))
+    if missing:
+        reasons.append("最終報告を1つの発言として書き直してください。"
+                       f"「顧客への未返信」に必要な全{len(required)}件: {'、'.join(sorted(required))}。"
+                       f"今回の不足: {'、'.join(sorted(missing))}。照合した範囲: {scope}。")
+    if reasons:
+        return "\n".join(reasons)
+    record_customer_reply_passed(session, state_token, passed)
     return None
+
+
+def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | None = None) -> str | None:
+    session_id = hook_input.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    try:
+        entries = hourly_state.inbox_entries()
+        if not entries:
+            return None
+        answers_path = inbox_read.answers_path()
+        answer_entries = list(inbox_read.answer_entries(answers_path))
+        asks_by_id = {str(entry["id"]): entry for entry in entries
+                      if entry.get("kind") == "ask" and entry.get("id") and not inbox_read.is_handoff(entry)}
+        if not asks_by_id:
+            return None
+        withdrawn = inbox_read.withdrawal_times(entries)
+        closed_backlog = hourly_state.backlog_closures(entries)
+        sending = inbox_read.backlog_sends_in_progress(entries)
+        posted = inbox_read.posted_backlog_approvals(entries, withdrawn)
+        paired_ids = {key for key, value in asks_by_id.items() if inbox_read.backlog_confirmation_pair(value)}
+        paired_ok = inbox_read.recorded_backlog_pairs(answer_entries, paired_ids)
+        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in
+                                              lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser())
+                                              if item.ask_id)
+        missing: dict[str, tuple[list[str], list[dict[str, Any]]]] = {}
+        reissued_seen: set[str] = set()
+
+        def note_reissued(ref: str, replacements: list[str]) -> None:
+            if notices is None or ref in reissued_seen:
+                return
+            reissued_seen.add(ref)
+            notices.append(f"ask {ref} には後続 ask（{'・'.join(replacements)}）があるため、"
+                           "旧 ask への配達要求を解除しました。後続 ask を確認してください。")
+
+        state_path = Path(os.environ.get("TRIAGE_HOURLY_STATE") or HOURLY_STATE).expanduser()
+        document = read_json(state_path)
+        questions = document.get("questions", {}) if isinstance(document, dict) else {}
+        paired_to_check: dict[str, list[dict[str, Any]]] = {}
+        missing_meta: dict[str, tuple[str | None, str | None]] = {}
+        conflicts: dict[str, str] = {}
+        recorded = inbox_read.current_answers(answer_entries)
+        if isinstance(questions, dict):
+            for item in questions.values():
+                if (not isinstance(item, dict) or item.get("answer") is None or item.get("withdrawn_at")
+                        or not isinstance(item.get("answered_by"), dict)
+                        or item["answered_by"].get("session") != session_id):
+                    continue
+                replaced = item.get("replaced") or []
+                required_str = replaced[-1].get("replaced_at") if replaced and isinstance(replaced[-1], dict) else None
+                required_at = scan_sessions.parse_time(required_str) if isinstance(required_str, str) else None
+                expected_answer = str(item.get("answer") or "").strip() or None
+                for ask_id, parts in ask_state.references(item, entries, bindings=bindings):
+                    if (ask_id not in asks_by_id or ask_id in withdrawn or ask_id in closed_backlog
+                            or inbox_read.backlog_approval_for(sending, ask_id)
+                            or inbox_read.backlog_approval_for(posted, ask_id)):
+                        continue
+                    ask = asks_by_id[ask_id]
+                    q_count = len(inbox_read.questions_of(ask))
+                    if ask_id in paired_ids:
+                        if ask_id in paired_ok:
+                            paired_to_check.setdefault(ask_id, []).append(item)
+                        continue
+                    if parts:
+                        target_refs = [f"{ask_id}:{number}" for number in sorted(parts)
+                                       if f"{ask_id}:{number}" not in withdrawn]
+                    elif q_count > 0:
+                        target_refs = [f"{ask_id}:{number}" for number in range(1, q_count + 1)
+                                       if f"{ask_id}:{number}" not in withdrawn]
+                    else:
+                        target_refs = [ask_id]
+                    for ref in target_refs:
+                        if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
+                            note_reissued(ref, replacements)
+                            continue
+                        part_num = int(ref.partition(":")[2]) if ":" in ref and ref.partition(":")[2].isdigit() else None
+                        part_expected = (hourly_state.extract_part_text(expected_answer, part_num, q_count)
+                                         if not parts else expected_answer)
+                        sources = inbox_read.answer_parts(ask_id, (part_num,) if part_num else (), recorded)
+                        if sources and sources[0].get("how") == inbox_read.HOURLY_CORRECTION:
+                            corrected = scan_sessions.parse_time(sources[0].get("ts"))
+                            answered = required_at or scan_sessions.parse_time(item.get("answered_at"))
+                            item_ref = ref if parts else ask_id
+                            if corrected and answered and (corrected > answered or (
+                                corrected == answered and (not required_at or sources[0]["id"] != item_ref)
+                            )):
+                                continue
+                        matches, notice = hourly_state.recorded_answer_matches(
+                            ask_id, part_num, q_count, expected_answer or "", recorded, is_whole=not parts,
+                        )
+                        if not matches:
+                            for affected in [ref] if parts else target_refs:
+                                conflicts[affected] = notice
+                        if not hourly_state.ref_delivered(ask_id, ref, answer_entries,
+                                                          after=required_at, answer_at=required_str,
+                                                          expected_answer=part_expected, q_count=q_count):
+                            refs_list, items_list = missing.setdefault(ask_id, ([], []))
+                            if ref not in refs_list:
+                                refs_list.append(ref)
+                            if item not in items_list:
+                                items_list.append(item)
+                            missing_meta[ref] = (part_expected, required_str)
+        latest_recorded: dict[str, dict[str, Any]] = {}
+        for record in answer_entries:
+            if record.get("how") in inbox_read.SUBSTANTIVE_ANSWERS and isinstance(record.get("id"), str):
+                latest_recorded[record["id"]] = record
+        for ref, record in latest_recorded.items():
+            if record.get("how") not in (inbox_read.HOURLY_ANSWER, inbox_read.HOURLY_CORRECTION):
+                continue
+            sender = record.get("sender")
+            if not isinstance(sender, dict) or sender.get("session") != session_id:
+                continue
+            ask_id = ref.partition(":")[0]
+            if (ask_id not in asks_by_id or ask_id in withdrawn or ref in withdrawn or ask_id in closed_backlog
+                    or inbox_read.backlog_approval_for(sending, ask_id)
+                    or inbox_read.backlog_approval_for(posted, ask_id)):
+                continue
+            if ask_id in paired_ids:
+                if ask_id in paired_ok:
+                    paired_to_check.setdefault(ask_id, [])
+                continue
+            is_correction = record.get("how") == inbox_read.HOURLY_CORRECTION
+            required_str = str(record.get("ts") or "") if is_correction else None
+            required_at = scan_sessions.parse_time(required_str) if required_str else None
+            expected_answer = str(record.get("note") or "").strip() or None
+            q_count = len(inbox_read.questions_of(asks_by_id[ask_id]))
+            expanded = ([f"{ask_id}:{number}" for number in range(1, q_count + 1)
+                         if f"{ask_id}:{number}" not in withdrawn] if ref == ask_id and q_count > 0 else [ref])
+            for target_ref in expanded:
+                if replacements := hourly_state.reissued_ask_ids(target_ref, entries, asks_by_id):
+                    note_reissued(target_ref, replacements)
+                    continue
+                part_num = int(target_ref.partition(":")[2]) if ":" in target_ref and target_ref.partition(":")[2].isdigit() else None
+                sources = inbox_read.answer_parts(ask_id, (part_num,) if part_num else (), recorded)
+                if sources and sources[0].get("how") == inbox_read.HOURLY_CORRECTION and sources[0] is not record:
+                    continue
+                part_expected = (hourly_state.extract_part_text(expected_answer, part_num, q_count)
+                                 if ref == ask_id else expected_answer)
+                if not hourly_state.ref_delivered(ask_id, target_ref, answer_entries,
+                                                  after=required_at, answer_at=required_str,
+                                                  expected_answer=part_expected, q_count=q_count):
+                    refs_list, _ = missing.setdefault(ask_id, ([], []))
+                    if target_ref not in refs_list:
+                        refs_list.append(target_ref)
+                    missing_meta.setdefault(target_ref, (part_expected, required_str))
+        for ask_id, pair_items in paired_to_check.items():
+            q_count = len(inbox_read.questions_of(asks_by_id[ask_id]))
+            pair_state = hourly_state.recorded_backlog_pair_state(answer_entries, ask_id)
+            target_refs = [f"{ask_id}:1", f"{ask_id}:2"]
+            for idx, ref in enumerate(target_refs):
+                if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
+                    note_reissued(ref, replacements)
+                    continue
+                if pair_state == "ambiguous_whole_correction":
+                    refs_list, items_list = missing.setdefault(ask_id, ([], []))
+                    if ref not in refs_list:
+                        refs_list.append(ref)
+                    for item in pair_items:
+                        if item not in items_list:
+                            items_list.append(item)
+                    continue
+                if isinstance(pair_state, tuple):
+                    part_note, part_str = pair_state[idx]
+                    part_after = scan_sessions.parse_time(part_str) if part_str else None
+                else:
+                    part_note, part_str, part_after = None, None, None
+                if not hourly_state.ref_delivered(ask_id, ref, answer_entries,
+                                                  after=part_after, answer_at=part_str,
+                                                  expected_answer=part_note, q_count=q_count):
+                    refs_list, items_list = missing.setdefault(ask_id, ([], []))
+                    if ref not in refs_list:
+                        refs_list.append(ref)
+                    for item in pair_items:
+                        if item not in items_list:
+                            items_list.append(item)
+                    missing_meta[ref] = (part_note, part_str)
+        if notices is not None:
+            notices.extend(dict.fromkeys(notice for ref, notice in conflicts.items()
+                                         if ref not in missing_meta))
+        if not missing:
+            return None
+        record_failures_doc = read_json(hourly_state.record_failures_path(state_path))
+        record_failures = record_failures_doc if isinstance(record_failures_doc, dict) else {}
+        send_bin = hourly_state.default_send_bin()
+        details = []
+        for ask_id, (refs_list, items_list) in missing.items():
+            target, environment = hourly_state.ask_delivery_target(asks_by_id[ask_id], items_list)
+            recovered_refs: list[str] = []
+            recovered_cmds: list[str] = []
+            unsent_refs: list[str] = []
+            for ref in refs_list:
+                rec_cmd = hourly_state.matching_record_failure(
+                    record_failures, ask_id, ref, answer_entries,
+                    part_text=missing_meta.get(ref, (None, None))[0],
+                    replaced_at=missing_meta.get(ref, (None, None))[1],
+                    session_id=session_id,
+                )
+                if rec_cmd:
+                    recovered_refs.append(ref)
+                    recovered_cmds.append(rec_cmd)
+                elif ref in conflicts and not missing_meta.get(ref, (None, None))[1]:
+                    details.append(f"{target or '-'} {conflicts[ref]}。登録済みの回答を確認してください")
+                else:
+                    unsent_refs.append(ref)
+            if recovered_refs:
+                cmds = " / ".join(dict.fromkeys(recovered_cmds))
+                details.append(f"{target or '-'}（ask {','.join(recovered_refs)}、本文送信済み・記録のみ失敗）: "
+                               f"再送せず記録を再試行してください: {cmds}")
+            if unsent_refs:
+                unsent_refs.sort(key=lambda ref: int(ref.partition(":")[2] or 0))
+                numbered = len(inbox_read.questions_of(asks_by_id[ask_id])) > 1
+                lines = []
+                for ref in unsent_refs:
+                    note = missing_meta.get(ref, (None, None))[0]
+                    if not note:
+                        break
+                    lines.append(f"{ref.partition(':')[2]}: {note}" if numbered else note)
+                if len(lines) != len(unsent_refs):
+                    details.append(f"ask {ask_id} の登録済み回答を設問ごとに確認し、訂正してください")
+                    continue
+                try:
+                    path = str(hourly_state.save_delivery_answer(state_path, ask_id, "\n".join(lines)))
+                except OSError as error:
+                    details.append(f"ask {ask_id} の回答ファイルを保存できません: {error}")
+                    continue
+                command = [str(send_bin), target or "<作業場>", "--file", path,
+                           "--ask", ",".join(unsent_refs), "--answer-file", path]
+                if environment:
+                    command.extend(["--environment", environment])
+                details.append(f"{target or '-'}（ask {','.join(unsent_refs)}）: {shlex.join(command)}")
+        return ("このセッションで記録した回答に配達の記録がありません: " + " / ".join(dict.fromkeys(details))
+                + "。担当の作業場へ配達または記録復旧してから turn を終了してください。")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def unread_ask_reason(workspace: str | None, orca: str, notices: list[str]) -> str | None:
@@ -1186,11 +1522,14 @@ def main(handoffs_dir: Path | None = None) -> int:
     orca = os.environ.get("ORCA_CLI_COMMAND", "orca")
     if hook_input.get("hook_event_name") == "PostToolUse":
         try:
-            entries = (hourly_state.inbox_entries() if hook_input.get("tool_name") == "AskUserQuestion"
-                       and (hook_input.get("tool_response") or {}).get("answers") else [])
-        except (OSError, AttributeError):
-            entries = []
-        decision = record_valid_answers(hook_input, entries)
+            if hook_input.get("tool_name") == "AskUserQuestion" and (hook_input.get("tool_response") or {}).get("answers"):
+                with retro.locked(hourly_state.delivery_lock_path()):
+                    decision = record_valid_answers(hook_input, hourly_state.inbox_entries())
+            else:
+                decision = record_valid_answers(hook_input, [])
+        except (OSError, AttributeError) as error:
+            print(f"stop_check: 回答を記録できません: {error}", file=sys.stderr)
+            return 0
         if decision:
             json.dump(decision, sys.stdout, ensure_ascii=False)
         return 0

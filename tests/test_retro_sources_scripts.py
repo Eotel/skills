@@ -15,6 +15,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "orca-session-triage/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import hourly_runs  # noqa: E402
 import retro_evidence  # noqa: E402
 import retro_sources  # noqa: E402
 import scan_sessions  # noqa: E402
@@ -144,6 +145,77 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_delayed_hourly_prompt_belongs_to_the_previous_run_only(self) -> None:
+        workspace = str(Path(HOURLY).resolve())
+        project = scan_sessions.claude_project_dir(self.home / ".claude/projects", workspace)
+        project.mkdir(parents=True, exist_ok=True)
+        for name, minute in (("reserved", 8), ("manual", 9), ("delayed", 10), ("later", 12)):
+            (project / f"{name}.jsonl").write_text(json.dumps({
+                "type": "user", "timestamp": f"{DAY}T08:{minute:02}:09+09:00",
+                "message": {"content": "/orca-session-triage hourly"},
+            }) + "\n")
+        runs: list[dict] = [{"workspaceId": f"repo::{workspace}", "status": "completed", "startedAt": at}
+                for at in (ms(9), ms(8) + 87000, ms(7))]
+        runs.append({"workspaceId": f"repo::{workspace}", "status": "completed", "trigger": "manual",
+                     "startedAt": ms(8) + 530000, "usage": {"providerSessionId": "manual"}})
+        runs[2]["usage"] = {"providerSessionId": "reserved", "provider": "claude"}
+        runs.append({"workspaceId": f"repo::{workspace}", "status": "skipped_precheck",
+                     "startedAt": ms(8) + 540000})
+        manual = runs[3]
+        session = {"worktreeId": manual["workspaceId"], "providerSession": {
+            "id": "manual", "transcriptPath": str(project / "manual.jsonl"),
+        }}
+        for source in ("run", "pane", "unknown"):
+            if source == "pane":
+                manual.pop("usage")
+                manual["terminalPaneKey"] = "manual-pane"
+            panes = {"manual-pane": session} if source == "pane" else {}
+            with patch.object(retro_sources, "automation_history", return_value=runs), \
+                    patch("orca_agent_status.pane_entries", return_value=panes):
+                day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
+                                            lead=None, home=self.home, today=DAY)
+            expected = "" if source == "unknown" else "delayed"
+            self.assertEqual([row.session for row in day.sources], ["reserved", expected, ""], source)
+
+    def test_matching_excludes_manual_runs_midnight_and_hidden_owners(self) -> None:
+        workspace = str(Path(HOURLY).resolve())
+        project = scan_sessions.claude_project_dir(self.home / ".claude/projects", workspace)
+        project.mkdir(parents=True, exist_ok=True)
+        midnight = ms(0, DAY + timedelta(days=1))
+        runs: list[dict] = [{"workspaceId": f"repo::{workspace}", "status": "completed", "startedAt": at}
+                            for at in (midnight + 4000, ms(23), ms(10), ms(9), ms(8))]
+        runs[2]["trigger"] = "manual"
+        runs[4]["usage"] = {"providerSessionId": "older"}
+        for name, at in (("next", midnight + 1000), ("manual", ms(10) + 1000), ("older", ms(9) + 600000)):
+            stamp = datetime.fromtimestamp(at / 1000, JST).isoformat()
+            (project / f"{name}.jsonl").write_text(json.dumps({
+                "type": "user", "timestamp": stamp, "message": {"content": "/orca-session-triage hourly"},
+            }) + "\n")
+        with patch.object(retro_sources, "automation_history", return_value=runs):
+            day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
+                                        lead=None, home=self.home, today=DAY)
+        self.assertEqual([row.session for row in day.sources], ["older", "", ""])
+        with patch.object(hourly_runs.hourly_runtime, "scheduled_runs", return_value=runs[2:]), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(hourly_runs.main(["--workspace", workspace, "--limit", "1", "--json"]), 0)
+        self.assertEqual([row["transcript"] for row in json.loads(out.getvalue())], [""])
+
+    def test_failed_dispatch_does_not_own_a_prompt_before_an_identified_successor(self) -> None:
+        workspace = str(Path(HOURLY).resolve())
+        project = scan_sessions.claude_project_dir(self.home / ".claude/projects", workspace)
+        project.mkdir(parents=True, exist_ok=True)
+        (project / "late.jsonl").write_text(json.dumps({
+            "type": "user", "timestamp": f"{DAY}T09:59:58+09:00",
+            "message": {"content": "/orca-session-triage hourly"},
+        }))
+        base = {"workspaceId": f"repo::{workspace}", "status": "completed"}
+        runs = [{**base, "startedAt": ms(10), "usage": {"providerSessionId": "next"}},
+                {**base, "startedAt": ms(9), "status": "dispatch_failed"},
+                {**base, "startedAt": ms(8)}]
+        with patch.object(retro_sources, "automation_history", return_value=runs):
+            day = retro_sources.collect(DAY, orca=self.orca, adoption_submit=self.adoption_submit,
+                                        lead=None, home=self.home, today=DAY)
+        self.assertEqual([row.session for row in day.sources], ["late", "next"])
+
     def run_cli(self, *args: str) -> tuple[int, str]:
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(io.StringIO()):
@@ -215,6 +287,80 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
 
 
 class EvidenceDateTests(unittest.TestCase):
+    def test_human_evidence_includes_queued_input_but_not_automated_entries(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            rows = [
+                {"type": "user", "message": {"content": [{"type": "text", "text": "確認しました"}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "content": "tool output"}]}},
+                {"type": "user", "isMeta": True, "message": {"content": "meta input"}},
+                {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                                                        "prompt": "先にこっちを見て"}},
+                {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "automation"},
+                                                        "prompt": "scheduled input"}},
+                {"type": "queue-operation", "operation": "enqueue", "content": "未送信の入力"},
+                {"type": "user", "message": {"content": "<local-command-stdout>Compacted</local-command-stdout>"}},
+            ]
+            path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:00:0{i}Z"}) + "\n"
+                                    for i, row in enumerate(rows)))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = retro_evidence.main([str(path), "--provider", "claude", "--human", "--date", DAY.isoformat()])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output.getvalue())["rows"], [
+                {"line": 1, "at": "2026-12-02T09:00:00+09:00", "excerpt": "確認しました"},
+                {"line": 4, "at": "2026-12-02T09:00:03+09:00", "excerpt": "先にこっちを見て"},
+                {"line": 6, "at": "2026-12-02T09:00:05+09:00", "excerpt": "未送信の入力", "origin": "unconfirmed"},
+            ])
+
+    def test_codex_user_event_and_native_input_are_one_hit_across_pages(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rollout.jsonl"
+            message = "事実 " * 230 + "DEMO-22 を確認"
+            event = {"type": "event_msg", "payload": {"type": "user_message", "message": message}}
+            native = {"type": "response_item", "payload": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": message}],
+                "internal_chat_message_metadata_passthrough": {"content_item_metadata": [{"provenance": {"type": "user"}}]}}}
+            path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:00:{second:02}Z"}) + "\n"
+                                    for second, row in [(0, event), (1, native), (15, event)]))
+            first = retro_evidence.evidence_page(path, "codex", terms=("DEMO-22",), limit=1, human=True)
+            self.assertEqual([row["line"] for row in first["rows"]], [1])
+            self.assertIn("DEMO-22", first["rows"][0]["excerpt"])
+            second = retro_evidence.evidence_page(path, "codex", first["next"], terms=("DEMO-22",), human=True)
+            self.assertEqual([row["line"] for row in second["rows"]], [3])
+
+    def test_claude_shows_delivered_inputs_once_and_preserves_pending_occurrences(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            queued = {"type": "queue-operation", "operation": "enqueue", "content": "最初の指示"}
+            user = {"type": "user", "message": {"content": "最初の指示"}}
+            rows = [queued, queued, {"type": "queue-operation", "operation": "dequeue"}, user,
+                    {**queued, "content": "二番目の指示"},
+                    {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                                                            "prompt": "二番目の指示"}}]
+            path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:0{i}:00Z"}) + "\n"
+                                    for i, row in enumerate(rows)))
+            first = retro_evidence.evidence_page(path, "claude", human=True, limit=1)
+            self.assertEqual([row["line"] for row in first["rows"]], [2])
+            next_page = retro_evidence.evidence_page(path, "claude", first["next"], human=True)
+            self.assertEqual([row["line"] for row in next_page["rows"]], [4, 6])
+
+    def test_claude_shows_a_mid_turn_input_with_an_image_once(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            said = "[Image #1]\n公開を取り下げてください"
+            queued = {"type": "queue-operation", "operation": "enqueue", "content": said}
+            image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+            rows = [queued, {**queued, "operation": "remove", "reason": "absorbed_mid_turn"},
+                    {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                                                            "prompt": [{"type": "text", "text": said}, image]}},
+                    queued, {"type": "user", "message": {"content": said}}]
+            path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:0{i}:00Z"}) + "\n"
+                                    for i, row in enumerate(rows)))
+            page = retro_evidence.evidence_page(path, "claude", human=True)
+            self.assertEqual([(row["line"], row["excerpt"]) for row in page["rows"]], [
+                (3, "[Image #1] 公開を取り下げてください [画像 1 件]"), (5, "[Image #1] 公開を取り下げてください")])
+
     def test_date_keeps_only_records_written_on_that_jst_date(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.jsonl"

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -64,6 +66,20 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)[0]
 
+    def test_questions_and_claim_accept_multiple_ask_ids(self) -> None:
+        other = "b8765432-1234-4567-8888-123456789abc"
+        first = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [first, {**first, "id": other}])
+        for flags in (["--id", f"{other[:8]},{self.ASK[:8]}"],
+                      ["--id", other[:8], "--id", self.ASK[:8]]):
+            result = self.run_tool("inbox_read.py", "questions", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([json.loads(line)["items"][0]["id"] for line in result.stdout.splitlines()],
+                             [f"{other}:1", f"{self.ASK}:1"])
+        claimed = self.run_tool("inbox_read.py", "claim", self.ASK[:8], other[:8], "--by", "/w/hourly")
+        self.assertEqual(claimed.returncode, 0, claimed.stderr)
+        self.assertEqual(self.claimed(), [(self.ASK, "/w/hourly"), (other, "/w/hourly")])
+
     def test_both_question_recording_commands_refuse_an_ask_claimed_elsewhere(self) -> None:
         self.write_lines(self.claims, [{"id": f"{self.ASK}:1", "by": "/w/lead", "ts": self.AT}])
         item = {"row": "/w/worker", "decision": self.KEY, "final_message": "公開しますか？",
@@ -110,7 +126,7 @@ class AskStateTests(unittest.TestCase):
         second = {**self.question, "header": "日付", "question": "日付を変更しますか？"}
         self.write_lines(self.inbox, [{"id": self.ASK, "ts": self.AT, "kind": "ask",
                                       "worktree": "worker", "questions": [self.question, second]}])
-        self.state.write_text(json.dumps({"lead": {"worktree": "/w/hourly"}}))
+        self.hourly_automation()
         displayed = {**self.question, "question": f"ask {self.ASK}:1 公開しますか？"}
         hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": "toolu_010",
                 "tool_name": "AskUserQuestion", "tool_input": {"questions": [displayed]}}
@@ -127,8 +143,20 @@ class AskStateTests(unittest.TestCase):
         [answer] = [json.loads(line) for line in self.answers.read_text().splitlines()]
         self.assertEqual((answer["id"], answer["note"]), (f"{self.ASK}:1", "待つ"))
 
-    def lead_asks(self, question: dict, call: str, *extra: dict) -> subprocess.CompletedProcess[str]:
-        self.state.write_text(json.dumps({"lead": {"worktree": "/w/hourly"}}))
+    def hourly_automation(self) -> None:
+        state = json.loads(self.state.read_text()) if self.state.exists() else {
+            "version": 1, "left": {}, "questions": {}, "handoffs": {}}
+        state.pop("lead", None)
+        self.state.write_text(json.dumps(state))
+        cli = self.root / "orca"
+        cli.write_text("""#!/bin/sh
+echo '{"automations":[{"workspaceId":"repo::/w/hourly","id":"a1","prompt":"/orca-session-triage hourly"}],"runs":[]}'
+""")
+        cli.chmod(0o755)
+        self.env["ORCA_CLI_COMMAND"] = str(cli)
+
+    def hourly_asks(self, question: dict, call: str, *extra: dict) -> subprocess.CompletedProcess[str]:
+        self.hourly_automation()
         hook = {"cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": call,
                 "tool_name": "AskUserQuestion", "tool_input": {"questions": [question, *extra]},
                 "hook_event_name": "PreToolUse"}
@@ -146,7 +174,7 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
                                                       {"label": "そのまま投稿する", "description": "投稿する"}]}
 
-        result = self.lead_asks(reworded, "toolu_101")
+        result = self.hourly_asks(reworded, "toolu_101")
 
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
@@ -160,7 +188,7 @@ class AskStateTests(unittest.TestCase):
                  "text": "TOUGOU_KAIKEI-1096 の期限を先方に連絡してよいですか"}
         self.write_lines(self.inbox, [first])
 
-        bound = self.lead_asks(keyed, "toolu_102")
+        bound = self.hourly_asks(keyed, "toolu_102")
 
         self.assertEqual((bound.returncode, bound.stdout), (0, ""), bound.stderr)
         self.assertEqual(self.claimed(), [(self.ASK, "/w/hourly")])
@@ -168,7 +196,7 @@ class AskStateTests(unittest.TestCase):
         self.claims.unlink()
         self.write_lines(self.inbox, [first, {**first, "id": other, "worktree": "tk-1096-kouban",
                                               "text": "TOUGOU_KAIKEI-1096 の工番を削除してよいですか"}])
-        refused = self.lead_asks(keyed, "toolu_103")
+        refused = self.hourly_asks(keyed, "toolu_103")
 
         reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn(self.ASK[:8], reason)
@@ -189,8 +217,8 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "待つ", "description": "待つ"},
                                                       {"label": "催促する", "description": "催促する"}]}
 
-        refused = self.lead_asks(question, "toolu_104")
-        cited = self.lead_asks({**question, "question": question["question"] + f"（後続 {later[:8]} を確認済み）"},
+        refused = self.hourly_asks(question, "toolu_104")
+        cited = self.hourly_asks({**question, "question": question["question"] + f"（後続 {later[:8]} を確認済み）"},
                                "toolu_105")
 
         reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
@@ -198,7 +226,7 @@ class AskStateTests(unittest.TestCase):
         self.assertIn("APPROVED になりました", reason)
         self.assertEqual((cited.returncode, cited.stdout), (0, ""), cited.stderr)
         self.claims.unlink()
-        self.assertEqual(self.lead_asks(question, "toolu_106").stdout, "")
+        self.assertEqual(self.hourly_asks(question, "toolu_106").stdout, "")
 
     def test_citing_a_later_ask_to_acknowledge_it_still_claims_the_reworded_original(self) -> None:
         later = "c3d5ca83-1234-4567-8888-123456789abc"
@@ -211,8 +239,8 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
                                                       {"label": "そのまま投稿する", "description": "投稿する"}]}
 
-        refused = self.lead_asks(reworded, "toolu_107")
-        acknowledged = self.lead_asks({**reworded, "question": reworded["question"] + f"（後続 {later[:8]} を確認済み）"},
+        refused = self.hourly_asks(reworded, "toolu_107")
+        acknowledged = self.hourly_asks({**reworded, "question": reworded["question"] + f"（後続 {later[:8]} を確認済み）"},
                                       "toolu_108")
 
         self.assertIn(f"後続: {later[:8]}", json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
@@ -231,7 +259,7 @@ class AskStateTests(unittest.TestCase):
                     "options": [{"label": "変更する", "description": "変更する"},
                                 {"label": "そのままにする", "description": "変更しない"}]}
 
-        result = self.lead_asks(question, "toolu_109")
+        result = self.hourly_asks(question, "toolu_109")
 
         self.assertIn("どの ask の問いか決まりません",
                       json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
@@ -249,7 +277,7 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
                                                       {"label": "そのまま投稿する", "description": "投稿する"}]}
 
-        result = self.lead_asks(question, "toolu_110")
+        result = self.hourly_asks(question, "toolu_110")
 
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
@@ -267,7 +295,7 @@ class AskStateTests(unittest.TestCase):
         question = {"question": f"ask {self.ASK[:8]} の公開を進めますか？（後続 {later} を確認済み）", "header": "公開",
                     "multiSelect": False, "options": options}
 
-        result = self.lead_asks(question, "toolu_111")
+        result = self.hourly_asks(question, "toolu_111")
 
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly")])
@@ -285,7 +313,7 @@ class AskStateTests(unittest.TestCase):
                     "multiSelect": False, "options": [{"label": "回答どおりに書き直す", "description": "書き直す"},
                                                       {"label": "そのまま投稿する", "description": "投稿する"}]}
 
-        self.lead_asks(question, "toolu_112")
+        self.hourly_asks(question, "toolu_112")
 
         self.assertEqual(self.claimed(), [])
 
@@ -331,26 +359,35 @@ class AskStateTests(unittest.TestCase):
         self.claims.unlink()
         first_claim = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:1", "--by", "/w/lead")
         self.assertEqual(first_claim.returncode, 0, first_claim.stderr)
+        self.assertEqual(json.loads(first_claim.stdout.splitlines()[-1])["questions"], second["questions"])
+        args = ["questions", "--id", self.ASK[:8]]
+        own = json.loads(self.run_tool("inbox_read.py", *args, "--by", "lead").stdout)
+        self.assertEqual(own["questions"], second["questions"])
+        self.assertEqual([item["claimed_by_self"] for item in own["items"]], [True, True])
+        for flags in ([], ["--by", "another"]):
+            other = json.loads(self.run_tool("inbox_read.py", *args, *flags).stdout)
+            self.assertEqual(other["questions"], [])
+            self.assertEqual([item["id"] for item in other["claimed"]], [f"{self.ASK}:1", f"{self.ASK}:2"])
         self.run_tool("inbox_read.py", "claim", f"{self.ASK}:2", "--by", "/w/another")
         self.assertEqual(self.claimed(), [(self.ASK, "/w/lead")])
         self.claims.unlink()
 
         renamed = {**second["questions"][1], "header": "追加の指示"}
-        changed = self.lead_asks(approval, "toolu_changed_backlog", renamed)
+        changed = self.hourly_asks(approval, "toolu_changed_backlog", renamed)
         self.assertIn("permissionDecisionReason", changed.stdout)
-        refused = self.lead_asks(approval, "toolu_partial_backlog")
+        refused = self.hourly_asks(approval, "toolu_partial_backlog")
         self.assertIn("同じ質問画面", json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertFalse(self.claimed())
-        allowed = self.lead_asks(approval, "toolu_paired_backlog", second["questions"][1])
+        allowed = self.hourly_asks(approval, "toolu_paired_backlog", second["questions"][1])
         self.assertEqual((allowed.returncode, allowed.stdout), (0, ""), allowed.stderr)
         self.assertEqual(self.claimed(), [(f"{self.ASK}:1", "/w/hourly"), (f"{self.ASK}:2", "/w/hourly")])
-        duplicate = self.lead_asks(approval, "toolu_other_backlog", second["questions"][1])
+        duplicate = self.hourly_asks(approval, "toolu_other_backlog", second["questions"][1])
         self.assertIn("重ねて伺わない", duplicate.stdout)
         self.state.write_text(json.dumps({"version": 1, "left": {}, "handoffs": {}, "questions": {},
                                           "lead": {"worktree": "/w/hourly"}}))
         taken = self.run_tool("inbox_read.py", "claim", self.ASK, "--by", "/w/hourly", "--take-over")
         self.assertEqual(taken.returncode, 0, taken.stderr)
-        recovered = self.lead_asks(approval, "toolu_recovered_backlog", second["questions"][1])
+        recovered = self.hourly_asks(approval, "toolu_recovered_backlog", second["questions"][1])
         self.assertEqual((recovered.returncode, recovered.stdout), (0, ""), recovered.stderr)
 
     def test_withdrawn_or_replaced_backlog_review_leaves_no_pending_question(self) -> None:
@@ -406,7 +443,7 @@ class AskStateTests(unittest.TestCase):
         self.write_lines(self.inbox, [row])
         supplement = json.loads(self.run_tool("inbox_read.py", "questions").stdout)["questions"][1]
         call = "toolu_backlog_response"
-        allowed = self.lead_asks(approval, call, supplement)
+        allowed = self.hourly_asks(approval, call, supplement)
         self.assertEqual(allowed.stdout, "", allowed.stderr)
 
         def post(answers: dict, notes: str = "", *, normalize: bool = False, reverse: bool = False) -> dict:
@@ -461,9 +498,9 @@ class AskStateTests(unittest.TestCase):
                     "options": [{"label": "この内容で投稿を許可（推奨）", "description": "投稿します。"},
                                 {"label": "投稿を保留", "description": "投稿しません。"}]}
 
-        refused = self.lead_asks(reworded, "toolu_120")
-        several = self.lead_asks({**exact, "multiSelect": True}, "toolu_121")
-        allowed = self.lead_asks(exact, "toolu_122")
+        refused = self.hourly_asks(reworded, "toolu_120")
+        several = self.hourly_asks({**exact, "multiSelect": True}, "toolu_121")
+        allowed = self.hourly_asks(exact, "toolu_122")
 
         reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn(json.dumps(exact["question"], ensure_ascii=False), reason)
@@ -475,7 +512,7 @@ class AskStateTests(unittest.TestCase):
         later = "c3d5ca83-1234-4567-8888-123456789abc"
         approval, supplement = self.backlog_pair_with_followup(later)[:2]
 
-        first = self.lead_asks(approval, "toolu_123", supplement)
+        first = self.hourly_asks(approval, "toolu_123", supplement)
 
         self.assertEqual((first.returncode, first.stdout), (0, ""), first.stderr)
         self.assertCountEqual(self.claimed(), [(f"{self.ASK}:{part}", "/w/hourly") for part in (1, 2)])
@@ -488,7 +525,7 @@ class AskStateTests(unittest.TestCase):
         self.write_lines(self.inbox, [row, followup, replacement])
 
         for call in ("toolu_replaced", "toolu_replaced_again"):
-            refused = self.lead_asks(approval, call, supplement)
+            refused = self.hourly_asks(approval, call, supplement)
             reason = json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
             self.assertIn(replacement["id"], reason)
 
@@ -527,7 +564,7 @@ class AskStateTests(unittest.TestCase):
         answers = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし",
                    question["question"]: "待つ"}
 
-        pre = self.lead_asks(approval, call, question, supplement)
+        pre = self.hourly_asks(approval, call, question, supplement)
         self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
         self.assertEqual([item["id"] for item in batch["items"]], [f"{other}:1", f"{self.ASK}:1", f"{self.ASK}:2"])
         post = self.answer_call(call, [approval, question, supplement], answers)
@@ -548,7 +585,7 @@ class AskStateTests(unittest.TestCase):
         prompt = question["question"]
         choices = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし",
                    prompt: "送信する"}
-        pre = self.lead_asks(approval, call, supplement, question)
+        pre = self.hourly_asks(approval, call, supplement, question)
         self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
 
         post = self.answer_call(call, [approval, supplement, question], choices,
@@ -565,7 +602,7 @@ class AskStateTests(unittest.TestCase):
         self.assertFalse(self.answers.exists())
 
         call = "toolu_completed_backlog"
-        pre = self.lead_asks(approval, call, supplement)
+        pre = self.hourly_asks(approval, call, supplement)
         self.assertEqual((pre.returncode, pre.stdout), (0, ""), pre.stderr)
         answers = {approval["question"]: "この内容で投稿を許可", supplement["question"]: "補足なし"}
         post = self.answer_call(call, [approval, supplement], answers)
@@ -833,6 +870,44 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertIn("行 1 は回答済み", batch.stderr)
         self.assertEqual([item["answer"] for item in json.loads(batch.stdout)], [answer.read_text(), "待つ"])
         self.assertEqual(json.loads(self.answers.read_text().splitlines()[-1])["id"], f"{self.ASK}:2")
+
+    def test_cross_session_receipt_matches_numbered_answers_before_recording(self) -> None:
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
+        ids = [f"{self.ASK}:1", f"{self.ASK}:2"]
+        notes = ["待つ", "先に確認する\n\n  10: 対象項目"]
+        self.write_lines(self.answers, [{"id": ref, "how": "hourly_state.py answered", "note": note,
+                                         "ts": self.AT, "sender": {"worktree": "/w/other", "session": "other"}}
+                                        for ref, note in zip(ids, notes, strict=True)])
+        call = f"import answer_sync; answer_sync.record({ids!r}, body, 'send')"
+        self.python("body = '1: 待つ\\n2: 公開する'\ntry:\n    " + call +
+                    "\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError(body)")
+        self.assertEqual(len(self.answers.read_text().splitlines()), 2)
+        body = f"1: {notes[0]}\n2: {notes[1]}"
+        self.python(f"body = {body!r}\n" + call)
+        receipts = [r for r in map(json.loads, self.answers.read_text().splitlines()) if r["how"] == "send"]
+        self.assertEqual([(r["id"], r["note"]) for r in receipts], list(zip(ids, notes, strict=True)))
+
+    def test_whole_answer_yields_only_the_delivered_part(self) -> None:
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
+        self.write_lines(self.answers, [{"id": self.ASK, "how": "hourly_state.py answered",
+                                         "note": "1:待つ\n\n  10: 項目\n2:確認する", "ts": self.AT,
+                                         "sender": {"worktree": "/w/other", "session": "other"}}])
+        ids = [f"{self.ASK}:1", f"{self.ASK}:2"]
+        body = "1: 待つ\n\n  10: 項目\n2: 確認する"
+        self.python(f"import answer_sync; answer_sync.record({ids!r}, {body!r}, 'send')")
+        receipts = [r for r in map(json.loads, self.answers.read_text().splitlines()) if r["how"] == "send"]
+        self.assertEqual([r["note"] for r in receipts], ["待つ\n\n  10: 項目", "確認する"])
+
+    def test_extra_question_at_the_same_indent_holds_delivery(self) -> None:
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "worktree": "worker",
+                                       "questions": [self.question, self.question]}])
+        question = self.ask()
+        answer = self.root / "answer.txt"
+        answer.write_text("  1: 待つ\n  3: 取り消す\n  2: 確認する")
+        result = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                               "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/echo")
+        self.assertIn("自動配達を保留", result.stderr)
+        self.assertFalse((self.root / "answer-deliveries").exists())
 
     def test_numbered_deliveries_leave_other_questions_open_and_complete_a_whole_ask(self) -> None:
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "questions": [self.question, self.question]}])
@@ -1272,20 +1347,337 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(json.loads(self.log.read_text())["answer"], "待つ")
 
     def test_keyed_handoff_requires_each_answer_and_writes_nothing_on_missing_key(self) -> None:
+        self.env["TMPDIR"] = str(self.root)
         text = "merge:repo#1\nkeep:/w/a\n—— 送る直前に道具が足した事実 ——"
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text}])
         self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in ("merge:repo#1", "keep:/w/a")])
         args = ["answered", self.ASK, "--note", "別のタブで答えた", "--state-file", str(self.state),
                 "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
                 "--handoffs-dir", str(self.root / "handoffs")]
-        refused = self.run_tool("inbox_read.py", *args, "--decision", "merge:repo#1=merge する")
+        first = self.root / "first.jsonl"
+        self.write_lines(first, [{"decision": "merge:repo#1", "answer": "merge する"}])
+        refused = self.run_tool("inbox_read.py", *args, "--decision-file", str(first))
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("keep:/w/a", refused.stderr)
         self.assertFalse(self.answers.exists())
-        result = self.run_tool("inbox_read.py", *args, "--decision", "merge:repo#1=merge する",
-                               "--decision", "keep:/w/a=残す")
+        self.assertFalse(self.log.exists())
+        retry = shlex.split(next(line for line in refused.stderr.splitlines() if "--decision-file" in line))
+        self.write_lines(Path(retry[-1]), [{"decision": "keep:/w/a", "answer": "残す"}])
+        result = self.run_tool("inbox_read.py", *retry[2:])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([item["answer"] for item in map(json.loads, self.log.read_text().splitlines())], ["merge する", "残す"])
+
+    def handoff_args(self, *keys: str) -> list[str]:
+        self.env["TMPDIR"] = str(self.root)
+        text = "\n".join((*keys, "—— 送る直前に道具が足した事実 ——"))
+        self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text, "ts": self.AT}])
+        self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in keys])
+        return ["answered", self.ASK, "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
+                "--state-file", str(self.state), "--handoffs-dir", str(self.root / "handoffs")]
+
+    def test_decision_file_syncs_at_the_decision_time_only_to_earlier_questions(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        earlier = self.ask(covers=[first])
+        later = self.ask(key="review", covers=[second])
+        data = json.loads(self.state.read_text())
+        data["questions"][later["id"]]["asked_at"] = "2026-11-14T09:05:00+00:00"
+        self.state.write_text(json.dumps(data))
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:03:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when} for key in (first, second)])
+        result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        questions = json.loads(self.state.read_text())["questions"]
+        self.assertIsNone(questions[later["id"]]["answer"])
+        self.assertEqual(questions[earlier["id"]]["answered_at"], when)
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_batch_keeps_each_handoff_time_separate_from_an_ordinary_ask(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        other = "b1234567-1234-4567-8888-123456789abc"
+        ordinary = "c1234567-1234-4567-8888-123456789abc"
+        args[1] = ",".join([self.ASK, other, ordinary])
+        report = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [
+            {**report, "text": report["text"].replace(second, "")},
+            {**report, "id": other, "text": report["text"].replace(first, "")},
+            {"id": ordinary, "ts": "2026-11-14T09:04:00Z", "kind": "ask", "text": "公開しますか？"}])
+        file = self.root / "decisions.jsonl"
+        times = ["2026-11-14T09:03:00+00:00", "2026-11-14T09:05:00+00:00"]
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": stamp}
+                                for key, stamp in zip((first, second), times, strict=True)])
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        a, b, c = map(json.loads, self.answers.read_text().splitlines())
+        self.assertEqual([(row["id"], row["ts"]) for row in (a, b)], [(self.ASK, times[0]), (other, times[1])])
+        self.assertEqual(c["id"], ordinary)
+        self.assertGreaterEqual(datetime.fromisoformat(c["ts"]), start)
+
+    def test_combining_stamped_decisions_keeps_the_time_of_each_answer(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        question = self.ask(covers=[first, second])
+        file = self.root / "decisions.jsonl"
+        self.write_lines(file, [
+            {"decision": first, "answer": "{answered_at} 残す", "decided_at": "2026-11-14T09:03:00Z"},
+            {"decision": second, "answer": "{answered_at} 保留", "decided_at": "2026-11-14T09:15:00Z"}])
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        saved = json.loads(self.state.read_text())["questions"][question["id"]]
+        self.assertEqual(saved["answer"], "18:03 残す\n18:15 保留")
+        self.assertEqual(saved["answered_at"], "2026-11-14T09:15:00+00:00")
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], saved["answered_at"])
+
+    def test_a_question_combines_decisions_across_separate_handoffs_by_their_own_times(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        other = "b1234567-1234-4567-8888-123456789abc"
+        report = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [
+            {**report, "text": report["text"].replace(second, "")},
+            {**report, "id": other, "text": report["text"].replace(first, "")}])
+        question = self.ask(covers=[first, second])
+        file = self.root / "decisions.jsonl"
+        for ask_id, key, text, at in [(self.ASK, first, "残す", "2026-11-14T09:03:00Z"),
+                                      (other, second, "保留", "2026-11-14T09:15:00Z")]:
+            args[1] = ask_id
+            self.write_lines(file, [{"decision": key, "answer": "{answered_at} " + text, "decided_at": at}])
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            saved = json.loads(self.state.read_text())["questions"][question["id"]]
+            if ask_id == self.ASK:
+                self.assertIsNone(saved["answer"])
+            else:
+                self.assertEqual(saved["answer"], "18:03 残す\n18:15 保留")
+                self.assertEqual(saved["answered_at"], "2026-11-14T09:15:00+00:00")
+
+    def test_a_later_question_does_not_invalidate_an_answer_to_the_original_handoff(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        question = self.ask(covers=[key])
+        data = json.loads(self.state.read_text())
+        data["questions"][question["id"]]["asked_at"] = "2026-11-14T09:04:00Z"
+        self.state.write_text(json.dumps(data))
+        when = "2026-11-14T09:03:00+00:00"
+        self.write_lines(self.log, [{"id": "old", "decision": key, "answer": "残す", "decided_at": when}])
+        before = self.log.read_bytes()
+        for _ in range(2):
+            result = self.run_tool("inbox_read.py", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+        self.assertIsNone(json.loads(self.state.read_text())["questions"][question["id"]]["answer"])
+        self.assertEqual(self.log.read_bytes(), before)
+
+    def test_replaying_an_untimed_file_does_not_answer_a_later_handoff(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        original = json.loads(self.inbox.read_text())
+        later = "b1234567-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [original, {**original, "id": later, "ts": "2026-11-14T09:04:00Z"}])
+        file = self.root / "decisions.jsonl"
+        for stamp in ({"decided_at": "2026-11-14T09:03:00Z"}, {}):
+            self.write_lines(file, [{"decision": key, "answer": "{answered_at} 残す", **stamp}])
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("未回答", result.stderr)
+        self.assertEqual(json.loads(self.log.read_text())["answer"], "18:03 残す")
+        self.assertEqual(json.loads(self.answers.read_text())["id"], self.ASK)
+
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:], "--decision", f"{key}=保留")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.log.read_bytes(), self.answers.read_bytes()
+        replay = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
+
+    def test_retry_command_with_inline_and_file_answers_preserves_each_handoff(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        original = json.loads(self.inbox.read_text())
+        regular = {**original, "id": "c1234567-1234-4567-8888-123456789abc", "text": "次に進めますか"}
+        self.write_lines(self.inbox, [original, regular])
+        batch = [args[0], f"{self.ASK},{regular['id']}", *args[2:]]
+        refused = self.run_tool("inbox_read.py", *batch, "--decision", f"{second}=継続", "--note", "初回")
+        retry = shlex.split(refused.stderr.splitlines()[-1])
+        self.write_lines(Path(retry[-1]), [{"decision": first, "answer": "残す"}])
+        later = "b1234567-1234-4567-8888-123456789abc"
+        for command in [retry[2:], [*args, "--decision", f"{first}=調査", "--note", "訂正"]]:
+            result = self.run_tool("inbox_read.py", *command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.write_lines(self.inbox, [original, regular, {**original, "id": later, "ts": "2026-11-14T09:04:00Z"}])
+        result = self.run_tool("inbox_read.py", "answered", later, *args[2:], "--decision", f"{first}=保留",
+                               "--decision", f"{second}=中止")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.log.read_bytes(), self.answers.read_bytes()
+        replay = self.run_tool("inbox_read.py", *retry[2:])
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
+
+    def test_an_untimed_replay_keeps_a_correction_even_when_another_key_determines_the_mark_time(self) -> None:
+        key, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(key, second)
+        file = self.root / "decisions.jsonl"
+        for answer, stamp in (("{answered_at} 残す", "2026-11-14T09:03:00Z"), ("保留", "2026-11-14T09:04:00Z")):
+            self.write_lines(file, [{"decision": key, "answer": answer, "decided_at": stamp},
+                                    {"decision": second, "answer": "削除しない", "decided_at": "2026-11-14T09:05:00Z"}])
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.log.read_bytes(), self.answers.read_bytes()
+        original = json.loads(self.inbox.read_text())
+        later = "b1234567-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [original, {**original, "id": later, "ts": "2026-11-14T09:06:00Z",
+                                               "text": original["text"].replace(second, "")}])
+        self.write_lines(file, [{"decision": key, "answer": "{answered_at} 残す"}])
+        replay = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        pending = self.run_tool("inbox_read.py", "answered", later, *args[2:])
+        self.assertEqual(pending.returncode, 1, pending.stderr)
+        self.assertEqual((self.log.read_bytes(), self.answers.read_bytes()), before)
+
+    def test_an_undated_handoff_needs_its_own_first_answer_before_reusing_the_template(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        report = json.loads(self.inbox.read_text())
+        del report["ts"]
+        self.write_lines(self.inbox, [report])
+        question = self.ask(covers=[key])
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:00:00Z"}
+        self.write_lines(self.log, [old])
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        retry = shlex.split(refused.stderr.splitlines()[-1])
+        self.write_lines(Path(retry[-1]), [{"decision": key, "answer": "残す"}])
+        for _ in range(2):
+            result = self.run_tool("inbox_read.py", *retry[2:])
+            self.assertEqual(result.returncode, 0, result.stderr)
+        saved = json.loads(self.state.read_text())["questions"][question["id"]]
+        self.assertEqual(saved["answer"], "残す")
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], saved["answered_at"])
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], saved["answered_at"]])
+
+    def test_explicit_time_is_preserved_on_an_undated_handoff_even_if_the_answer_matches(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        report = json.loads(self.inbox.read_text())
+        del report["ts"]
+        self.write_lines(self.inbox, [report])
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:00:00Z"}
+        self.write_lines(self.log, [old])
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:05:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when}])
+        for _ in range(2):
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], when])
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_repeated_answer_after_a_new_question_supersedes_the_earlier_decision(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        question = self.ask(covers=[key])
+        data = json.loads(self.state.read_text())
+        data["questions"][question["id"]]["asked_at"] = "2026-11-14T09:04:00Z"
+        self.state.write_text(json.dumps(data))
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:03:00Z"}
+        self.write_lines(self.log, [old])
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:05:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when}])
+        for extra in (["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], when])
+        self.assertEqual(json.loads(self.state.read_text())["questions"][question["id"]]["answered_at"], when)
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_handoff_retry_validates_all_decisions_before_recording_any(self) -> None:
+        first, second = "keep:/w/a", "keep:/w/b"
+        args = self.handoff_args(first, second)
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        commands = [shlex.split(line) for line in refused.stderr.splitlines() if " --decisions-file " in line]
+        template = next(self.root.glob("decisions-*.jsonl"))
+        self.write_lines(template, [{"decision": first, "answer": "残す"},
+                                    {"decision": second, "answer": "残す", "decided_at": self.AT}])
+        results = [self.run_tool(command[1], *command[2:]) for command in commands]
+        result = results[-1]
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.answers.exists())
+        self.assertIn("decided_at", result.stderr)
+
+    def test_repeated_answer_after_a_new_handoff_is_recorded_once_and_reusable(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        old = {"id": "old", "decision": key, "answer": "残す", "decided_at": "2026-11-14T09:00:00Z"}
+        self.write_lines(self.log, [old])
+        file = self.root / "decisions.jsonl"
+        when = "2026-11-14T09:04:00+00:00"
+        self.write_lines(file, [{"decision": key, "answer": "残す", "decided_at": when}])
+        for extra in (["--decision-file", str(file)], ["--decision-file", str(file)], []):
+            result = self.run_tool("inbox_read.py", *args, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)["decided_at"] for line in self.log.read_text().splitlines()],
+                         [old["decided_at"], when])
+        self.assertEqual(json.loads(self.answers.read_text())["ts"], when)
+
+    def test_handoff_does_not_reuse_an_automatic_send_without_provenance(self) -> None:
+        key = "keep:/w/a"
+        args = self.handoff_args(key)
+        self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT, "ask_id": self.ASK}])
+        at = "2026-11-14T09:04:00+00:00"
+        self.write_lines(self.log, [{"id": "old", "decision": key, "answer": "残す", "decided_at": at}])
+        self.write_lines(self.answers, [{"id": self.ASK, "note": "残す", "ts": at, "how": "send"}])
+        before = self.answers.read_bytes()
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(key, refused.stderr)
+        self.assertEqual(self.answers.read_bytes(), before)
+
+    def test_handoff_retry_only_needs_unanswered_keys_and_preserves_the_decision_record(self) -> None:
+        first, second = "keep:/w/a", "remove:/w/b"
+        args = self.handoff_args(first, second)
+        self.write_lines(self.log, [
+            {"id": "a", "decision": first, "answer": "残す", "decided_at": "2026-11-14T09:03:00Z"},
+            {"id": "b", "decision": second, "answer": "保留", "decided_at": "2026-11-14T09:00:00Z"}])
+        refused = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"記録済み: {first}（18:03）", refused.stderr)
+        template = Path(shlex.split(refused.stderr.splitlines()[-1])[-1])
+        self.assertEqual(json.loads(template.read_text()), {"decision": second, "answer": ""})
+        self.assertFalse(self.answers.exists())
+        answer = {"decision": second, "answer": "削除を許可", "decided_at": "2026-11-14T09:04:00Z", "approve": True}
+        before = self.log.read_bytes()
+        for invalid in ([answer, answer], [answer, {"decision": first, "answer": ""}],
+                        [{**answer, "decided_at": self.AT}]):
+            self.write_lines(template, invalid)
+            result = self.run_tool("inbox_read.py", *args, "--decision-file", str(template))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.log.read_bytes(), before)
+            self.assertFalse(self.answers.exists())
+        self.write_lines(template, [answer])
+        result = self.run_tool("inbox_read.py", *args, "--decision-file", str(template))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.answers.read_text())["id"], self.ASK)
+        saved = self.log.read_bytes()
+        first_row, old, latest = map(json.loads, saved.splitlines())
+        self.assertEqual((first_row["id"], old["id"]), ("a", "b"))
+        self.assertTrue(latest["removal"]["approve"])
+        self.assertEqual(latest["decided_at"], "2026-11-14T09:04:00+00:00")
+        retry = self.run_tool("inbox_read.py", *args)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.log.read_bytes(), saved)
 
     def test_saved_handoff_decisions_override_incidental_keys_and_its_note_does_not_become_the_answer(self) -> None:
         text = "残す判断を伺う\n—— 送る直前に道具が足した事実 ——\n報告: merge:repo#1 は回答済み"
@@ -1427,8 +1819,6 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.assertEqual(self.hook().stdout, "")
 
     def test_guard_allows_another_pr_with_the_same_registered_question_header(self) -> None:
-        self.env.update(CLAUDE_CODE_SESSION_ID="lead-session", ORCA_WORKTREE_ID="repo::/w/lead",
-                        ORCA_WORKTREE_PATH="/w/lead")
         original = {**self.question, "question": "公開しますか？ https://github.com/Eotel/skills/pull/237",
                     "context": "関連課題 https://github.com/Eotel/skills/issues/238 手順 https://sites.google.com/view/release"}
         self.write_lines(self.inbox, [
@@ -1448,11 +1838,11 @@ assert writer is not None and writer.wait(timeout=10) == 0
                                                            "question": original["question"], "asked_at": self.AT}))
                 self.assertEqual(register.returncode, 0, register.stderr)
                 self.question = {**original, "question": "公開しますか？ https://github.com/Eotel/skills/pull/241"}
-                self.assertEqual(self.hook().stdout, "")
+                self.assertEqual(self.hourly_asks(self.question, "toolu_pr").stdout, "")
         self.question = {**original,
                          "question": f"ask {self.ASK}:1 公開しますか？ https://github.com/Eotel/skills/pull/237/files",
                          "context": "比較表 https://sites.google.com/view/project-reference"}
-        reason = json.loads(self.hook().stdout)["hookSpecificOutput"]
+        reason = json.loads(self.hourly_asks(self.question, "toolu_pr").stdout)["hookSpecificOutput"]
         self.assertEqual(reason["permissionDecision"], "deny")
         self.assertIn("worker の回答「公開する」", reason["permissionDecisionReason"])
 
@@ -1738,6 +2128,875 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.write_lines(self.claims, [{"id": self.ASK, "by": "/w/hourly", "ts": self.AT},
                                        {"id": self.ASK + ":1", "by": "/w/lead", "ts": self.AT}])
         self.assertEqual(self.hook().stdout, "")
+
+    def test_answer_waits_for_in_flight_delivery_before_recording(self) -> None:
+        question = self.ask()
+        answer = self.root / "answer.txt"
+        answer.write_text("待つ")
+        lock = self.root / "inbox.jsonl.auto-proceed" / "answer.lock"
+        lock.parent.mkdir(exist_ok=True)
+        sender = self.root / "send"
+        sender.write_text(f"#!{sys.executable}\nimport fcntl\n"
+                          f"with open({str(lock)!r}) as handle:\n"
+                          "    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)\nprint('sent: ok')\n")
+        sender.chmod(0o755)
+        args = [sys.executable, str(SCRIPTS / "hourly_state.py"), "answered", "--id", question["id"],
+                "--answer-file", str(answer), "--answered-at", self.AT, "--send", str(sender)]
+        with lock.open("a") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            with subprocess.Popen(args, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
+                    self.assertFalse(self.answers.exists())
+                finally:
+                    fcntl.flock(stream, fcntl.LOCK_UN)
+                _, error = proc.communicate(timeout=15)
+                self.assertIn("sent: ok", error)
+
+    def test_conflicting_answer_blocks_manual_delivery(self) -> None:
+        ask = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [{**ask, "questions": [self.question, self.question]}])
+        self.write_lines(self.answers, [{
+            "id": f"{self.ASK}:1", "ts": self.AT, "how": "hourly_state.py answered", "note": "待つ",
+            "sender": {"worktree": "/w/hourly", "session": "hourly-session"},
+        }, {"id": f"{self.ASK}:1", "ts": self.AT, "how": "send", "note": "待つ"}])
+        question = self.ask()
+        answer = self.root / "answer.txt"
+        answer.write_text("1: 公開する\n2: 通知する", encoding="utf-8")
+        held = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                             "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/false")
+        self.assertIn("一致しないため自動配達を保留", held.stderr)
+        hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        reason = json.loads(self.run_tool("stop_check.py", stdin=json.dumps(hook)).stdout)["reason"]
+        self.assertNotIn("--answer-file", reason)
+        self.assertIn("待つ", reason)
+        self.assertIn("--replace-reason-file", reason)
+
+    def test_retry_uses_part_correction_after_unsent_whole_answer(self) -> None:
+        ask = json.loads(self.inbox.read_text())
+        self.write_lines(self.inbox, [{**ask, "questions": [self.question, self.question]}])
+        answer, why = self.root / "answer.txt", self.root / "reason.txt"
+        why.write_text("訂正", encoding="utf-8")
+        for key, body, flags in [(self.KEY, "1: 公開する\n2: 通知する", []),
+                                 (f"{self.KEY}:1", "待つ", ["--replace-reason-file", str(why)])]:
+            question = self.ask(key=key, covers=[key])
+            answer.write_text(body, encoding="utf-8")
+            failed = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                                   "--answer-file", str(answer), "--answered-at", self.AT, "--send", "/bin/false", *flags)
+            self.assertIn("配達に失敗", failed.stderr)
+        hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        reason = json.loads(self.run_tool("stop_check.py", stdin=json.dumps(hook)).stdout)["reason"]
+        self.assertNotIn("--replace-reason-file", reason)
+        self.assertIn(f"{self.ASK}:1", reason.split("--ask ")[1])
+        path = Path(shlex.split(reason.split("--file ", 1)[1])[0])
+        self.assertEqual(path.read_text().strip(), "1: 待つ\n2: 通知する")
+
+    def test_answered_delivers_lane_ask_and_stop_hook_blocks_until_delivered(self) -> None:
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        send_log = self.root / "send-calls.jsonl"
+        send_mode = self.root / "send-mode.txt"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            f"mode = Path({str(send_mode)!r}).read_text(encoding='utf-8').strip()\n"
+            "if mode == 'fail':\n"
+            "    print('FAILED: lane busy')\n"
+            "    sys.exit(1)\n"
+            "args = sys.argv[1:]\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            "answer = Path(args[args.index('--answer-file') + 1]).read_text(encoding='utf-8').strip()\n"
+            "answer_sync.record(ask_ids, answer, 'send')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        question = self.ask()
+        answer_file = self.root / "answer.txt"
+        answer_file.write_text("公開する", encoding="utf-8")
+
+        send_mode.write_text("fail", encoding="utf-8")
+        failed = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                               "--answer-file", str(answer_file), "--answered-at", self.AT)
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertIn("/w/worker", failed.stderr)
+        self.assertIn(f"{self.ASK}:1", failed.stderr)
+        self.assertIn(str(fake_send), failed.stderr)
+        delivered = [row for row in map(json.loads, self.answers.read_text(encoding="utf-8").splitlines())
+                     if row.get("how") == "send"]
+        self.assertEqual(delivered, [])
+
+        stop_hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        blocked = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(blocked.returncode, 0, blocked.stderr)
+        self.assertEqual(json.loads(blocked.stdout)["decision"], "block")
+        self.assertIn(self.ASK, json.loads(blocked.stdout)["reason"])
+
+        send_mode.write_text("ok", encoding="utf-8")
+        succeeded = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                                  "--answer-file", str(answer_file), "--answered-at", self.AT)
+        self.assertEqual(succeeded.returncode, 0, succeeded.stderr)
+        self.assertIn("sent: turn_started", succeeded.stderr)
+        delivered = [row for row in map(json.loads, self.answers.read_text(encoding="utf-8").splitlines())
+                     if row.get("how") == "send"]
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0]["id"], f"{self.ASK}:1")
+
+        # Re-running answered does not double-send once delivered.
+        before_count = len(send_log.read_text(encoding="utf-8").splitlines())
+        repeat = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                               "--answer-file", str(answer_file), "--answered-at", self.AT)
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), before_count)
+
+        allowed = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stdout.strip(), "")
+
+    def test_answered_preserves_backlog_pair_restriction_and_sends_both_parts(self) -> None:
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        send_log = self.root / "send-calls.jsonl"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "args = sys.argv[1:]\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            "answer = Path(args[args.index('--answer-file') + 1]).read_text(encoding='utf-8').strip()\n"
+            "answer_sync.record(ask_ids, answer, 'send')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        pair_ask = "b1234567-1234-4567-8888-123456789abc"
+        supplement = {"question": "補足はありますか？", "header": "補足", "multiSelect": False,
+                      "options": [{"label": "補足なし", "description": "そのまま投稿"}]}
+        self.write_lines(self.inbox, [{
+            "id": pair_ask, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "Backlog 投稿確認",
+            "backlog_report": {"phase": "review", "space": "spindd.backlog.com", "key": "PROJ-1", "report": "r1"},
+            "questions": [self.question, supplement],
+        }])
+        question = self.ask(key=f"answer:worker::{pair_ask}", covers=[f"answer:worker::{pair_ask}"])
+        answer_file = self.root / "pair-answer.txt"
+        answer_file.write_text("公開する\n補足なし", encoding="utf-8")
+
+        # Without a paired AskUserQuestion receipt in ask-answers, approval restriction prevents auto-send.
+        blocked = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                                "--answer-file", str(answer_file), "--answered-at", self.AT)
+        self.assertEqual(blocked.returncode, 0, blocked.stderr)
+        self.assertFalse(send_log.exists())
+
+        # Once the paired receipt exists, answered delivers both :1 and :2 together.
+        sender = {"worktree": "/w/hourly", "session": "hourly-session", "call": "toolu_pair"}
+        self.write_lines(self.answers, [
+            {"id": f"{pair_ask}:1", "ts": self.AT, "how": "hourly_state.py answered", "note": "公開する", "sender": sender},
+            {"id": f"{pair_ask}:2", "ts": self.AT, "how": "hourly_state.py answered", "note": "補足なし", "sender": sender},
+        ])
+        delivered = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                                  "--answer-file", str(answer_file), "--answered-at", self.AT)
+        self.assertEqual(delivered.returncode, 0, delivered.stderr)
+        calls = [json.loads(row) for row in send_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertIn(f"{pair_ask}:1,{pair_ask}:2", calls[0])
+        records = [row for row in map(json.loads, self.answers.read_text(encoding="utf-8").splitlines())
+                   if row.get("how") == "send"]
+        self.assertEqual([row["id"] for row in records], [f"{pair_ask}:1", f"{pair_ask}:2"])
+
+    def test_answered_treats_limited_exit_3_as_delivered_without_prompting_resend(self) -> None:
+        fake_bin = self.root / "bin-limited"
+        fake_bin.mkdir()
+        send_log = self.root / "limited-send.jsonl"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "args = sys.argv[1:]\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            "answer = Path(args[args.index('--answer-file') + 1]).read_text(encoding='utf-8').strip()\n"
+            "answer_sync.record(ask_ids, answer, 'send')\n"
+            "print(\"LIMITED: You've hit your weekly limit · resets 14:00; 利用上限により turn は停止中\")\n"
+            "sys.exit(3)\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        question = self.ask()
+        answer_file = self.root / "answer-limited.txt"
+        answer_file.write_text("公開する", encoding="utf-8")
+
+        first = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                              "--answer-file", str(answer_file), "--answered-at", self.AT)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("利用上限で処理停止中", first.stderr)
+        self.assertIn("再送不要", first.stderr)
+        self.assertNotIn("配達に失敗しました", first.stderr)
+        self.assertNotIn("再実行:", first.stderr)
+        self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        repeat = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                               "--answer-file", str(answer_file), "--answered-at", self.AT)
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        stop_hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        allowed = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stdout.strip(), "")
+
+    def test_backlog_pair_delivers_authoritative_approval_notes_even_when_input_differs(self) -> None:
+        fake_bin = self.root / "bin-pair-auth"
+        fake_bin.mkdir()
+        delivered_texts = self.root / "pair-delivered.jsonl"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            "args = sys.argv[1:]\n"
+            "sent_body = Path(args[args.index('--file') + 1]).read_text(encoding='utf-8').strip()\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            f"with Path({str(delivered_texts)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({'ask_ids': ask_ids, 'body': sent_body}, ensure_ascii=False) + '\\n')\n"
+            "answer_sync.record(ask_ids, sent_body, 'send')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        pair_ask = "c1234567-1234-4567-8888-123456789abc"
+        supplement = {"question": "補足はありますか？", "header": "補足", "multiSelect": False,
+                      "options": [{"label": "補足なし", "description": "そのまま"}]}
+        self.write_lines(self.inbox, [{
+            "id": pair_ask, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "Backlog 投稿確認",
+            "backlog_report": {"phase": "review", "space": "sample.backlog.com", "key": "PROJ-9", "report": "r9"},
+            "questions": [self.question, supplement],
+        }])
+        sender = {"worktree": "/w/hourly", "session": "hourly-session", "call": "toolu_pair_auth"}
+        self.write_lines(self.answers, [
+            {"id": f"{pair_ask}:1", "ts": self.AT, "how": "hourly_state.py answered", "note": "待つ", "sender": sender},
+            {"id": f"{pair_ask}:2", "ts": self.AT, "how": "hourly_state.py answered", "note": "補足なし", "sender": sender},
+        ])
+        question = self.ask(key=f"answer:worker::{pair_ask}", covers=[f"answer:worker::{pair_ask}"])
+        mismatched = self.root / "mismatched.txt"
+        mismatched.write_text("公開する\n補足なし", encoding="utf-8")
+
+        result = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                               "--answer-file", str(mismatched), "--answered-at", self.AT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sent = json.loads(delivered_texts.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(sent["ask_ids"], [f"{pair_ask}:1", f"{pair_ask}:2"])
+        self.assertIn("待つ", sent["body"])
+        self.assertIn("補足なし", sent["body"])
+        self.assertNotIn("公開する", sent["body"])
+
+    def test_reissued_ask_skips_auto_delivery_and_unblocks_stop_hook(self) -> None:
+        fake_bin = self.root / "bin-reissued"
+        fake_bin.mkdir()
+        send_log = self.root / "reissued-send.jsonl"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        newer_ask = "d1234567-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+             "text": "公開しますか？", "questions": [self.question]},
+            {"id": newer_ask, "ts": "2026-11-14T09:00:30Z", "kind": "ask", "worktree": "worker",
+             "text": f"前提が変わりました（前の ask {self.ASK[:8]} は中止候補）", "questions": [self.question]},
+        ])
+        question = self.ask()
+        answer_file = self.root / "reissued-answer.txt"
+        answer_file.write_text("公開する", encoding="utf-8")
+
+        result = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                               "--answer-file", str(answer_file), "--answered-at", self.AT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(send_log.exists())
+        self.assertIn(newer_ask[:8], result.stderr)
+
+        stop_hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        stopped = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        payload = json.loads(stopped.stdout) if stopped.stdout.strip() else {}
+        self.assertNotEqual(payload.get("decision"), "block")
+        self.assertIn(newer_ask, payload.get("systemMessage", ""))
+
+    def test_same_second_correction_delivers_and_blocks_stop_hook_until_sent(self) -> None:
+        fake_bin = self.root / "bin-same-sec"
+        fake_bin.mkdir()
+        send_log = self.root / "same-sec-send.jsonl"
+        send_mode = self.root / "same-sec-mode.txt"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            f"with Path({str(send_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            f"if Path({str(send_mode)!r}).read_text(encoding='utf-8').strip() == 'fail':\n"
+            "    print('FAILED: busy')\n"
+            "    sys.exit(1)\n"
+            "args = sys.argv[1:]\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            "answer = Path(args[args.index('--answer-file') + 1]).read_text(encoding='utf-8').strip()\n"
+            f"answer_sync.record(ask_ids, answer, 'send', at={self.AT!r})\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        question = self.ask()
+        first_answer = self.root / "first.txt"
+        first_answer.write_text("公開する", encoding="utf-8")
+        send_mode.write_text("ok", encoding="utf-8")
+        res1 = self.run_tool("hourly_state.py", "answered", "--id", question["id"],
+                             "--answer-file", str(first_answer), "--answered-at", self.AT)
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # Simulate same-second correction in ask-answers & hourly-state while send fails.
+        second_answer = self.root / "second.txt"
+        second_answer.write_text("中止する", encoding="utf-8")
+        reason_file = self.root / "reason.txt"
+        reason_file.write_text("訂正", encoding="utf-8")
+        send_mode.write_text("fail", encoding="utf-8")
+        # Pin stamp() to self.AT so correction shares exact same second as the earlier delivery.
+        probe = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={self.AT!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {question['id']!r}, "
+            f"'--answer-file', {str(second_answer)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(reason_file)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), 2)
+
+        stop_hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        blocked = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(blocked.returncode, 0, blocked.stderr)
+        self.assertEqual(json.loads(blocked.stdout)["decision"], "block")
+
+    def test_answered_many_sends_only_undelivered_parts_numbered_and_handles_record_only_failure(self) -> None:
+        fake_bin = self.root / "bin-multi"
+        fake_bin.mkdir()
+        sent_records = self.root / "multi-sent.jsonl"
+        send_mode = self.root / "multi-mode.txt"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            "args = sys.argv[1:]\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            "body = Path(args[args.index('--file') + 1]).read_text(encoding='utf-8').strip()\n"
+            f"with Path({str(sent_records)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({'ask_ids': ask_ids, 'body': body}, ensure_ascii=False) + '\\n')\n"
+            f"mode = Path({str(send_mode)!r}).read_text(encoding='utf-8').strip()\n"
+            "if mode == 'record_failed':\n"
+            "    print('FAILED: 本文は送信済みですが、回答を記録できませんでした（ask x）: lock error')\n"
+            "    print('回答の記録だけを再試行するコマンド: inbox record-sent-answer --ask x')\n"
+            "    sys.exit(1)\n"
+            "answer_sync.record(ask_ids, body, 'send')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        self.write_lines(self.inbox, [{
+            "id": self.ASK, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "2問あります", "questions": [self.question, self.question],
+        }])
+        q1 = self.ask(key=f"answer:worker::{self.ASK}:1", covers=[f"answer:worker::{self.ASK}:1"])
+        q2 = self.ask(key=f"answer:worker::{self.ASK}:2", covers=[f"answer:worker::{self.ASK}:2"])
+        self.write_lines(self.answers, [
+            {"id": f"{self.ASK}:1", "ts": self.AT, "how": "send", "note": "一問目の答え"},
+        ])
+        send_mode.write_text("ok", encoding="utf-8")
+        batch = "\n".join([
+            json.dumps({"id": q2["id"], "answer": "二問目の答え", "answered_at": self.AT}, ensure_ascii=False),
+            json.dumps({"id": q1["id"], "answer": "一問目の答え", "answered_at": self.AT}, ensure_ascii=False),
+        ])
+        res = self.run_tool("hourly_state.py", "answered-many", stdin=batch)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        sent = [json.loads(row) for row in sent_records.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["ask_ids"], [f"{self.ASK}:2"])
+        self.assertEqual(sent[0]["body"], "2: 二問目の答え")
+
+        # Record-only failure after body was sent must NOT prompt resending the body via send.
+        other_ask = "e1234567-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": other_ask, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "確認", "questions": [self.question],
+        }])
+        q3 = self.ask(key=f"answer:worker::{other_ask}", covers=[f"answer:worker::{other_ask}"])
+        ans3 = self.root / "ans3.txt"
+        ans3.write_text("承認する", encoding="utf-8")
+        send_mode.write_text("record_failed", encoding="utf-8")
+        rec_fail = self.run_tool("hourly_state.py", "answered", "--id", q3["id"],
+                                 "--answer-file", str(ans3), "--answered-at", self.AT)
+        self.assertEqual(rec_fail.returncode, 0, rec_fail.stderr)
+        self.assertIn("再送不要", rec_fail.stderr)
+        self.assertIn("inbox record-sent-answer", rec_fail.stderr)
+        self.assertNotIn("再実行:", rec_fail.stderr)
+        stop_hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        rec_stop = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(rec_stop.returncode, 0, rec_stop.stderr)
+        reason = json.loads(rec_stop.stdout)["reason"]
+        self.assertIn("inbox record-sent-answer", reason)
+        self.assertIn("再送せず記録を再試行", reason)
+
+    def test_backlog_pair_corrections_and_latest_superseding_correction_unblock_stop(self) -> None:
+        fake_bin = self.root / "bin-r2"
+        fake_bin.mkdir()
+        sent_log = self.root / "r2-sent.jsonl"
+        send_mode = self.root / "r2-mode.txt"
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            "args = sys.argv[1:]\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            "body = Path(args[args.index('--file') + 1]).read_text(encoding='utf-8').strip()\n"
+            f"with Path({str(sent_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({'ask_ids': ask_ids, 'body': body}, ensure_ascii=False) + '\\n')\n"
+            f"if Path({str(send_mode)!r}).read_text(encoding='utf-8').strip() == 'fail':\n"
+            "    print('FAILED: busy')\n"
+            "    sys.exit(1)\n"
+            "answer_sync.record(ask_ids, body, 'send')\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+        send_mode.write_text("ok", encoding="utf-8")
+
+        # 1. Backlog pair: whole-ask correction delivers new approval (not stale one).
+        pair_ask = "f1234567-1234-4567-8888-123456789abc"
+        supplement = {"question": "補足はありますか？", "header": "補足", "multiSelect": False,
+                      "options": [{"label": "補足なし", "description": "そのまま"}]}
+        self.write_lines(self.inbox, [{
+            "id": pair_ask, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "Backlog 投稿確認",
+            "backlog_report": {"phase": "review", "space": "sample.backlog.com", "key": "PROJ-10", "report": "r10"},
+            "questions": [self.question, supplement],
+        }])
+        sender = {"worktree": "/w/hourly", "session": "hourly-session", "call": "toolu_r2"}
+        self.write_lines(self.answers, [
+            {"id": f"{pair_ask}:1", "ts": self.AT, "how": "hourly_state.py answered", "note": "公開する", "sender": sender},
+            {"id": f"{pair_ask}:2", "ts": self.AT, "how": "hourly_state.py answered", "note": "補足なし", "sender": sender},
+        ])
+        q_whole = self.ask(key=f"answer:worker::{pair_ask}", covers=[f"answer:worker::{pair_ask}"])
+        q_part1 = self.ask(key=f"answer:worker::{pair_ask}:1", covers=[f"answer:worker::{pair_ask}:1"])
+        ans1 = self.root / "p1.txt"
+        ans1.write_text("公開する\n補足なし", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q_whole["id"],
+                                       "--answer-file", str(ans1), "--answered-at", self.AT).returncode, 0)
+        # Whole-ask correction -> delivers 待つ / 補足なし.
+        ans2 = self.root / "p2.txt"
+        ans2.write_text("待つ\n補足なし", encoding="utf-8")
+        reason = self.root / "r2-reason.txt"
+        reason.write_text("訂正", encoding="utf-8")
+        corr = self.run_tool("hourly_state.py", "answered", "--id", q_whole["id"],
+                             "--answer-file", str(ans2), "--answered-at", self.AT,
+                             "--replace-reason-file", str(reason))
+        self.assertEqual(corr.returncode, 0, corr.stderr)
+        sends = [json.loads(row) for row in sent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("待つ", sends[-1]["body"])
+        self.assertNotIn("公開する", sends[-1]["body"])
+
+        # Part-1-only correction after delivery succeeds cleanly without failing on unchanged part-2.
+        ans3 = self.root / "p3.txt"
+        ans3.write_text("保留する", encoding="utf-8")
+        part_corr = self.run_tool("hourly_state.py", "answered", "--id", q_part1["id"],
+                                  "--answer-file", str(ans3), "--answered-at", self.AT,
+                                  "--replace-reason-file", str(reason))
+        self.assertEqual(part_corr.returncode, 0, part_corr.stderr)
+        self.assertIn("sent: turn_started", part_corr.stderr)
+        sends = [json.loads(row) for row in sent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("保留する", sends[-1]["body"])
+
+        # 2. Intermediate undelivered correction superseded by a later delivered correction allows Stop hook.
+        normal_ask = "a9999999-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": normal_ask, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "確認", "questions": [self.question],
+        }])
+        q_norm = self.ask(key=f"answer:worker::{normal_ask}", covers=[f"answer:worker::{normal_ask}"])
+        f_prep = self.root / "prep.txt"
+        f_prep.write_text("準備する", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q_norm["id"],
+                                       "--answer-file", str(f_prep), "--answered-at", self.AT).returncode, 0)
+        send_mode.write_text("fail", encoding="utf-8")
+        f_pub = self.root / "pub.txt"
+        f_pub.write_text("公開する", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q_norm["id"],
+                                       "--answer-file", str(f_pub), "--answered-at", self.AT,
+                                       "--replace-reason-file", str(reason)).returncode, 0)
+        send_mode.write_text("ok", encoding="utf-8")
+        f_stop = self.root / "stop.txt"
+        f_stop.write_text("中止する", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q_norm["id"],
+                                       "--answer-file", str(f_stop), "--answered-at", self.AT,
+                                       "--replace-reason-file", str(reason)).returncode, 0)
+        stop_hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        allowed = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stdout.strip(), "")
+
+    def test_follow_up_edge_cases_mismatch_hold_record_failure_dedup_and_part1_stop_unblock(self) -> None:
+        import shlex
+
+        fake_bin = self.root / "bin-edge"
+        fake_bin.mkdir()
+        sent_log = self.root / "edge-sent.jsonl"
+        send_mode = self.root / "edge-mode.txt"
+        send_at = self.root / "edge-at.txt"
+        send_at.write_text(self.AT, encoding="utf-8")
+        fake_send = fake_bin / "send"
+        fake_send.write_text(
+            f"#!{sys.executable}\nimport json, shlex, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import answer_sync\n"
+            "args = sys.argv[1:]\n"
+            "ask_ids = args[args.index('--ask') + 1].split(',')\n"
+            "body = Path(args[args.index('--file') + 1]).read_text(encoding='utf-8').strip()\n"
+            f"with Path({str(sent_log)!r}).open('a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({'ask_ids': ask_ids, 'body': body}, ensure_ascii=False) + '\\n')\n"
+            f"mode = Path({str(send_mode)!r}).read_text(encoding='utf-8').strip()\n"
+            "if mode == 'fail':\n"
+            "    print('FAILED: busy')\n"
+            "    sys.exit(1)\n"
+            "if mode == 'record_failed':\n"
+            "    retry = ['/bin/inbox', 'record-sent-answer', *(f'--ask={a}' for a in ask_ids), "
+            f"'--at={self.AT}', f'--answer={{body}}', '--terminal=t1']\n"
+            "    print('FAILED: 本文は送信済みですが、回答を記録できませんでした: lock error')\n"
+            "    print(f'回答の記録だけを再試行するコマンド: {shlex.join(retry)}')\n"
+            "    sys.exit(1)\n"
+            f"at_val = Path({str(send_at)!r}).read_text(encoding='utf-8').strip() or None\n"
+            "answer_sync.record(ask_ids, body, 'send', at=at_val)\n"
+            "print('sent: turn_started')\n",
+            encoding="utf-8",
+        )
+        fake_send.chmod(0o755)
+        self.env["ORCA_BRIEFS_BIN"] = str(fake_bin)
+
+        # 1. Multi-question normal ask: whole-ask record mismatch holds delivery without --replace-reason-file.
+        ask_mis = "b1111111-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_mis, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "2問確認", "questions": [self.question, self.question],
+        }])
+        self.write_lines(self.answers, [{
+            "id": ask_mis, "ts": self.AT, "how": "hourly_state.py answered", "note": "1: 待つ\n2: 補足なし",
+            "sender": {"worktree": "/w/hourly", "session": "hourly-session"},
+        }])
+        q_mis = self.ask(key=f"answer:worker::{ask_mis}", covers=[f"answer:worker::{ask_mis}"])
+        ans_mis = self.root / "mis.txt"
+        ans_mis.write_text("1: 公開する\n2: 補足なし", encoding="utf-8")
+        send_mode.write_text("ok", encoding="utf-8")
+        res_mis = self.run_tool("hourly_state.py", "answered", "--id", q_mis["id"],
+                                "--answer-file", str(ans_mis), "--answered-at", self.AT)
+        self.assertEqual(res_mis.returncode, 0, res_mis.stderr)
+        self.assertIn("一致しないため自動配達を保留", res_mis.stderr)
+        self.assertFalse(sent_log.exists())
+
+        # 2. Record-only failure: (a) batch send -> single-part retry suppresses resend & keeps valid multi-line recovery;
+        # (b) revert-to-same-text correction (公開する -> 待つ -> 公開する) is NOT suppressed by stale failure;
+        # (c) legacy record-failures.json without digest/answer_index still suppresses resend.
+        ask_multi = "b2222222-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_multi, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "2問再試行", "questions": [self.question, self.question],
+        }])
+        self.answers.write_text("", encoding="utf-8")
+        self.state.unlink()
+        qm1 = self.ask(key=f"answer:worker::{ask_multi}:1", covers=[f"answer:worker::{ask_multi}:1"])
+        qm2 = self.ask(key=f"answer:worker::{ask_multi}:2", covers=[f"answer:worker::{ask_multi}:2"])
+        send_mode.write_text("record_failed", encoding="utf-8")
+        batch = "\n".join([
+            json.dumps({"id": qm1["id"], "answer": "一問目の答え", "answered_at": self.AT}, ensure_ascii=False),
+            json.dumps({"id": qm2["id"], "answer": "二問目の答え", "answered_at": self.AT}, ensure_ascii=False),
+        ])
+        res_batch = self.run_tool("hourly_state.py", "answered-many", stdin=batch)
+        self.assertEqual(res_batch.returncode, 0, res_batch.stderr)
+        self.assertEqual(len(sent_log.read_text(encoding="utf-8").splitlines()), 1)
+        # Saved recovery command must remain valid shlex even with multi-line --answer.
+        failures_file = self.state.parent / "answer-deliveries" / "record-failures.json"
+        saved_failures = json.loads(failures_file.read_text(encoding="utf-8"))
+        rec_cmd = saved_failures[f"{ask_multi}:1"]["recovery"]
+        parsed_argv = shlex.split(rec_cmd)
+        self.assertIn("--answer=1: 一問目の答え\n2: 二問目の答え", parsed_argv)
+        # Re-running single part qm1 must NOT resend.
+        ans_m1 = self.root / "ans-m1.txt"
+        ans_m1.write_text("一問目の答え", encoding="utf-8")
+        res_m1 = self.run_tool("hourly_state.py", "answered", "--id", qm1["id"],
+                               "--answer-file", str(ans_m1), "--answered-at", self.AT)
+        self.assertEqual(res_m1.returncode, 0, res_m1.stderr)
+        self.assertIn("再送不要", res_m1.stderr)
+        self.assertEqual(len(sent_log.read_text(encoding="utf-8").splitlines()), 1)
+        # Stop hook also outputs the complete multi-line recovery command.
+        stop_hook = {"hook_event_name": "Stop", "cwd": "/w/hourly", "session_id": "hourly-session"}
+        rec_stop = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertIn("2: 二問目の答え", json.loads(rec_stop.stdout)["reason"])
+
+        # (b) 公開する (record_failed) -> 待つ (ok) -> 公開する (must send 3rd time, not suppressed by 1st failure).
+        ask_rev = "b2222223-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_rev, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "往復訂正", "questions": [self.question],
+        }])
+        self.answers.write_text("", encoding="utf-8")
+        self.state.unlink()
+        sent_log.write_text("", encoding="utf-8")
+        q_rev = self.ask(key=f"answer:worker::{ask_rev}", covers=[f"answer:worker::{ask_rev}"])
+        f_pub = self.root / "rev-pub.txt"
+        f_pub.write_text("公開する", encoding="utf-8")
+        f_wait = self.root / "rev-wait.txt"
+        f_wait.write_text("待つ", encoding="utf-8")
+        f_reason = self.root / "rev-reason.txt"
+        f_reason.write_text("訂正", encoding="utf-8")
+        send_mode.write_text("record_failed", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q_rev["id"],
+                                       "--answer-file", str(f_pub), "--answered-at", self.AT).returncode, 0)
+        send_mode.write_text("ok", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q_rev["id"],
+                                       "--answer-file", str(f_wait), "--answered-at", self.AT,
+                                       "--replace-reason-file", str(f_reason)).returncode, 0)
+        send_mode.write_text("fail", encoding="utf-8")
+        res_back = self.run_tool("hourly_state.py", "answered", "--id", q_rev["id"],
+                                 "--answer-file", str(f_pub), "--answered-at", self.AT,
+                                 "--replace-reason-file", str(f_reason))
+        self.assertEqual(res_back.returncode, 0, res_back.stderr)
+        self.assertEqual(len(sent_log.read_text(encoding="utf-8").splitlines()), 3)
+        self.assertIn("再実行:", res_back.stderr)
+        stop_after_back = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        stop_reason = json.loads(stop_after_back.stdout)["reason"]
+        self.assertNotIn("record-sent-answer", stop_reason)
+
+        # (c) Legacy record-failures.json (no digest/answer_index/part_text) still suppresses resend.
+        ask_leg = "b2222224-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_leg, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "旧履歴", "questions": [self.question],
+        }])
+        self.answers.write_text("", encoding="utf-8")
+        self.state.unlink()
+        sent_log.write_text("", encoding="utf-8")
+        q_leg = self.ask(key=f"answer:worker::{ask_leg}", covers=[f"answer:worker::{ask_leg}"])
+        failures_file.write_text(json.dumps({
+            f"{ask_leg}:1": {
+                "session": "hourly-session",
+                "recovery": f"/bin/inbox record-sent-answer --ask={ask_leg}:1 --answer=承認する",
+                "output": f"回答の記録だけを再試行するコマンド: /bin/inbox record-sent-answer --ask={ask_leg}:1 --answer=承認する",
+                "at": self.AT,
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        f_ok = self.root / "leg-ok.txt"
+        f_ok.write_text("承認する", encoding="utf-8")
+        send_mode.write_text("ok", encoding="utf-8")
+        res_leg = self.run_tool("hourly_state.py", "answered", "--id", q_leg["id"],
+                                "--answer-file", str(f_ok), "--answered-at", self.AT)
+        self.assertEqual(res_leg.returncode, 0, res_leg.stderr)
+        self.assertIn("再送不要", res_leg.stderr)
+        self.assertEqual(sent_log.read_text(encoding="utf-8").strip(), "")
+
+        # 3. Backlog pair: whole-ask correction followed by part-1-only correction delivers latest pair & unblocks Stop hook.
+        pair_ask = "b3333333-1234-4567-8888-123456789abc"
+        supplement = {"question": "補足はありますか？", "header": "補足", "multiSelect": False,
+                      "options": [{"label": "補足なし", "description": "そのまま"}]}
+        self.write_lines(self.inbox, [{
+            "id": pair_ask, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "Backlog 投稿確認",
+            "backlog_report": {"phase": "review", "space": "sample.backlog.com", "key": "PROJ-30", "report": "r30"},
+            "questions": [self.question, supplement],
+        }])
+        sender = {"worktree": "/w/hourly", "session": "hourly-session", "call": "toolu_pair"}
+        self.write_lines(self.answers, [
+            {"id": f"{pair_ask}:1", "ts": self.AT, "how": "hourly_state.py answered", "note": "公開する", "sender": sender},
+            {"id": f"{pair_ask}:2", "ts": self.AT, "how": "hourly_state.py answered", "note": "補足なし", "sender": sender},
+        ])
+        self.state.unlink()
+        sent_log.write_text("", encoding="utf-8")
+        q_whole = self.ask(key=f"answer:worker::{pair_ask}", covers=[f"answer:worker::{pair_ask}"])
+        q1 = self.ask(key=f"answer:worker::{pair_ask}:1", covers=[f"answer:worker::{pair_ask}:1"])
+        send_mode.write_text("ok", encoding="utf-8")
+        t2 = "2026-11-14T09:05:00+00:00"
+        t3 = "2026-11-14T09:10:00+00:00"
+        f_init = self.root / "pair-init.txt"
+        f_init.write_text("公開する\n補足なし", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", q_whole["id"],
+                                       "--answer-file", str(f_init), "--answered-at", self.AT).returncode, 0)
+        # Whole-ask correction at t2.
+        send_at.write_text(t2, encoding="utf-8")
+        f_wcorr = self.root / "pair-wcorr.txt"
+        f_wcorr.write_text("待つ\n補足なし", encoding="utf-8")
+        corr_w = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={t2!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q_whole['id']!r}, "
+            f"'--answer-file', {str(f_wcorr)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr_w.returncode, 0, corr_w.stderr)
+        # Part-1-only correction at t3 after whole-ask correction.
+        send_at.write_text(t3, encoding="utf-8")
+        f_p1 = self.root / "pair-p1.txt"
+        f_p1.write_text("中止する", encoding="utf-8")
+        corr_p1 = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={t3!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q1['id']!r}, "
+            f"'--answer-file', {str(f_p1)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr_p1.returncode, 0, corr_p1.stderr)
+        sends = [json.loads(row) for row in sent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(sends), 3, sends)
+        self.assertEqual(sends[-1]["body"], "1: 中止する\n2: 補足なし")
+        allowed = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stdout.strip(), "", allowed.stdout)
+
+        # 4. Backlog pair: (a) part-1 correction record-only failure does NOT resend on retry despite earlier part-2 delivery;
+        # (b) numbered multiline supplement delivers & unblocks, while ambiguous unnumbered 3-line correction blocks Stop.
+        t4 = "2026-11-14T09:15:00+00:00"
+        f_p1_fail = self.root / "pair-p1-fail.txt"
+        f_p1_fail.write_text("保留する", encoding="utf-8")
+        send_mode.write_text("record_failed", encoding="utf-8")
+        send_at.write_text(t4, encoding="utf-8")
+        corr_p1_fail = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={t4!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q1['id']!r}, "
+            f"'--answer-file', {str(f_p1_fail)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr_p1_fail.returncode, 0, corr_p1_fail.stderr)
+        count_after_fail = len(sent_log.read_text(encoding="utf-8").splitlines())
+        retry_p1 = self.run_tool("hourly_state.py", "answered", "--id", q1["id"],
+                                 "--answer-file", str(f_p1_fail), "--answered-at", self.AT)
+        self.assertEqual(retry_p1.returncode, 0, retry_p1.stderr)
+        self.assertIn("再送不要", retry_p1.stderr)
+        self.assertEqual(len(sent_log.read_text(encoding="utf-8").splitlines()), count_after_fail)
+
+        t5 = "2026-11-14T09:20:00+00:00"
+        f_multi_sup = self.root / "pair-multi-sup.txt"
+        f_multi_sup.write_text("1: 待つ\n2: 補足1行目\n補足2行目", encoding="utf-8")
+        send_mode.write_text("ok", encoding="utf-8")
+        send_at.write_text(t5, encoding="utf-8")
+        corr_ms = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={t5!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q_whole['id']!r}, "
+            f"'--answer-file', {str(f_multi_sup)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr_ms.returncode, 0, corr_ms.stderr)
+        self.assertEqual(self.run_tool("stop_check.py", stdin=json.dumps(stop_hook)).stdout.strip(), "")
+
+        t6 = "2026-11-14T09:25:00+00:00"
+        f_ambig = self.root / "pair-ambig.txt"
+        f_ambig.write_text("待つ\n補足1\n補足2", encoding="utf-8")
+        corr_amb = self.python(
+            "from unittest.mock import patch\n"
+            "import hourly_state\n"
+            f"with patch.object(hourly_state, 'stamp', return_value={t6!r}):\n"
+            f"    rc = hourly_state.main(['answered', '--id', {q_whole['id']!r}, "
+            f"'--answer-file', {str(f_ambig)!r}, '--answered-at', {self.AT!r}, "
+            f"'--replace-reason-file', {str(f_reason)!r}])\n"
+            "assert rc == 0, rc\n"
+        )
+        self.assertEqual(corr_amb.returncode, 0, corr_amb.stderr)
+        blocked_amb = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertEqual(json.loads(blocked_amb.stdout)["decision"], "block")
+
+        # 5. Normal multi-question ask: whole-ask record failure guides recovery in Stop hook; mixed batch doesn't double
+        # numbers or resend already-recorded-failed part 1; legacy doubled-number recovery suppresses resend.
+        ask_norm2 = "b4444444-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_norm2, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "通常2問", "questions": [self.question, self.question],
+        }])
+        self.answers.write_text("", encoding="utf-8")
+        self.state.unlink()
+        sent_log.write_text("", encoding="utf-8")
+        qn_whole = self.ask(key=f"answer:worker::{ask_norm2}", covers=[f"answer:worker::{ask_norm2}"])
+        f_nw = self.root / "norm2-whole.txt"
+        f_nw.write_text("1: 待つ\n2: 補足なし", encoding="utf-8")
+        send_mode.write_text("record_failed", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", qn_whole["id"],
+                                       "--answer-file", str(f_nw), "--answered-at", self.AT).returncode, 0)
+        stop_nw = self.run_tool("stop_check.py", stdin=json.dumps(stop_hook))
+        self.assertIn("record-sent-answer", json.loads(stop_nw.stdout)["reason"])
+
+        # Mixed batch with part-1 already record-failed sends only part-2 without doubling numbers.
+        ask_mix = "b5555555-1234-4567-8888-123456789abc"
+        self.write_lines(self.inbox, [{
+            "id": ask_mix, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+            "text": "混在2問", "questions": [self.question, self.question],
+        }])
+        self.answers.write_text("", encoding="utf-8")
+        self.state.unlink()
+        sent_log.write_text("", encoding="utf-8")
+        qx_whole = self.ask(key=f"answer:worker::{ask_mix}", covers=[f"answer:worker::{ask_mix}"])
+        qx1 = self.ask(key=f"answer:worker::{ask_mix}:1", covers=[f"answer:worker::{ask_mix}:1"])
+        send_mode.write_text("record_failed", encoding="utf-8")
+        f_x1 = self.root / "mix-1.txt"
+        f_x1.write_text("待つ", encoding="utf-8")
+        self.assertEqual(self.run_tool("hourly_state.py", "answered", "--id", qx1["id"],
+                                       "--answer-file", str(f_x1), "--answered-at", self.AT).returncode, 0)
+        send_mode.write_text("ok", encoding="utf-8")
+        mix_batch = "\n".join([
+            json.dumps({"id": qx1["id"], "answer": "待つ", "answered_at": self.AT}, ensure_ascii=False),
+            json.dumps({"id": qx_whole["id"], "answer": "1: 待つ\n2: 補足なし", "answered_at": self.AT}, ensure_ascii=False),
+        ])
+        res_mix = self.run_tool("hourly_state.py", "answered-many", stdin=mix_batch)
+        self.assertEqual(res_mix.returncode, 0, res_mix.stderr)
+        mix_sends = [json.loads(row) for row in sent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(mix_sends), 2, mix_sends)
+        self.assertEqual(mix_sends[1]["ask_ids"], [f"{ask_mix}:2"])
+        self.assertEqual(mix_sends[1]["body"], "2: 補足なし")
 
 
 if __name__ == "__main__":

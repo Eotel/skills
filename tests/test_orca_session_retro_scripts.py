@@ -568,20 +568,22 @@ class RetroTests(unittest.TestCase):
         config.write_text(json.dumps({"name": "board", "decision_writer": True, "hosts": []}))
         ledger = retro.LedgerClient(script=ROOT / "adoption-triage/scripts/ledger.py", events=self.home / "events.jsonl",
                                     imports=self.home / "imports", decision_config=config)
-        proposal_id = str(uuid.uuid4())
-        ledger.propose({"proposal_id": proposal_id, "source": {"session": self.sid, "worktree": str(self.root)},
-                        "fact": "bee の JSON にコメントが無い。", "proposal": "bee の issue view --json にコメントを入れるよう上流に報告する。",
-                        "reason": "外の道具", "recommendation": "adopt", "priority": "normal", "evidence": ["bee 1.1.1"],
-                        "target": "triage-retro:skill:orca-session-triage:upstream"})
-        ledger.decide({"proposal_id": proposal_id, "decision": "adopt", "actor": "Eotel"})
+        for category in ("upstream", "script（inbox_read.py）", "upstream (bee)"):
+            proposal = ledger.propose({"source": {"session": self.sid, "worktree": str(self.root)},
+                                       "fact": "コマンドの JSON にコメントがない。",
+                                       "proposal": f"JSON にコメントを追加する（{category}）。",
+                                       "reason": "コメントを参照する", "recommendation": "adopt", "priority": "normal",
+                                       "target": f"triage-retro:skill:orca-session-triage:{category}"})
+            ledger.decide({"proposal_id": proposal["proposal_id"], "decision": "adopt", "actor": "Eotel"})
         data = retro.load(self.state)
         with mock.patch.object(retro.Path, "home", return_value=self.home):
             with mock.patch.object(retro, "NOTIFY", notifier):
                 retro.sync_decisions(ledger, data, self.root, self.state)
                 retro.sync_decisions(ledger, data, self.root, self.state)
-        item = ledger.list()[0]
-        self.assertEqual([execution["outcome"] for execution in item["executions"]], ["handed_off"])
-        self.assertIsNone(item["implemented_at"])
+        for item in ledger.list():
+            with self.subTest(target=item["target"]):
+                self.assertEqual([execution["outcome"] for execution in item["executions"]], ["handed_off"])
+                self.assertIsNone(item["implemented_at"])
         self.assertFalse(retro.facts_path(self.target).exists())
         self.assertFalse((self.home / "notify.log").exists())
 

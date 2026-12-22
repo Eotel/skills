@@ -32,12 +32,12 @@ class AdoptionLedgerTests(unittest.TestCase):
                               input=json.dumps(body, ensure_ascii=False) if body is not None else None,
                               text=True, capture_output=True)
 
-    def proposal(self, proposal_id: str | None = None) -> str:
+    def proposal(self, proposal_id: str | None = None, *, target: str | None = None) -> str:
         result = self.run_ledger(["propose"], {
             **({"proposal_id": proposal_id} if proposal_id else {}),
             "source": {"session": "triage", "worktree": "triage"},
             "fact": "同じ失敗が続いた", "proposal": "設定を直す", "reason": "使い方に関わる",
-            "recommendation": "adopt", "priority": "high", "evidence": ["2026-10-26 17:00"]})
+            "recommendation": "adopt", "priority": "high", "evidence": ["2026-10-26 17:00"], "target": target})
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)["proposal_id"]
 
@@ -388,6 +388,47 @@ class AdoptionLedgerTests(unittest.TestCase):
         unknown = self.run_ledger(["owner", "00000000"])
         self.assertEqual((unknown.returncode, unknown.stdout), (1, ""))
         self.assertIn("00000000", unknown.stderr)
+
+    def test_tool_fix_ignores_document_appends_when_reporting_implementation(self) -> None:
+        proposal_id = self.proposal(target="triage-retro:skill:sample:script（sample.py）")
+        adopted = self.run_ledger(["decide"], {"proposal_id": proposal_id, "decision": "adopt", "actor": "Eotel"})
+        self.assertEqual(adopted.returncode, 0, adopted.stderr)
+        adoption = json.loads(adopted.stdout)["id"]
+
+        def record(outcome: str, actor: str, result: str) -> dict:
+            recorded = self.run_ledger(["record"], {"proposal_id": proposal_id, "decision_id": adoption,
+                                                    "outcome": outcome, "actor": actor, "result": result})
+            self.assertEqual(recorded.returncode, 0, recorded.stderr)
+            return json.loads(recorded.stdout)
+
+        def views() -> tuple[dict, dict]:
+            before = self.events.read_bytes()
+            listed = self.run_ledger(["list", "--json"])
+            owned = self.run_ledger(["owner", "--json", proposal_id])
+            self.assertEqual((listed.returncode, owned.returncode), (0, 0), listed.stderr + owned.stderr)
+            self.assertEqual(self.events.read_bytes(), before)
+            return json.loads(listed.stdout)["items"][0], json.loads(owned.stdout)["items"][0]
+
+        document = record("applied", "triage-retro", "appended to sample/references/observed-triage-facts.md")
+        initial, owner = views()
+        self.assertIsNone(initial["implemented_at"])
+        self.assertIsNone(owner["owner"])
+        self.assertEqual(owner["state"], "未")
+
+        record("handed_off", "sample-lane", "担当の handle term_1・指示書 /briefs/brief-1.md")
+        handed_off, owner = views()
+        self.assertIsNone(handed_off["implemented_at"])
+        self.assertEqual((owner["owner"], owner["state"]), ("sample-lane", "未"))
+
+        applied = record("applied", "sample-lane", "commit abc")
+        later_document = record("applied", "triage-retro", document["result"])
+        completed, owner = views()
+        self.assertEqual(completed["implemented_at"], applied["ts"])
+        self.assertEqual(completed["current_execution"], applied)
+        self.assertEqual(completed["latest_event_id"], later_document["id"])
+        self.assertEqual([row for row in completed["executions"] if row["outcome"] == "applied"],
+                         [document, applied, later_document])
+        self.assertEqual((owner["owner"], owner["state"]), ("sample-lane", f"済 {applied['ts'][:16]}"))
 
     def test_list_returns_only_the_proposals_named_by_id_prefix(self) -> None:
         first, _, third = self.proposal(), self.proposal(), self.proposal()

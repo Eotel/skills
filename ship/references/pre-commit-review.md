@@ -16,6 +16,11 @@ skill's default diff (`code-review`'s HEAD-only range, `simplify`'s
 - **Spec** (`code-review` only): supply the originating issue's contents, the
   user's request, or the approved exec plan directly. Tracker configuration is needed only when an issue
   must still be fetched; a supplied spec requires no tracker setup.
+- **Verification:** supply the command, candidate SHA, and observed exit status or
+  effect for each relevant boundary case. For a fix, include the result at the
+  starting commit. For a follow-up fix, include the previous counterexample and
+  one adjacent case. Include the finite-model and implementation regression results
+  when the contract calls for them.
 
 Keep `code-review`'s independent Standards and Spec reviews and `simplify`'s
 parallel cleanup angles.
