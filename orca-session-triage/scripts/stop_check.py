@@ -1020,46 +1020,11 @@ def reported_keys(report: str, expected: list[str]) -> set[str]:
     return found
 
 
-HEADING_LINE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
-BOLD_HEADING_LINE = re.compile(r"^\s*\*\*([^*]+)\*\*\s*$")
-CUSTOMER_REPLY_SUBHEADING = ("未返信", "返信", "担当確認", "期限", "担当なし")
-
-
-def section_heading(line: str) -> tuple[int, str] | None:
-    if match := HEADING_LINE.match(line):
-        return len(match[1]), match[2]
-    if match := BOLD_HEADING_LINE.match(line):
-        return 7, match[1].strip()
-    return None
-
-
-def customer_reply_section(report: str) -> tuple[str, str]:
-    """The lines under the 未返信 headings, and a description of that range for the refusal."""
-    lines = report.splitlines()
-    headings = [section_heading(line) for line in lines]
-    if not any(heading and "未返信" in heading[1] for heading in headings):
-        return report, "最終報告の全文（「未返信」を含む見出しが無いため）"
-    sections: list[list[str]] = []
-    closed_by: list[str | None] = []
-    active_level: int | None = None
-    for line, heading in zip(lines, headings):
-        if heading is not None and active_level is not None:
-            level, title = heading
-            inside = (level == 7 and any(word in title for word in CUSTOMER_REPLY_SUBHEADING)
-                      if active_level == 7 else level > active_level)
-            if not inside:
-                active_level = None
-                closed_by[-1] = line.strip()
-        if active_level is None and heading is not None and "未返信" in heading[1]:
-            active_level = heading[0]
-            sections.append([])
-            closed_by.append(None)
-        if active_level is not None:
-            sections[-1].append(line)
-    scope = "、".join(f"「{section[0].strip()}」から {len(section)} 行（"
-                      + (f"「{end}」の行で終了" if end else "報告の末尾まで") + "）"
-                      for section, end in zip(sections, closed_by))
-    return "\n".join(line for section in sections for line in section), scope
+HEADING_LINE = customer_reply_queue.HEADING_LINE
+BOLD_HEADING_LINE = customer_reply_queue.BOLD_HEADING_LINE
+CUSTOMER_REPLY_SUBHEADING = customer_reply_queue.CUSTOMER_REPLY_SUBHEADING
+section_heading = customer_reply_queue.section_heading
+customer_reply_section = customer_reply_queue.customer_reply_section
 
 
 def passed_customer_reply_reads(session: Path | None) -> set[str]:
@@ -1100,8 +1065,9 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
     if not keys and not customer_reply_queue.queue_items_from_document(data) and data.get("backlog_ok") is not False:
         return None
     read_name = path.parent.name
+    state_token = customer_reply_queue.passed_state_token(read_name, data)
     passed = passed_customer_reply_reads(session)
-    if read_name in passed:
+    if state_token in passed:
         return None
     try:
         run = hourly_runtime.own_run(orca) or {}
@@ -1145,8 +1111,10 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
     except (OSError, ValueError):
         decisions = {}
     run_started = datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
+    if data.get("run_started_source") != "orca":
+        customer_reply_queue.sync_run_started(path, run_started)
     queue_evaluation = customer_reply_queue.evaluate_document(
-        data, decisions=decisions, run_started=run_started, report_text=section,
+        data, decisions=decisions, run_started=run_started, report_text=report,
     )
     if missing:
         for key in sorted(required):
@@ -1164,7 +1132,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
                        f"今回の不足: {'、'.join(sorted(missing))}。照合した範囲: {scope}。")
     if reasons:
         return "\n".join(reasons)
-    record_customer_reply_passed(session, read_name, passed)
+    record_customer_reply_passed(session, state_token, passed)
     return None
 
 

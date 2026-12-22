@@ -7,8 +7,10 @@ Extends `customer-reply-candidates.json` with a `queue` of customer reply items
    waiting record (`kind: "waiting"`, `reason`, `next_owner`, `interim_report`).
 2. A presentation record to Miura (`presentation`: `channel`, `presented_at`,
    matching `artifact_digest`, and `ref` where required by the channel). When
-   `channel == "report"`, the Stop hook (or `check --report-file`) also verifies
-   that the current artifact content appears in the report text.
+   `channel == "report"`, the Stop hook and `check --report-file` both extract
+   the same `顧客への未返信` section and verify that each key's own block
+   contains its current artifact content; without report verification, `report`
+   items remain pending/unverified.
 
 `hourly_read.py`, `stop_check.py`, and this CLI all share `evaluate_document`
 so enumeration without artifacts or presentation is judged as `未処理 N 件`.
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -26,9 +29,11 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 from typing import Any
 
+import hourly_runtime
 import hourly_state
 import lead_decisions
 import retro
@@ -47,6 +52,16 @@ EXCLUDE_ANSWER = re.compile(r"^除外[:：]\s*\S")
 REQUEST_STAMP = re.compile(r"(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})")
 TRAILING_ELAPSED = re.compile(r"（(?:\d+時間)?\d+分）$")
 RUN_DIR_STAMP = re.compile(r"^(\d{8}T\d{6}Z)(?:-|$)")
+BACKLOG_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-\d+(?![\w-])", re.ASCII)
+HEADING_LINE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
+BOLD_HEADING_LINE = re.compile(r"^\s*\*\*([^*]+)\*\*\s*$")
+CUSTOMER_REPLY_SUBHEADING = ("未返信", "返信", "担当確認", "期限", "担当なし")
+ITEM_KEY_LEAD = re.compile(
+    r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\*\*|`)?([A-Z][A-Z0-9_]*-\d+)(?:\*\*|`)?"
+    r"(?=$|[\s:：・、。（(\[【\-—]|$)",
+    re.ASCII,
+)
+BLOCKQUOTE_LINE = re.compile(r"^\s*>")
 MARKDOWN_LINE_PREFIX = re.compile(r"^\s*(?:>+\s*|[-*+]\s+|\d+[.)]\s+)?")
 PLACEHOLDER_TEXT = frozenset((
     "", "-", "--", "—", "なし", "無し", "未定", "未作成", "未確認", "不明",
@@ -125,6 +140,69 @@ def base_kind(kind: str) -> str:
     return kind.split("（", 1)[0]
 
 
+def section_heading(line: str) -> tuple[int, str] | None:
+    if match := HEADING_LINE.match(line):
+        return len(match[1]), match[2]
+    if match := BOLD_HEADING_LINE.match(line):
+        return 7, match[1].strip()
+    return None
+
+
+def customer_reply_section(report: str) -> tuple[str, str]:
+    """The lines under the 未返信 headings, and a description of that range for the refusal."""
+    lines = report.splitlines()
+    headings = [section_heading(line) for line in lines]
+    if not any(heading and "未返信" in heading[1] for heading in headings):
+        return report, "最終報告の全文（「未返信」を含む見出しが無いため）"
+    sections: list[list[str]] = []
+    closed_by: list[str | None] = []
+    active_level: int | None = None
+    for line, heading in zip(lines, headings):
+        if heading is not None and active_level is not None:
+            level, title = heading
+            inside = (level == 7 and any(word in title for word in CUSTOMER_REPLY_SUBHEADING)
+                      if active_level == 7 else level > active_level)
+            if not inside:
+                active_level = None
+                closed_by[-1] = line.strip()
+        if active_level is None and heading is not None and "未返信" in heading[1]:
+            active_level = heading[0]
+            sections.append([])
+            closed_by.append(None)
+        if active_level is not None:
+            sections[-1].append(line)
+    scope = "、".join(f"「{section[0].strip()}」から {len(section)} 行（"
+                      + (f"「{end}」の行で終了" if end else "報告の末尾まで") + "）"
+                      for section, end in zip(sections, closed_by))
+    return "\n".join(line for section in sections for line in section), scope
+
+
+def extract_key_blocks(section_text: str) -> dict[str, str]:
+    """Split a customer-reply section into per-Backlog-key text blocks."""
+    buckets: dict[str, list[str]] = {}
+    current_key: str | None = None
+    for line in section_text.splitlines():
+        if not BLOCKQUOTE_LINE.match(line):
+            heading = section_heading(line)
+            if heading is not None:
+                keys_in_heading = list(dict.fromkeys(BACKLOG_KEY.findall(heading[1])))
+                if len(keys_in_heading) == 1:
+                    current_key = keys_in_heading[0]
+                    buckets.setdefault(current_key, []).append(line)
+                    continue
+                current_key = None
+                continue
+            if lead := ITEM_KEY_LEAD.match(line):
+                keys_on_lead = list(dict.fromkeys(BACKLOG_KEY.findall(line[:lead.end() + 16])))
+                if len(keys_on_lead) == 1:
+                    current_key = lead[1]
+                    buckets.setdefault(current_key, []).append(line)
+                    continue
+        if current_key is not None:
+            buckets.setdefault(current_key, []).append(line)
+    return {key: "\n".join(lines) for key, lines in buckets.items()}
+
+
 def is_substantive_text(value: object) -> bool:
     if not isinstance(value, str):
         return False
@@ -188,12 +266,45 @@ def parse_run_dir_time(run_dir: object) -> datetime | None:
     return None
 
 
+def lookup_run_started_for_pane(orca: str, pane: str | None) -> datetime | None:
+    if not pane:
+        return None
+    try:
+        own = hourly_runtime.own_run(orca)
+        if own and own.get("terminalPaneKey") == pane:
+            started_ms = own.get("startedAt") or own.get("scheduledFor")
+            if isinstance(started_ms, (int, float)):
+                return datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
+        for automation in hourly_runtime.hourly_automations(orca):
+            for run in hourly_runtime.automation_runs(orca, automation):
+                if run.get("terminalPaneKey") == pane:
+                    started_ms = run.get("startedAt") or run.get("scheduledFor")
+                    if isinstance(started_ms, (int, float)):
+                        return datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def effective_run_started(
     document: Mapping[str, Any],
     explicit: datetime | None = None,
+    *,
+    orca: str | None = None,
 ) -> datetime | None:
     if explicit is not None:
         return explicit
+    source = document.get("run_started_source")
+    raw_started = document.get("run_started_at")
+    if source == "orca" and isinstance(raw_started, str) and raw_started.strip():
+        parsed = scan_sessions.parse_time(raw_started)
+        if parsed is not None:
+            return parsed
+    if orca and source != "orca":
+        pane = document.get("pane")
+        if isinstance(pane, str) and pane:
+            if recovered := lookup_run_started_for_pane(orca, pane):
+                return recovered
     for field in ("run_started_at", "generated_at"):
         raw = document.get(field)
         if isinstance(raw, str) and raw.strip():
@@ -201,6 +312,19 @@ def effective_run_started(
             if parsed is not None:
                 return parsed
     return parse_run_dir_time(document.get("run_dir"))
+
+
+def sync_run_started(path: Path, run_started: datetime) -> None:
+    """Persist a recovered Orca run start time into the queue file when it used a fallback."""
+    with suppress(OSError, ValueError):
+        target_path = _resolve_existing_queue_path(path)
+        with retro.locked(target_path.with_suffix(".lock")):
+            document = json.loads(target_path.read_text(encoding="utf-8"))
+            if not isinstance(document, dict) or document.get("run_started_source") == "orca":
+                return
+            document["run_started_at"] = run_started.astimezone(timezone.utc).isoformat()
+            document["run_started_source"] = "orca"
+            retro.atomic_text(target_path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
 
 
 def request_identity(row: Mapping[str, Any]) -> str:
@@ -237,6 +361,37 @@ def artifact_digest(artifact: object) -> str | None:
         return None
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def passed_state_token(read_name: str, document: Mapping[str, Any]) -> str:
+    """Stable token binding `customer-reply-passed` to the verified queue artifacts and presentations."""
+    items = queue_items_from_document(document)
+    if not items and document.get("backlog_ok") is not False:
+        return read_name
+    fingerprint: list[dict[str, Any]] = []
+    for item in sorted(items, key=lambda row: str(row.get("key") or "")):
+        raw_presentation = item.get("presentation")
+        presentation: dict[str, Any] = raw_presentation if isinstance(raw_presentation, dict) else {}
+        raw_excluded = item.get("excluded")
+        excluded: dict[str, Any] = raw_excluded if isinstance(raw_excluded, dict) else {}
+        fingerprint.append({
+            "key": str(item.get("key") or ""),
+            "request_id": request_identity(item),
+            "artifact_digest": artifact_digest(item.get("artifact")),
+            "presentation_channel": presentation.get("channel"),
+            "presentation_at": presentation.get("presented_at"),
+            "presentation_digest": presentation.get("artifact_digest"),
+            "presentation_ref": presentation.get("ref"),
+            "excluded_decision": excluded.get("decision"),
+            "excluded_at": excluded.get("decided_at"),
+        })
+    raw = json.dumps(
+        {"backlog_ok": document.get("backlog_ok") is not False, "items": fingerprint},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"{read_name}:{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
 def validate_artifact(artifact: object) -> tuple[str | None, list[str]]:
@@ -278,19 +433,20 @@ def _report_contains_text(report_text: str, required_text: object) -> bool:
     return all(line in normalized_report for line in substantive_lines)
 
 
-def validate_report_content(artifact: object, report_text: str) -> list[str]:
+def validate_report_content(key: str, artifact: object, key_blocks: Mapping[str, str]) -> list[str]:
     if not isinstance(artifact, dict):
         return []
+    block = key_blocks.get(key, "")
     kind = artifact.get("kind")
     if kind == "reply_draft":
-        return [] if _report_contains_text(report_text, artifact.get("draft")) else ["最終報告への回答案の記載"]
+        return [] if _report_contains_text(block, artifact.get("draft")) else ["最終報告への回答案の記載"]
     if kind == "waiting":
         missing: list[str] = []
-        if not _report_contains_text(report_text, artifact.get("reason")):
+        if not _report_contains_text(block, artifact.get("reason")):
             missing.append("最終報告への確認待ちの理由の記載")
-        if not _report_contains_text(report_text, artifact.get("next_owner")):
+        if not _report_contains_text(block, artifact.get("next_owner")):
             missing.append("最終報告への次の担当の記載")
-        if not _report_contains_text(report_text, artifact.get("interim_report")):
+        if not _report_contains_text(block, artifact.get("interim_report")):
             missing.append("最終報告への途中報告案の記載")
         return missing
     return []
@@ -299,11 +455,13 @@ def validate_report_content(artifact: object, report_text: str) -> list[str]:
 def validate_presentation(
     presentation: object,
     *,
+    key: str = "",
     request_at: datetime | None = None,
     run_started: datetime | None = None,
     expected_artifact_digest: str | None = None,
     artifact: object = None,
-    report_text: str | None = None,
+    key_blocks: Mapping[str, str] | None = None,
+    require_report_verification: bool = True,
 ) -> tuple[str | None, list[str]]:
     if not isinstance(presentation, dict):
         return None, ["三浦さんへの提示記録"]
@@ -323,10 +481,14 @@ def validate_presentation(
         recorded_digest = presentation.get("artifact_digest")
         if not isinstance(recorded_digest, str) or recorded_digest != expected_artifact_digest:
             return channel, ["更新後の成果物に対する三浦さんへの再提示記録"]
-    if channel == "report" and report_text is not None:
-        report_missing = validate_report_content(artifact, report_text)
-        if report_missing:
-            return channel, report_missing
+    if channel == "report":
+        if key_blocks is None:
+            if require_report_verification:
+                return channel, ["最終報告本文での提示未確認（--report-file または Stop hook で照合が必要）"]
+        else:
+            report_missing = validate_report_content(key, artifact, key_blocks)
+            if report_missing:
+                return channel, report_missing
     return channel, []
 
 
@@ -454,7 +616,7 @@ def evaluate_item(
     *,
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     run_started: datetime | None = None,
-    report_text: str | None = None,
+    key_blocks: Mapping[str, str] | None = None,
 ) -> ItemEvaluation:
     key = str(item["key"])
     kind = str(item.get("kind") or "返信")
@@ -484,11 +646,12 @@ def evaluate_item(
     expected_digest = artifact_digest(artifact) if not artifact_missing else None
     channel, presentation_missing = validate_presentation(
         item.get("presentation"),
+        key=key,
         request_at=request_at,
         run_started=run_started,
         expected_artifact_digest=expected_digest,
         artifact=artifact if not artifact_missing else None,
-        report_text=report_text,
+        key_blocks=key_blocks,
     )
     missing = tuple([*artifact_missing, *presentation_missing])
     return ItemEvaluation(
@@ -507,13 +670,18 @@ def evaluate_document(
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     run_started: datetime | None = None,
     report_text: str | None = None,
+    orca: str | None = None,
 ) -> QueueEvaluation:
     backlog_ok = document.get("backlog_ok") is not False
-    boundary = effective_run_started(document, run_started)
+    boundary = effective_run_started(document, run_started, orca=orca)
+    key_blocks: dict[str, str] | None = None
+    if report_text is not None:
+        section, _ = customer_reply_section(report_text)
+        key_blocks = extract_key_blocks(section)
     items = queue_items_from_document(document)
     return QueueEvaluation(
         tuple(
-            evaluate_item(item, decisions=decisions, run_started=boundary, report_text=report_text)
+            evaluate_item(item, decisions=decisions, run_started=boundary, key_blocks=key_blocks)
             for item in items
         ),
         backlog_ok=backlog_ok,
@@ -571,10 +739,12 @@ def build_document(
     previous: Mapping[str, Any] | None = None,
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     run_started: datetime | None = None,
+    run_started_source: str | None = None,
     backlog_ok: bool = True,
 ) -> dict[str, Any]:
     now_iso = now.astimezone(timezone.utc).isoformat()
     effective_start = run_started or parse_run_dir_time(run_dir) or now
+    resolved_source = run_started_source or ("orca" if run_started is not None else "fallback")
     run_started_iso = effective_start.astimezone(timezone.utc).isoformat()
     previous_items: dict[str, dict[str, Any]] = {}
     previous_run_dir: str | None = None
@@ -608,6 +778,7 @@ def build_document(
         "pane": pane,
         "generated_at": now_iso,
         "run_started_at": run_started_iso,
+        "run_started_source": resolved_source,
         "run_dir": run_dir,
         "backlog_ok": backlog_ok,
         "keys": sorted(row["key"] for row in rows),
@@ -679,9 +850,11 @@ def _materialize_queue(document: dict[str, Any], now_iso: str) -> list[dict[str,
 def _refresh_document(
     document: dict[str, Any],
     decisions: Mapping[str, lead_decisions.Decision] | None,
+    *,
+    orca: str | None = None,
 ) -> dict[str, Any]:
     document["schema_version"] = SCHEMA_VERSION
-    boundary = effective_run_started(document)
+    boundary = effective_run_started(document, orca=orca)
     for item in document.get("queue", []):
         if not isinstance(item, dict) or not isinstance(item.get("key"), str):
             continue
@@ -715,6 +888,7 @@ def record_artifact(
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     now: datetime | None = None,
     presentation: dict[str, Any] | None = None,
+    orca: str | None = None,
 ) -> dict[str, Any]:
     target_path = _resolve_existing_queue_path(path)
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
@@ -730,7 +904,9 @@ def record_artifact(
             "artifact_digest": new_digest,
         }
         _, missing_presentation = validate_presentation(
-            candidate_presentation, expected_artifact_digest=new_digest,
+            candidate_presentation,
+            expected_artifact_digest=new_digest,
+            require_report_verification=False,
         )
         if missing_presentation:
             raise ValueError("提示記録が不正です: " + "・".join(missing_presentation))
@@ -740,7 +916,7 @@ def record_artifact(
             raise ValueError(f"キューファイルが JSON オブジェクトではありません: {target_path}")
         if not document.get("run_dir"):
             document["run_dir"] = target_path.parent.name
-        boundary = effective_run_started(document)
+        boundary = effective_run_started(document, orca=orca)
         queue = _materialize_queue(document, stamp)
         target = next((item for item in queue if item.get("key") == key), None)
         if target is None:
@@ -762,6 +938,7 @@ def record_artifact(
                 request_at=request_at,
                 run_started=boundary,
                 expected_artifact_digest=new_digest,
+                require_report_verification=False,
             )
             if missing_presentation:
                 raise ValueError("提示記録が不正です: " + "・".join(missing_presentation))
@@ -772,7 +949,7 @@ def record_artifact(
                     and existing_presentation.get("artifact_digest") != new_digest):
                 target["presentation"] = None
         target["updated_at"] = stamp
-        _refresh_document(document, decisions)
+        _refresh_document(document, decisions, orca=orca)
         retro.atomic_text(target_path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
         return document
 
@@ -784,13 +961,14 @@ def record_presentation(
     *,
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     now: datetime | None = None,
+    orca: str | None = None,
 ) -> dict[str, Any]:
     if not keys:
         raise ValueError("対象の課題キーを 1 件以上指定してください")
     target_path = _resolve_existing_queue_path(path)
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
     candidate = {**presentation, "presented_at": presentation.get("presented_at") or stamp}
-    _, missing_presentation = validate_presentation(candidate)
+    _, missing_presentation = validate_presentation(candidate, require_report_verification=False)
     if missing_presentation:
         raise ValueError("提示記録が不正です: " + "・".join(missing_presentation))
     with retro.locked(target_path.with_suffix(".lock")):
@@ -799,7 +977,7 @@ def record_presentation(
             raise ValueError(f"キューファイルが JSON オブジェクトではありません: {target_path}")
         if not document.get("run_dir"):
             document["run_dir"] = target_path.parent.name
-        boundary = effective_run_started(document)
+        boundary = effective_run_started(document, orca=orca)
         queue = _materialize_queue(document, stamp)
         by_key = {str(item["key"]): item for item in queue}
         unknown = [key for key in keys if key not in by_key]
@@ -819,12 +997,13 @@ def record_presentation(
                 request_at=request_at,
                 run_started=boundary,
                 expected_artifact_digest=digest,
+                require_report_verification=False,
             )
             if missing_for_item:
                 raise ValueError(f"{key}: " + "・".join(missing_for_item))
             target["presentation"] = stored
             target["updated_at"] = stamp
-        _refresh_document(document, decisions)
+        _refresh_document(document, decisions, orca=orca)
         retro.atomic_text(target_path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
         return document
 
@@ -870,23 +1049,27 @@ def _read_text_arg(inline: str | None, file_path: Path | None, label: str) -> st
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    default_orca = os.environ.get("ORCA_CLI_COMMAND", "orca")
 
     check_p = sub.add_parser("check", help="evaluate the customer reply queue and exit 1 when pending items remain")
     check_p.add_argument("--file", type=Path, default=default_queue_file())
     check_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
     check_p.add_argument("--run-started", help="ISO 8601 run start time for presentation freshness check")
     check_p.add_argument("--report-file", type=Path, help="final report file to verify channel=report presentations")
+    check_p.add_argument("--orca", default=default_orca, help="Orca CLI to recover run start time when missing")
     check_p.add_argument("--json", action="store_true")
 
     list_p = sub.add_parser("list", help="list customer reply queue items")
     list_p.add_argument("--file", type=Path, default=default_queue_file())
     list_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
     list_p.add_argument("--status", choices=("pending", "processed", "excluded"))
+    list_p.add_argument("--orca", default=default_orca)
     list_p.add_argument("--json", action="store_true")
 
     rec_p = sub.add_parser("record", help="record a reply draft or waiting artifact for one queue item")
     rec_p.add_argument("--file", type=Path, default=default_queue_file())
     rec_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
+    rec_p.add_argument("--orca", default=default_orca)
     rec_p.add_argument("--key", required=True)
     rec_p.add_argument("--by", default="hourly-agent")
     rec_p.add_argument("--draft")
@@ -902,6 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
     pres_p = sub.add_parser("present", help="record presentation to Miura for one or more queue items")
     pres_p.add_argument("--file", type=Path, default=default_queue_file())
     pres_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
+    pres_p.add_argument("--orca", default=default_orca)
     pres_p.add_argument("--key", action="append", required=True)
     pres_p.add_argument("--channel", required=True, choices=sorted(PRESENTATION_CHANNELS))
     pres_p.add_argument("--ref", default="")
@@ -923,7 +1107,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"不正な時刻です: {args.run_started}")
             report_text = args.report_file.expanduser().read_text(encoding="utf-8") if args.report_file else None
             evaluation = evaluate_document(
-                document, decisions=decisions, run_started=run_started, report_text=report_text,
+                document,
+                decisions=decisions,
+                run_started=run_started,
+                report_text=report_text,
+                orca=args.orca,
             )
             if args.json:
                 print(json.dumps(evaluation.to_dict(), ensure_ascii=False, indent=2))
@@ -937,7 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"JSON オブジェクトではありません: {queue_path}")
             if not document.get("run_dir"):
                 document["run_dir"] = queue_path.parent.name
-            boundary = effective_run_started(document)
+            boundary = effective_run_started(document, orca=args.orca)
             items = queue_items_from_document(document)
             enriched: list[dict[str, Any]] = []
             for item in items:
@@ -980,8 +1168,10 @@ def main(argv: list[str] | None = None) -> int:
                     "ref": args.present_ref.strip(),
                     "summary": args.present_summary.strip(),
                 }
-            updated = record_artifact(queue_path, args.key, artifact, decisions=decisions, presentation=presentation)
-            evaluation = evaluate_document(updated, decisions=decisions)
+            updated = record_artifact(
+                queue_path, args.key, artifact, decisions=decisions, presentation=presentation, orca=args.orca,
+            )
+            evaluation = evaluate_document(updated, decisions=decisions, orca=args.orca)
             print(format_pending_message(evaluation, queue_path))
             return 0
 
@@ -991,8 +1181,8 @@ def main(argv: list[str] | None = None) -> int:
                 "ref": args.ref.strip(),
                 "summary": args.summary.strip(),
             }
-            updated = record_presentation(queue_path, args.key, presentation, decisions=decisions)
-            evaluation = evaluate_document(updated, decisions=decisions)
+            updated = record_presentation(queue_path, args.key, presentation, decisions=decisions, orca=args.orca)
+            evaluation = evaluate_document(updated, decisions=decisions, orca=args.orca)
             print(format_pending_message(evaluation, queue_path))
             return 0
     except (OSError, ValueError, KeyError) as error:

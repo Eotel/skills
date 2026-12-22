@@ -243,7 +243,52 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                 self.assertIn("最終報告への途中報告案の記載", blocked or "")
                 self.assertFalse((root / "s-rep" / stop_check.CUSTOMER_REPLY_PASSED).exists())
 
-                # Including the actual draft and waiting details in the report passes.
+                # Swapped drafts between DEMO-1 and DEMO-2 must be rejected.
+                swapped_report = (
+                    "### 顧客への未返信\n\n"
+                    "- **DEMO-1**\n"
+                    "  - 理由: ステージング検証の結果待ちです。\n"
+                    "  - 次の担当: repo/lane-2\n"
+                    "  - 途中報告案: 現在ステージング環境で確認を進めております。\n"
+                    "- **DEMO-2**\n"
+                    "  > ご担当者様\n"
+                    "  > PR #1039 を merge しました。\n"
+                )
+                swapped_blocked = stop_check.customer_reply_reason(
+                    {"session_id": "s-swap", "cwd": "/w/triage", "last_assistant_message": swapped_report},
+                    orca, root / "s-swap",
+                )
+                self.assertIsNotNone(swapped_blocked)
+                self.assertIn("未処理 2 件", swapped_blocked or "")
+
+                # Draft placed only in an unrelated section must fail both CLI --report-file and Stop hook.
+                memo_report = (
+                    "### 顧客への未返信\n- DEMO-1\n- DEMO-2\n\n"
+                    "### 内部メモ\n"
+                    "- **DEMO-1**\n  > ご担当者様\n  > PR #1039 を merge しました。\n"
+                    "- **DEMO-2**\n  - 理由: ステージング検証の結果待ちです。\n"
+                    "  - 次の担当: repo/lane-2\n  - 途中報告案: 現在ステージング環境で確認を進めております。\n"
+                )
+                memo_file = root / "memo.md"
+                memo_file.write_text(memo_report, encoding="utf-8")
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        customer_reply_queue.main([
+                            "check", "--file", str(queue_path), "--decisions", str(decisions_log),
+                            "--report-file", str(memo_file),
+                        ]),
+                        1,
+                    )
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(
+                        customer_reply_queue.main([
+                            "check", "--file", str(queue_path), "--decisions", str(decisions_log),
+                        ]),
+                        1,
+                    )
+                self.assertIn("未確認", out.getvalue())
+
+                # Including each key's actual draft/waiting details in its own block passes both CLI and Stop hook.
                 full_report = (
                     "### 顧客への未返信\n\n"
                     "- **DEMO-1**\n"
@@ -254,12 +299,27 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                     "  - 次の担当: repo/lane-2\n"
                     "  - 途中報告案: 現在ステージング環境で確認を進めております。\n"
                 )
+                full_file = root / "full.md"
+                full_file.write_text(full_report, encoding="utf-8")
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        customer_reply_queue.main([
+                            "check", "--file", str(queue_path), "--decisions", str(decisions_log),
+                            "--report-file", str(full_file),
+                        ]),
+                        0,
+                    )
                 self.assertIsNone(stop_check.customer_reply_reason(
                     {"session_id": "s-ok", "cwd": "/w/triage", "last_assistant_message": full_report},
                     orca, root / "s-ok",
                 ))
+                # Follow-up turn in the same session without modifying the queue still passes.
+                self.assertIsNone(stop_check.customer_reply_reason(
+                    {"session_id": "s-ok", "cwd": "/w/triage", "last_assistant_message": "後続の整理を完了しました。"},
+                    orca, root / "s-ok",
+                ))
 
-                # Updating the artifact invalidates the earlier presentation until re-presented.
+                # Updating the artifact in the SAME already-passed session must require re-presentation.
                 customer_reply_queue.record_artifact(
                     queue_path,
                     "DEMO-1",
@@ -267,8 +327,8 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                     now=updated_at,
                 )
                 after_update = stop_check.customer_reply_reason(
-                    {"session_id": "s-upd", "cwd": "/w/triage", "last_assistant_message": full_report},
-                    orca, root / "s-upd",
+                    {"session_id": "s-ok", "cwd": "/w/triage", "last_assistant_message": full_report},
+                    orca, root / "s-ok",
                 )
                 self.assertIsNotNone(after_update)
                 self.assertIn("未処理 1 件", after_update or "")
@@ -499,7 +559,7 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                 code = customer_reply_queue.main([
                     "record", "--file", str(queue_path), "--decisions", str(decisions_log),
                     "--key", "DEMO-1", "--draft-file", str(draft_file),
-                    "--present-channel", "report",
+                    "--present-channel", "ask_user_question",
                 ])
             self.assertEqual(code, 0)
 
@@ -538,6 +598,56 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             self.assertEqual(payload["summary"], {
                 "backlog_ok": True, "total": 2, "pending": 0, "processed": 2, "excluded": 0,
             })
+
+
+    def test_recovered_orca_run_started_matches_between_cli_and_stop_hook(self) -> None:
+        orca_started = datetime(2026, 12, 22, 0, 0, 0, tzinfo=timezone.utc)   # 09:00 JST
+        excluded_at = datetime(2026, 12, 22, 0, 5, 0, tzinfo=timezone.utc)    # 09:05 JST
+        generated_at = datetime(2026, 12, 22, 0, 10, 0, tzinfo=timezone.utc)  # 09:10 JST
+        pane = "hourly-recover-pane"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            orca = fake_orca(root, pane, orca_started)
+            reads = root / "reads"
+            folder = reads / "20261222T001000Z-rec"
+            folder.mkdir(parents=True)
+            queue_path = folder / "customer-reply-candidates.json"
+            decisions_log = root / "lead-decisions.jsonl"
+            decisions_log.write_text(
+                json.dumps({"id": "d-rec", "decision": "customer-reply-exclude:backlog:DEMO-1",
+                            "answer": "除外: 確認済み", "decided_at": excluded_at.isoformat()}) + "\n",
+                encoding="utf-8",
+            )
+            # Queue generated while Orca lookup failed -> fallback run_started_at = 09:10 JST.
+            doc = customer_reply_queue.build_document(
+                pane=pane,
+                rows=[{"key": "DEMO-1", "kind": "返信", "request": "-", "request_id": "", "request_at": "",
+                       "owner": "担当なし", "answer": "-"}],
+                now=generated_at,
+                run_dir=folder.name,
+                decisions=customer_reply_queue.load_decisions(decisions_log),
+                run_started=None,
+            )
+            self.assertEqual(doc["run_started_source"], "fallback")
+            queue_path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+            # Once Orca recovers, both CLI `check` and Stop hook resolve 09:00 JST and agree (excluded).
+            with (patch.dict(os.environ, {"ORCA_PANE_KEY": pane, "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
+                  patch.object(hourly_state, "DEFAULT_READS", reads),
+                  patch.object(stop_check.lead_decisions, "DEFAULT_LOG", decisions_log)):
+                with redirect_stdout(io.StringIO()) as out:
+                    cli_code = customer_reply_queue.main([
+                        "check", "--file", str(queue_path), "--decisions", str(decisions_log), "--orca", orca, "--json",
+                    ])
+                self.assertEqual(cli_code, 0)
+                self.assertEqual(json.loads(out.getvalue())["summary"]["excluded"], 1)
+                self.assertIsNone(stop_check.customer_reply_reason(
+                    {"session_id": "s-rec", "cwd": "/w/triage", "last_assistant_message": "### 顧客への未返信\n- DEMO-1"},
+                    orca, root / "s-rec",
+                ))
+            synced = json.loads(queue_path.read_text(encoding="utf-8"))
+            self.assertEqual(synced["run_started_source"], "orca")
+            self.assertEqual(synced["run_started_at"], orca_started.isoformat())
 
 
 if __name__ == "__main__":
