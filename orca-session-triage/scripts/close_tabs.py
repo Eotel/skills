@@ -322,6 +322,9 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
     try:
         environment = row.get("environment")
         disconnected = False
+        terminal = None
+        recent_output = False
+        saved_screen = None
         if isinstance(host, OrcaTabs) and unattended:
             terminal = next((item for item in host.terminals(environment, row["path"])
                              if item.get("handle") == handle), None)
@@ -331,7 +334,11 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
             if scan_sessions.service_coordinator(terminal) or (title and title[0] in SPINNERS):
                 return False, f"{handle}: KEPT -> タイトルが示す実行中の端末"
             observed = terminal.get("lastOutputAt")
-            if isinstance(observed, (int, float)) and observed / 1000 > datetime.fromisoformat(row["scanned_at"]).timestamp():
+            recent_output = (isinstance(observed, (int, float))
+                             and observed / 1000 > datetime.fromisoformat(row["scanned_at"]).timestamp())
+            saved_screen = next((tab.get("codex_idle_screen_signature") for tab in row.get("terminals") or []
+                                 if tab.get("handle") == handle), None)
+            if recent_output and not saved_screen:
                 return False, f"{handle}: KEPT -> 直近に端末出力がある"
         if isinstance(host, OrcaTabs) and not scheduled_pane and any(
                 tab.get("handle") == handle and tab.get("disconnected") for tab in row.get("terminals") or []):
@@ -346,6 +353,7 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
         if isinstance(host, OrcaTabs):
             if blocker := host.preview_coordinator_blocker(environment, handle):
                 return False, f"{handle}: KEPT -> {blocker}"
+        frame = None
         if isinstance(host, OrcaTabs) and (agents or shell) and not disconnected:
             key = environment, handle
             frames = scan_sessions.read_screens(host.orca, [{"_environment": environment, "handle": handle}])
@@ -369,6 +377,8 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
                 return False, f"{handle}: KEPT -> 未送信の入力"
             if agent and (agent == "codex" or unattended) and empty is None:
                 return False, f"{handle}: KEPT -> 入力欄を確認できない"
+        if recent_output and (terminal is None or scan_sessions.codex_idle_screen_signature(terminal, frame) != saved_screen):
+            return False, f"{handle}: KEPT -> 直近に端末出力がある"
         if isinstance(host, OrcaTabs) and not preview:
             if blocker := scan_sessions.coordinator_close_blocker(host.orca, environment, handle):
                 return False, f"{handle}: KEPT -> {blocker}"

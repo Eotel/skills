@@ -1240,6 +1240,16 @@ def rendered(screen: dict | None) -> dict | None:
     return screen if screen and screen.get("source") == "screen" else None
 
 
+def codex_idle_screen_signature(terminal: dict, screen: dict | None) -> str | None:
+    frame = rendered(screen)
+    incarnation = terminal.get("incarnationId")
+    if (terminal.get("agentIdentity") != "codex" or not isinstance(incarnation, str) or not incarnation or frame is None
+            or not isinstance(cursor := frame.get("latestCursor"), str) or not cursor
+            or composer_empty(frame, "codex") is not True or has_draft(frame)):
+        return None
+    return hashlib.sha256(json.dumps([incarnation, cursor, screen_lines(frame)]).encode()).hexdigest()
+
+
 def has_draft(screen: dict) -> bool:
     """Whether Orca reports a nonempty `draft`, which can also be Claude's suggestion."""
     return screen.get("draft") not in (None, "")
@@ -2148,6 +2158,8 @@ def build_inventory(worktrees: list[dict], terminals: list[dict], claude_root: s
                            else t.get("agentIdentity"),
                            "title": t.get("title"),
                            **({"pane": pane} if (pane := hourly_runtime.pane_key(t)) else {}),
+                           **({"codex_idle_screen_signature": signature} if (signature := codex_idle_screen_signature(
+                               t, screens.get((w.get("_environment"), t.get("handle"))))) else {}),
                            **({"disconnected": True} if disconnected_terminal(t) else {})} for t in terms],
             "codex_screen_error": screen_error[0],
             "codex_screen_error_tab": screen_error[1],
