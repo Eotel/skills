@@ -268,6 +268,19 @@ has none or a shorter one, so a tool that runs past the default 120 seconds
 stays in the foreground and its output is read in place. Do not add the timeout
 by hand.
 
+## Decisions for the user reach the board as asks
+
+The board lists only `ask` entries; an `info` never appears there. A customer
+reply or an unanswered item that waits on 三浦さん goes out as
+`triage-notify --kind ask --waits-on 三浦さん --questions …`, reusing the ID of
+an existing ask or decision key, and its ID is recorded with
+`customer_reply_queue.py present --channel board_ask --ref <ask id>`. For a
+`waiting` customer item whose `next_owner` contains `三浦` or `miura`
+(case-insensitive), both the save command and the Stop hook accept only
+`board_ask` or `ask_user_question`. Put the list itself in the run's report and
+the decision in the ask. A record that is not a question (a login-expired
+notice, for example) is never an item in the presented records.
+
 ## In the run
 
 At the start, run
@@ -787,6 +800,7 @@ once and allow notifications; a request from a terminal tab is refused.
 - 回答案の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --draft-file <FILE>`（または `--draft`）
 - 確認待ちの記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --waiting-reason <理由> --next-owner <次の担当> --interim-report-file <FILE>`（または `--interim-report`）
 - 提示記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py present --file <PATH> --key <KEY> --channel ask_user_question|report|board_ask|backlog_prepare_report [--ref <ID>]`（`record` に `--present-channel` を添えて同時に記録することもできる。成果物を後から差し替えた場合は再提示が必須で、`--channel report` は最終報告本文に回答案または確認待ち 3 項目の記載があることを照合する）
+  - 三浦さんの判断待ちではボードに ask を登録し、`--channel board_ask --ref <ask ID>` で保存する。AskUserQuestion で提示した場合は `--channel ask_user_question` を指定する。担当名に `三浦` または `miura`（大文字小文字を区別しない）が含まれる場合にこの条件を適用する。
 - 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH> [--report-file <REPORT.md>]`（未処理や `backlog-watch` 取得失敗が残れば終了コード 1。`--channel report` の提示は `--report-file` または Stop hook で課題キーごとの記載範囲に成果物があることを照合するまで未確認になる）
 実際の返信コメントか、その依頼に対する運用担当者の明示的な除外
 （「こちらで返信する」「返信不要」など）を確認するまで、同じ判断依頼 ID を

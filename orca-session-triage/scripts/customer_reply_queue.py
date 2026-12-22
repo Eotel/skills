@@ -48,6 +48,7 @@ PRESENTATION_CHANNELS = frozenset((
     "backlog_prepare_report",
 ))
 CHANNELS_REQUIRING_REF = frozenset(("board_ask", "backlog_prepare_report"))
+DECISION_CHANNELS = frozenset(("board_ask", "ask_user_question"))
 EXCLUDE_ANSWER = re.compile(r"^除外[:：]\s*\S")
 REQUEST_STAMP = re.compile(r"(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})")
 TRAILING_ELAPSED = re.compile(r"（(?:\d+時間)?\d+分）$")
@@ -452,6 +453,12 @@ def validate_report_content(key: str, artifact: object, key_blocks: Mapping[str,
     return []
 
 
+def _waits_on_miura(artifact: object) -> bool:
+    if not isinstance(artifact, dict) or artifact.get("kind") != "waiting":
+        return False
+    return bool(re.search(r"三浦|miura", str(artifact.get("next_owner") or ""), re.IGNORECASE))
+
+
 def validate_presentation(
     presentation: object,
     *,
@@ -473,6 +480,8 @@ def validate_presentation(
         return channel, ["三浦さんへの提示記録"]
     if channel in CHANNELS_REQUIRING_REF and not is_substantive_text(presentation.get("ref")):
         return channel, ["三浦さんへの提示記録（参照 ID）"]
+    if channel not in DECISION_CHANNELS and _waits_on_miura(artifact):
+        return channel, ["三浦さんの判断待ちはボードの ask か AskUserQuestion で提示してください"]
     if request_at is not None and presented_at < request_at:
         return channel, ["最新依頼に対する三浦さんへの提示記録"]
     if run_started is not None and presented_at.timestamp() + 1 < run_started.timestamp():
@@ -906,6 +915,7 @@ def record_artifact(
         _, missing_presentation = validate_presentation(
             candidate_presentation,
             expected_artifact_digest=new_digest,
+            artifact=artifact,
             require_report_verification=False,
         )
         if missing_presentation:
@@ -938,6 +948,7 @@ def record_artifact(
                 request_at=request_at,
                 run_started=boundary,
                 expected_artifact_digest=new_digest,
+                artifact=stored_artifact,
                 require_report_verification=False,
             )
             if missing_presentation:
@@ -986,10 +997,11 @@ def record_presentation(
         run_dir = candidate.get("run_dir") or document.get("run_dir") or target_path.parent.name
         for key in keys:
             target = by_key[key]
-            _, missing_artifact = validate_artifact(target.get("artifact"))
+            artifact = target.get("artifact")
+            _, missing_artifact = validate_artifact(artifact)
             if missing_artifact:
                 raise ValueError(f"{key}: 先に成果物を記録してから提示記録を保存してください（不足: {'・'.join(missing_artifact)}）")
-            digest = artifact_digest(target.get("artifact"))
+            digest = artifact_digest(artifact)
             request_at, _ = _item_request_time(target)
             stored = {**candidate, "run_dir": run_dir, "artifact_digest": digest}
             _, missing_for_item = validate_presentation(
@@ -997,6 +1009,7 @@ def record_presentation(
                 request_at=request_at,
                 run_started=boundary,
                 expected_artifact_digest=digest,
+                artifact=artifact,
                 require_report_verification=False,
             )
             if missing_for_item:
