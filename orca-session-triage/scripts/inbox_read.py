@@ -509,9 +509,10 @@ def print_answer_details(item: dict, answers: Mapping[str, dict]) -> None:
             print("  " + shlex.join(["timeline.py", "--lane", source_of(item), "--since", record["ts"]]))
 
 
-def inbox_entries(inbox: Path) -> list[dict]:
+def inbox_entries(inbox: Path, *, through: int = -1) -> list[dict]:
     """Every complete JSON object line of the inbox, in append order."""
-    data = inbox.read_bytes()
+    with inbox.open("rb") as stream:
+        data = stream.read(through)
     entries = []
     for raw in data[:complete_end(data)].splitlines():
         try:
@@ -1405,7 +1406,6 @@ def held_until_signal(me: str, holds: Path) -> dict[str, str]:
 
 
 def sends_to(me: str, handles: set[str], events: Path) -> dict[str, list[datetime]]:
-    """When this tab sent to each of `handles`, from the send records in orca-board's event log."""
     found: dict[str, list[datetime]] = {handle: [] for handle in handles}
     if not events.exists():
         return found
@@ -1419,6 +1419,77 @@ def sends_to(me: str, handles: set[str], events: Path) -> dict[str, list[datetim
                     and (sent := asked_at(item))):
                 found[item["to"]].append(sent)
     return found
+
+
+BOARD_SENDER = "三浦さん（ボード）"
+BOARD_SENDER_MARKERS = tuple(json.dumps(BOARD_SENDER, ensure_ascii=ascii_only).encode()
+                             for ascii_only in (False, True))
+
+
+def board_sends(events: Path, offset: int) -> tuple[int, list[tuple[str, str]]]:
+    sends = []
+    try:
+        with events.open("rb") as stream:
+            if offset > stream.seek(0, os.SEEK_END):
+                offset = 0
+            stream.seek(offset)
+            for raw in stream:
+                if not raw.endswith(b"\n"):
+                    break
+                offset += len(raw)
+                if (any(marker in raw for marker in BOARD_SENDER_MARKERS) and (item := entry(raw))
+                        and item.get("type") == "send" and item.get("from") == BOARD_SENDER
+                        and item.get("to") and not str(item.get("text") or "").startswith(f"{BOARD_SENDER}からの指示 [")):
+                    sends.append(item)
+    except FileNotFoundError:
+        return offset, []
+    ids = {item["intent_id"] for item in sends if item.get("intent_id")}
+    intents = {}
+    if ids:
+        journal = events.with_name(events.name + ".delivery")
+        try:
+            with journal.open("rb") as stream:
+                for raw in stream:
+                    if (item := entry(raw)) and item.get("type") == "send-intent" and item.get("id") in ids:
+                        intents[item["id"]] = item
+        except FileNotFoundError:
+            pass
+    waits = []
+    for send in sends:
+        at = asked_at(intents.get(send.get("intent_id"), send)) or asked_at(send)
+        if at:
+            waits.append((str(send["to"]), at.isoformat()))
+    return offset, waits
+
+
+def board_replies(events: Path, state: dict, reports: list[dict], new_data: bytes) -> dict[str, tuple[dict, str]]:
+    initial = "offset" not in state
+    offset, new_waits = board_sends(events, state.get("offset", 0))
+    pending: dict[str, list[datetime]] = {}
+    for handle, ts in [*state.get("pending", []), *new_waits]:
+        pending.setdefault(handle, []).append(datetime.fromisoformat(ts))
+    notified = set(state.get("notified", []))
+    replies = {}
+    if pending:
+        fresh = {item.get("id") for raw in new_data.splitlines() if (item := entry(raw))} if initial else set()
+        for report in reports:
+            handle = str(report.get("handle") or "")
+            if (handle not in pending or report.get("kind") != "info" or not (identifier := report.get("id"))
+                    or report.get("step") in ("board-answer", "board-answer-recorded")
+                    or not (reported := asked_at(report))):
+                continue
+            sent = max((at for at in pending[handle] if at <= reported), default=None)
+            if sent is None:
+                continue
+            remaining = [at for at in pending.pop(handle) if at > reported]
+            if remaining:
+                pending[handle] = remaining
+            if identifier not in notified and (not initial or identifier in fresh):
+                replies[identifier] = (report, f"{sent.astimezone():%H:%M} のボードの回答への返事")
+            notified.add(identifier)
+    state.update(offset=offset, pending=[[handle, at.isoformat()] for handle, times in pending.items() for at in times],
+                 notified=sorted(notified))
+    return replies
 
 
 def last_reports(inbox: Path, end: int) -> dict[str, dict]:
@@ -1453,7 +1524,8 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
 
 
 def new_lines(inbox: Path, start: int, data: bytes, me: str | None, *,
-              confirmed_through: int = 0) -> list[tuple[str, bool]]:
+              confirmed_through: int = 0,
+              replies: dict[str, tuple[dict, str]] | None = None) -> list[tuple[str, bool]]:
     """A summary line per new ask, board answer and done, and per info this tab waits on (`waited_reasons`) with its reason,
     each with whether it needs the short batching interval."""
     items, ends = [], []
@@ -1465,13 +1537,17 @@ def new_lines(inbox: Path, start: int, data: bytes, me: str | None, *,
             ends.append(end)
     waits_on = me and any(item.get("kind") == "info" for item in items)
     reasons = waited_reasons(items, last_reports(inbox, start), me) if waits_on else [None] * len(items)
+    replies = dict(replies or {})
     lines = []
     for item, reason, end in zip(items, reasons, ends):
+        if reply := replies.pop(item.get("id"), None):
+            reason = reply[1]
         answer = item.get("kind") == "info" and item.get("step") == "board-answer"
         shared = item.get("kind") in WATCHED_KINDS or answer
         if (shared and end > confirmed_through) or (reason and not shared):
             line = summary_line(item) + (f"  [{reason}]" if reason else "")
             lines.append((line, item.get("kind") == "ask" or answer))
+    lines.extend((f"{summary_line(report)}  [{reason}]", False) for report, reason in replies.values())
     return lines
 
 
@@ -1682,6 +1758,12 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                 print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
                       file=sys.stderr)
             position = saved = int(cursor.read_text().strip())
+            board_checkpoint = cursor.with_name(cursor.name + ".board-replies.json")
+            try:
+                board = json.loads(board_checkpoint.read_text(encoding="utf-8")) if me else {}
+            except FileNotFoundError:
+                board = {}
+            saved_board = board.copy()
             batch: list[str] = []
             urgent = False
             batch_started = 0.0
@@ -1690,14 +1772,16 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                     return
                 data = bytes_after(inbox, position)
                 complete = complete_end(data)
-                tagged = new_lines(inbox, position, data[:complete], me,
-                                   confirmed_through=confirmed_through) if complete else []
+                entries = inbox_entries(inbox, through=position + complete)
+                replies = board_replies(events_path(), board, entries, data[:complete]) if me else {}
+                tagged = new_lines(inbox, position, data[:complete], me, confirmed_through=confirmed_through,
+                                   replies=replies)
                 lines = [line for line, _ in tagged]
                 urgent = urgent or any(immediate for _, immediate in tagged)
                 position += complete
                 now = datetime.now().astimezone()
                 claims = read_claims(claims_path())
-                asks = open_asks(inbox_entries(inbox), answered_ids(answers))
+                asks = open_asks(entries, answered_ids(answers))
                 for ask in asks:
                     claim = ask_claim(ask, claims)
                     if claim:
@@ -1723,6 +1807,9 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                     if batch or position != saved:
                         save(cursor, position)
                         saved = position
+                    if board != saved_board:
+                        save_watch_checkpoint(board_checkpoint, board)
+                        saved_board = board.copy()
                     if options.once or batch and options.exit_on_event:
                         return
                     batch = []
