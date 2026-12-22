@@ -44,6 +44,7 @@ import sys
 from typing import Protocol
 
 import hourly_runtime
+from commitment_store import open_cleanup_commitments
 import rm_check
 import scan_sessions
 
@@ -373,6 +374,11 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
         if isinstance(host, OrcaTabs) and not preview:
             if blocker := scan_sessions.coordinator_close_blocker(host.orca, environment, handle):
                 return False, f"{handle}: KEPT -> {blocker}"
+            commitments = open_cleanup_commitments(state_file.expanduser())
+            handles = set(row_handles(row))
+            if blockers := scan_sessions.board_cleanup_blockers(
+                    commitments, row, handles, {(environment, tab) for tab in handles}):
+                return False, f"{handle}: KEPT -> {'。'.join(blockers)}"
         if (environment, handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
             return False, f"{handle}: KEPT -> 保留中のタブ"
         if preview:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from email.message import Message
 from types import ModuleType
@@ -12417,6 +12418,22 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_cleanup_lock_contention_does_not_publish_a_completed_cleanup_ask(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source, state = work / "scan.json", work / "state.json"
+            source.write_text(json.dumps([
+                {"path": str(work / "lane"), "orca_identity": "fixture", "class": "finished"}
+            ]))
+            args = Namespace(state_file=state, orca="fixture-orca")
+            with (work / "state.json.close-finished.lock").open("w") as lock, redirect_stdout(io.StringIO()):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(hourly.run_cleanup(args, source, work), 0)
+            result = json.loads((work / "cleanup-result.json").read_text())
+            self.assertEqual(result["status"], "skipped")
+            self.assertFalse((work / "cleanup-ask.json").exists())
+
     def test_cleanup_ask_selects_latest_completed_result_while_current_is_pending(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:

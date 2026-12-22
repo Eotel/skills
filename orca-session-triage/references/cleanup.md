@@ -18,8 +18,11 @@ before closing any of them and rechecks the worktree before
 `orca worktree rm`. It follows every page of `run-list --full` on the tab's
 Orca environment. A coordinator handle or an incomplete lookup keeps the tab.
 Before closing, Orca resolves the target's current Run through its pane, which
-also protects coordinators whose terminal handle changed. Cleanup rechecks
-holds after that lookup.
+also protects coordinators whose terminal handle changed. Inside a structured
+Orca session, cleanup compares the Run list with the live terminal inventory.
+An unmatched coordinator keeps the tabs in that environment. Open board
+follow-ups, holds, and asks keep their worktrees out of cleanup. Cleanup
+rechecks holds after inspecting the Run.
 
 `--close-finished` has a 600-second budget (`--cleanup-budget` overrides it).
 On expiration it reports the uninspected worktrees and any interrupted check.

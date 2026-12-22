@@ -1059,9 +1059,12 @@ def run_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> int:
         print_completion(result)
         print_read(result, datetime.now(timezone.utc))
         lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
-        _, summary = write_cleanup_ask(scan_sessions.saved_rows(str(source)), lines, directory,
-                                       state_file=args.state_file.expanduser())
-        print(summary)
+        if any(line.startswith(scan_sessions.CLEANUP_BUSY) for line in lines):
+            result["status"] = "skipped"
+        else:
+            _, summary = write_cleanup_ask(scan_sessions.saved_rows(str(source)), lines, directory,
+                                           state_file=args.state_file.expanduser())
+            print(summary)
     except (OSError, ValueError) as error:
         result.update(exit_code=1, error=str(error))
         print(f"cleanup-ask: {error}", file=sys.stderr)
@@ -1146,6 +1149,10 @@ def main(argv: list[str] | None = None) -> int:
                     and item.get("result") == str(directory.resolve() / cleanup_result.name) for item in results):
                 if not cleanup_result.is_file():
                     print(f"cleanup-ask: 片付けの結果待ち | {cleanup_result}", file=sys.stderr)
+                    return 3
+                result = scan_sessions.read_json_file(cleanup_result)
+                if isinstance(result, dict) and result.get("status") == "skipped":
+                    print(f"cleanup-ask: 別の片付けが実行中だったためスキップ | {cleanup_result}", file=sys.stderr)
                     return 3
                 print(f"cleanup-ask: 片付けの結果を確認してください | {cleanup_result}", file=sys.stderr)
                 return 1

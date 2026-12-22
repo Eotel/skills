@@ -285,6 +285,22 @@ class CloseTabsTests(unittest.TestCase):
         self.assertIn("保留中のタブ", message)
         closed.assert_not_called()
 
+    def test_structured_session_uses_live_inventory_and_keeps_unmatched_coordinators(self) -> None:
+        scan = close_tabs.scan_sessions
+        page = {"runs": [{"id": "run_1", "coordinator_handle": "term_previous"}], "nextCursor": None}
+        terminal = {"handle": "term_shell", "connected": True}
+        inventory = {"terminals": [terminal, {"handle": "term_previous", "connected": True}], "truncated": False}
+        incomplete = {"terminals": [terminal], "truncated": False}
+        with (patch.dict(os.environ, {"ORCA_AGENT_SESSION_ID": "fixture-session"}),
+              patch.object(scan.hourly_runtime, "orca_result", side_effect=[
+                  page, inventory, page, incomplete]) as orca):
+            self.assertIsNone(scan.coordinator_close_blocker("fixture-orca", "paired", "term_shell"))
+            self.assertIn(scan.RUN_LOOKUP_FAILED,
+                          scan.coordinator_close_blocker("fixture-orca", "paired", "term_shell") or "")
+        self.assertEqual([call.args[1:3] for call in orca.call_args_list],
+                         [("orchestration", "run-list"), ("terminal", "list")] * 2)
+        self.assertTrue(all("--environment" in call.args and "paired" in call.args for call in orca.call_args_list))
+
     def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:
         scan = close_tabs.scan_sessions
         prompt = "› Ask Codex to do anything"

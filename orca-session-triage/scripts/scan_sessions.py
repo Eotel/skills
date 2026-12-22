@@ -32,6 +32,7 @@ import re
 import shlex
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -44,7 +45,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import hourly_runtime
 import inbox_read
-from commitment_store import hold_rows, read_document, read_lines
+from commitment_store import hold_rows, open_cleanup_commitments, read_document, read_lines
 import lead_decisions
 import retro_ledger
 import rm_check
@@ -1045,6 +1046,7 @@ def disconnected_terminal(term: dict) -> bool:
 
 RUN_LOOKUP_FAILED = "端末が担当する Run を照合できない"
 RUN_COORDINATOR = "Run の状態で管理するコーディネーター端末"
+CLEANUP_BUSY = "close-finished: 別の片付けが実行中"
 
 
 def run_lookup_error(error: Exception) -> str:
@@ -1074,6 +1076,21 @@ def run_coordinators(orca: str, environment: str | None) -> set[str] | str:
 
 def coordinator_close_blocker(orca: str, environment: str | None, handle: str) -> str | None:
     where = ("--environment", environment) if environment else ()
+    if os.environ.get("ORCA_AGENT_SESSION_ID"):
+        coordinators = run_coordinators(orca, environment)
+        if blocker := coordinator_blocker_from(coordinators, handle):
+            return blocker
+        try:
+            page = hourly_runtime.orca_result(orca, "terminal", "list", "--limit", "10000", *where,
+                                              timeout=ORCA_TIMEOUT)
+            if page.get("truncated") is not False or not isinstance(page.get("terminals"), list):
+                raise ValueError("環境の端末一覧を確認できない")
+            live = {tab["handle"] for tab in page["terminals"] if tab.get("connected") is True}
+            if handle not in live or not isinstance(coordinators, set) or not coordinators.issubset(live):
+                raise ValueError("Run の担当端末を現在の端末一覧と照合できない")
+            return None
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
+            return run_lookup_error(error)
     env = os.environ.copy()
     env.pop("ORCA_TERMINAL_HANDLE", None)
     env.pop("ORCA_PANE_KEY", None)
@@ -3332,6 +3349,27 @@ def ask_targets(report: dict, row: dict, tabs: set[str], known_tabs: Collection[
             and (report.get("repo") or "") in row_repos(row))
 
 
+def board_cleanup_blockers(commitments: list[dict], row: dict, tabs: set[str],
+                           known_tabs: Collection[tuple[str | None, str]]) -> list[str]:
+    names = handoff_names(row)
+    host = row.get("environment") or os.environ.get("TRIAGE_HOST") or socket.gethostname()
+    aliases = {value.casefold().removesuffix(".local") for value in (host, row.get("host_id")) if value}
+    if not row.get("environment"):
+        aliases.add("local")
+        aliases.add(socket.gethostname().casefold().removesuffix(".local"))
+    blockers = []
+    for item in commitments:
+        data = item["data"]
+        lane = item["lane"]
+        source = str(data.get("host") or data.get("environment") or item["host"] or "")
+        source_matches = not source or source.casefold().removesuffix(".local") in aliases
+        if (ask_targets(data, row, tabs, known_tabs)
+                or lane == row_identity(row) or (source_matches and lane in names)
+                or (source_matches and hold_worktree(data) == row["path"])):
+            blockers.append(f"ボードで未解決の {item['kind']} {item['id']}")
+    return blockers
+
+
 def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file: Path,
                              now: datetime | None = None, *,
                              entries: list[dict] | None = None, answers_file: Path | None = None,
@@ -3355,6 +3393,12 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     entries = entries or []
     answered = inbox_read.answered_ids(answers_file) if answers_file else frozenset()
     open_asks = inbox_read.open_asks(entries, answered | frozenset(inbox_read.withdrawal_times(entries)))
+    board_commitments = []
+    board_error = None
+    try:
+        board_commitments = open_cleanup_commitments(state_file)
+    except (ImportError, OSError, ValueError, sqlite3.Error) as error:
+        board_error = f"ボードの後追い・保留・ask を照合できない（{error}）"
     presented_answers = {}
     if state.get("presented") and answers_file:
         handoff_asks = {item.decision: item.ask_id for item in
@@ -3396,6 +3440,9 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
             names.add(f"local::{row['path']}")
         tabs = {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
         blockers = []
+        if board_error:
+            blockers.append(board_error)
+        blockers.extend(board_cleanup_blockers(board_commitments, row, tabs, tabs_in_scan))
         if lead == row_identity(row):
             blockers.append("指揮の作業場")
         if not environment and (unremovable := non_worktree_blocker(Path(row["path"]))):
@@ -5307,7 +5354,10 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     for row in rows:
         if (row.get("orca_identity") and not row.get("main") and not row.get("automation_blocker")
                 and (pr_cleanup.completed_pr(row) or pr_cleanup.removable_finished(row))):
-            completed_worktrees.append(row)
+            if reason := pr_cleanup.pending(row, None):
+                print(f"{row_identity(row)}: WORKTREE KEPT -> {reason}", flush=True)
+            else:
+                completed_worktrees.append(row)
             continue
         closable = close_candidates(row)
         shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and closable
@@ -5315,21 +5365,23 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
             continue
         tab_rows.append(row)
 
-    def close_row_tabs(row: dict) -> bool:
-        refused = False
-        name = row_name(row)
-        closable = close_candidates(row)
-        tabs = [handle for handle in dict.fromkeys(
-            [*closable, *(tab.get("handle") for tab in row.get("terminals") or []),
-             *(card.get("handle") for card in row.get("done_cards") or [])]) if handle]
+    def tab_hold(row: dict) -> str:
         decision = row.get("removal_decision") or {}
-        held = "。".join([
+        return "。".join([
             *(row.get("cleanup_blockers") or []),
             *([f"指揮の回答: {' '.join(str(decision.get('answer') or '').split())[:80]}"]
               if decision and not decision.get("allows_removal") else []),
             *(["未配信の約束の送り先"] if row.get("pending_handoffs") else []),
             *(["未 commit・未 push の変更"] if any((row.get("git") or {}).get(key)
                                                    for key in ("dirty", "unpushed")) else [])])
+
+    def close_row_tabs(row: dict, held: str = "") -> bool:
+        refused = False
+        name = row_name(row)
+        closable = close_candidates(row)
+        tabs = [handle for handle in dict.fromkeys(
+            [*closable, *(tab.get("handle") for tab in row.get("terminals") or []),
+             *(card.get("handle") for card in row.get("done_cards") or [])]) if handle]
         for handle in tabs:
             if held:
                 print(f"{name}: {handle}: KEPT -> {held}")
@@ -5348,7 +5400,13 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
 
     completed_worktrees.sort(key=lambda item: (not item.get("done_cards"), not item.get("environment")))
     worktrees = {row_identity(row) for row in completed_worktrees}
-    candidates = {row_identity(row): row for row in [*tab_rows, *completed_worktrees]}
+    candidates = {}
+    for row in tab_rows:
+        if reason := tab_hold(row):
+            close_row_tabs(row, reason)
+        else:
+            candidates[row_identity(row)] = row
+    candidates.update({row_identity(row): row for row in completed_worktrees})
     if not candidates:
         return 0
     state_path = args.state_file.expanduser().with_name(args.state_file.name + ".close-finished.json")
@@ -5357,7 +5415,7 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print(f"close-finished: 別の片付けが実行中（未検査 {len(candidates)} 件）")
+            print(f"{CLEANUP_BUSY}（未検査 {len(candidates)} 件）")
             return 0
         state = read_json_file(state_path)
         state = state if isinstance(state, dict) else {}

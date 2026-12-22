@@ -310,7 +310,8 @@ to `cleanup-result.json` for the final exit code and timing. See
 cleanup process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
 and the available cleanup outcomes.
 `hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
-`--dir` it uses that run and exits 3 if its result is pending. Group the
+`--dir` it uses that run and exits 3 for a pending result or lock contention.
+An overlapping run leaves the previous completed cleanup available. Group the
 remaining requests into one ask for Miura-san and include the recommended
 choice first. See `cleanup.md` for the checks performed before closing tabs or
 removing worktrees.

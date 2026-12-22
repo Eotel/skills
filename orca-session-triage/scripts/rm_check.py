@@ -2329,7 +2329,7 @@ def remove_path(path: Path) -> None:
 
 
 def archive(source: Path, target: Path, worktree: Path, *, restore_approval: str | None = None,
-            recorded_paths: dict[str, Path] | None = None) -> dict:
+            recorded_paths: dict[str, Path] | None = None, deadline_at: float | None = None) -> dict:
     """Copy `source` to `target`, compare every file, record the move in the archive's manifest, then delete
     `source`. A copy that fails or differs is deleted and `source` stays, so nothing is lost on the way."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2351,9 +2351,20 @@ def archive(source: Path, target: Path, worktree: Path, *, restore_approval: str
         entry["restore_approval"] = restore_approval
         entry["recorded_paths"] = {name: str(path.relative_to(source)) for name, path in (recorded_paths or {}).items()
                                    if path.is_relative_to(source)}
+    try:
+        require_cleanup_time(deadline_at)
+    except TimeoutError as error:
+        remove_path(target)
+        return {**moved, "verified": False, "error": str(error)}
     with (target.parent / ARCHIVE_MANIFEST).open("a", encoding="utf-8") as manifest:
         manifest.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    remove_path(source)
+        manifest.flush()
+        try:
+            require_cleanup_time(deadline_at)
+        except TimeoutError as error:
+            manifest.write(json.dumps({**entry, "source_retained": True}, ensure_ascii=False) + "\n")
+            return {**moved, "verified": False, "error": str(error)}
+        remove_path(source)
     return moved
 
 
@@ -3174,7 +3185,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                         require_cleanup_time(args.cleanup_deadline)
                         archived.append(archive(source, archive_target(args.archive_dir, root, source, day), root,
                                                 restore_approval=args.restore_approval,
-                                                recorded_paths=recorded_paths))
+                                                recorded_paths=recorded_paths, deadline_at=args.cleanup_deadline))
         if any(item["verified"] for item in archived):
             kept = {key: result[key] for key in ("detached",) if key in result}
             result = {**recheck(), **kept}

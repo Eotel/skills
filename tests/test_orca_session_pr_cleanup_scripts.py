@@ -4,6 +4,7 @@ from contextlib import nullcontext, redirect_stdout
 import io
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,45 @@ import scan_sessions
 
 
 class CompletedPrCleanupTests(unittest.TestCase):
+    def test_open_board_items_exclude_worktree_from_cleanup_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            board = root / "board.sqlite3"
+            path = str(root / "lane")
+            with sqlite3.connect(board) as db:
+                db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
+                db.executemany("INSERT INTO commitment VALUES (?, ?, ?, NULL, '{}', ?)", [
+                    ("a", "ask", path, "asking"), ("b", "hold", path, "open"), ("c", "follow_up", path, "open"),
+                    ("d", "follow_up", path, "closed"), ("e", "ask", str(root / "other"), "open")])
+            source = root / "scan.json"
+            row = {"path": path, "class": "finished", "orca_identity": "fixture", "agent_ownership_observed": True}
+            source.write_text(json.dumps([row]))
+            args = ["--from", str(source), "--state-file", str(root / "state.json"),
+                    "--inbox", str(root / "inbox"), "--ask-answers", str(root / "answers"),
+                    "--decisions-file", str(root / "decisions"), "--verdicts", str(root / "verdicts"),
+                    "--close-finished"]
+            with (patch.dict("os.environ", {"ORCA_BOARD_DB": str(board), "TRIAGE_HOLDS": str(root / "holds.sqlite")}),
+                  patch.object(pr_cleanup, "cleanup_with_previous_keep") as cleanup, redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(scan_sessions.main(args), 0)
+            cleanup.assert_not_called()
+            self.assertIn("ボードで未解決の ask a。ボードで未解決の hold b。ボードで未解決の follow_up c",
+                          out.getvalue())
+
+    def test_archive_retains_original_if_the_deadline_passes_before_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target = root / "lane" / ".yomiyasu", root / "archive" / "copy"
+            source.mkdir(parents=True)
+            (source / "notes.md").write_text("original\n")
+            with patch.object(rm_check.time, "time", side_effect=[100, 102]):
+                result = rm_check.archive(source, target, source.parent, deadline_at=101)
+            self.assertFalse(result["verified"])
+            self.assertIn("片付けの時間上限", result["error"])
+            self.assertTrue((source / "notes.md").is_file())
+            self.assertTrue((target / "notes.md").is_file())
+            manifest = (target.parent / rm_check.ARCHIVE_MANIFEST).read_text().splitlines()
+            self.assertTrue(json.loads(manifest[-1])["source_retained"])
+
     def test_close_finished_reuses_only_unchanged_git_holds(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
