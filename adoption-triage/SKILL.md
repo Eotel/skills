@@ -12,3 +12,7 @@ Read [references/ledger.md](references/ledger.md) when writing, collecting, or r
 Submit evidenced improvements during work with [references/submission.md](references/submission.md). Use the same submission for Claude, Codex, mixed evidence, and manual reviews.
 
 Read [references/consolidation.md](references/consolidation.md) when a session is started to consolidate the ledger, such as from the adoption page's 整理 button. It reviews every candidate and proposes merges, confirmations of work already in place, and retirements with evidence; decisions stay on the adoption page.
+
+## Observed triage facts
+
+Read [references/observed-triage-facts.md](references/observed-triage-facts.md) when troubleshooting a tool used in hourly triage.
