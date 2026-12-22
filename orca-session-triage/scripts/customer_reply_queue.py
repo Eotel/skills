@@ -6,7 +6,9 @@ Extends `customer-reply-candidates.json` with a `queue` of customer reply items
 1. An artifact: either a reply draft (`kind: "reply_draft"`, `draft`) or a
    waiting record (`kind: "waiting"`, `reason`, `next_owner`, `interim_report`).
 2. A presentation record to Miura (`presentation`: `channel`, `presented_at`,
-   and `ref` where required by the channel).
+   matching `artifact_digest`, and `ref` where required by the channel). When
+   `channel == "report"`, the Stop hook (or `check --report-file`) also verifies
+   that the current artifact content appears in the report text.
 
 `hourly_read.py`, `stop_check.py`, and this CLI all share `evaluate_document`
 so enumeration without artifacts or presentation is judged as `未処理 N 件`.
@@ -17,7 +19,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,6 +46,8 @@ CHANNELS_REQUIRING_REF = frozenset(("board_ask", "backlog_prepare_report"))
 EXCLUDE_ANSWER = re.compile(r"^除外[:：]\s*\S")
 REQUEST_STAMP = re.compile(r"(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})")
 TRAILING_ELAPSED = re.compile(r"（(?:\d+時間)?\d+分）$")
+RUN_DIR_STAMP = re.compile(r"^(\d{8}T\d{6}Z)(?:-|$)")
+MARKDOWN_LINE_PREFIX = re.compile(r"^\s*(?:>+\s*|[-*+]\s+|\d+[.)]\s+)?")
 PLACEHOLDER_TEXT = frozenset((
     "", "-", "--", "—", "なし", "無し", "未定", "未作成", "未確認", "不明",
     "tbd", "todo", "n/a", "none", "null", "(なし)", "（なし）",
@@ -76,6 +81,7 @@ class ItemEvaluation:
 @dataclass(frozen=True)
 class QueueEvaluation:
     items: tuple[ItemEvaluation, ...]
+    backlog_ok: bool = True
 
     @property
     def total(self) -> int:
@@ -95,10 +101,11 @@ class QueueEvaluation:
 
     @property
     def is_done(self) -> bool:
-        return not self.pending
+        return self.backlog_ok and not self.pending
 
-    def summary(self) -> dict[str, int]:
+    def summary(self) -> dict[str, Any]:
         return {
+            "backlog_ok": self.backlog_ok,
             "total": self.total,
             "pending": len(self.pending),
             "processed": len(self.processed),
@@ -108,6 +115,7 @@ class QueueEvaluation:
     def to_dict(self) -> dict[str, Any]:
         return {
             "done": self.is_done,
+            "backlog_ok": self.backlog_ok,
             "summary": self.summary(),
             "items": [item.to_dict() for item in self.items],
         }
@@ -131,19 +139,68 @@ def is_valid_next_owner(value: object) -> bool:
     return normalized not in INVALID_NEXT_OWNERS
 
 
-def parse_request_at(value: object) -> datetime | None:
+def parse_request_at_with_precision(value: object) -> tuple[datetime | None, str]:
     if not isinstance(value, str) or not value.strip():
-        return None
+        return None, ""
     parsed = scan_sessions.parse_time(value)
     if parsed is not None:
-        return parsed
+        return parsed, "second"
     if match := REQUEST_STAMP.search(value):
         try:
             naive = datetime.strptime(" ".join(match[1].split()), "%Y/%m/%d %H:%M")
-            return naive.replace(tzinfo=lead_decisions.JST)
+            return naive.replace(tzinfo=lead_decisions.JST), "minute"
+        except ValueError:
+            return None, ""
+    return None, ""
+
+
+def parse_request_at(value: object) -> datetime | None:
+    parsed, _ = parse_request_at_with_precision(value)
+    return parsed
+
+
+def _item_request_time(item: Mapping[str, Any]) -> tuple[datetime | None, str]:
+    raw_precision = item.get("request_at_precision")
+    precision_hint = raw_precision if isinstance(raw_precision, str) and raw_precision in ("minute", "second") else ""
+    parsed, parsed_precision = parse_request_at_with_precision(item.get("request_at"))
+    if parsed is not None:
+        if precision_hint:
+            return parsed, precision_hint
+        request_text = item.get("request")
+        if (isinstance(request_text, str) and REQUEST_STAMP.search(request_text)
+                and parsed.second == 0 and parsed.microsecond == 0):
+            return parsed, "minute"
+        return parsed, parsed_precision
+    parsed, parsed_precision = parse_request_at_with_precision(item.get("request"))
+    if parsed is not None:
+        return parsed, precision_hint or parsed_precision
+    return None, ""
+
+
+def parse_run_dir_time(run_dir: object) -> datetime | None:
+    if not isinstance(run_dir, str) or not run_dir:
+        return None
+    if match := RUN_DIR_STAMP.match(run_dir):
+        try:
+            return datetime.strptime(match[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
         except ValueError:
             return None
     return None
+
+
+def effective_run_started(
+    document: Mapping[str, Any],
+    explicit: datetime | None = None,
+) -> datetime | None:
+    if explicit is not None:
+        return explicit
+    for field in ("run_started_at", "generated_at"):
+        raw = document.get(field)
+        if isinstance(raw, str) and raw.strip():
+            parsed = scan_sessions.parse_time(raw)
+            if parsed is not None:
+                return parsed
+    return parse_run_dir_time(document.get("run_dir"))
 
 
 def request_identity(row: Mapping[str, Any]) -> str:
@@ -157,6 +214,29 @@ def request_identity(row: Mapping[str, Any]) -> str:
     if isinstance(request, str) and request.strip():
         return TRAILING_ELAPSED.sub("", request.strip())
     return ""
+
+
+def _compact(value: object) -> str:
+    return " ".join(str(value or "").split()).strip()
+
+
+def artifact_digest(artifact: object) -> str | None:
+    if not isinstance(artifact, dict):
+        return None
+    kind = artifact.get("kind")
+    if kind == "reply_draft":
+        payload: dict[str, str] = {"kind": "reply_draft", "draft": _compact(artifact.get("draft"))}
+    elif kind == "waiting":
+        payload = {
+            "kind": "waiting",
+            "reason": _compact(artifact.get("reason")),
+            "next_owner": _compact(artifact.get("next_owner")),
+            "interim_report": _compact(artifact.get("interim_report")),
+        }
+    else:
+        return None
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def validate_artifact(artifact: object) -> tuple[str | None, list[str]]:
@@ -179,11 +259,51 @@ def validate_artifact(artifact: object) -> tuple[str | None, list[str]]:
     return None, ["回答案または確認待ち（理由・次の担当・途中報告案）"]
 
 
+def _normalize_report_for_match(text: str) -> str:
+    lines = [MARKDOWN_LINE_PREFIX.sub("", line).strip() for line in text.splitlines()]
+    return " ".join(" ".join(line.split()) for line in lines if line)
+
+
+def _report_contains_text(report_text: str, required_text: object) -> bool:
+    if not isinstance(required_text, str) or not required_text.strip():
+        return False
+    normalized_report = _normalize_report_for_match(report_text)
+    required_lines = [
+        " ".join(MARKDOWN_LINE_PREFIX.sub("", line).split())
+        for line in required_text.splitlines()
+    ]
+    substantive_lines = [line for line in required_lines if line]
+    if not substantive_lines:
+        return False
+    return all(line in normalized_report for line in substantive_lines)
+
+
+def validate_report_content(artifact: object, report_text: str) -> list[str]:
+    if not isinstance(artifact, dict):
+        return []
+    kind = artifact.get("kind")
+    if kind == "reply_draft":
+        return [] if _report_contains_text(report_text, artifact.get("draft")) else ["最終報告への回答案の記載"]
+    if kind == "waiting":
+        missing: list[str] = []
+        if not _report_contains_text(report_text, artifact.get("reason")):
+            missing.append("最終報告への確認待ちの理由の記載")
+        if not _report_contains_text(report_text, artifact.get("next_owner")):
+            missing.append("最終報告への次の担当の記載")
+        if not _report_contains_text(report_text, artifact.get("interim_report")):
+            missing.append("最終報告への途中報告案の記載")
+        return missing
+    return []
+
+
 def validate_presentation(
     presentation: object,
     *,
     request_at: datetime | None = None,
     run_started: datetime | None = None,
+    expected_artifact_digest: str | None = None,
+    artifact: object = None,
+    report_text: str | None = None,
 ) -> tuple[str | None, list[str]]:
     if not isinstance(presentation, dict):
         return None, ["三浦さんへの提示記録"]
@@ -199,19 +319,54 @@ def validate_presentation(
         return channel, ["最新依頼に対する三浦さんへの提示記録"]
     if run_started is not None and presented_at.timestamp() + 1 < run_started.timestamp():
         return channel, ["この回の三浦さんへの提示記録"]
+    if expected_artifact_digest is not None:
+        recorded_digest = presentation.get("artifact_digest")
+        if not isinstance(recorded_digest, str) or recorded_digest != expected_artifact_digest:
+            return channel, ["更新後の成果物に対する三浦さんへの再提示記録"]
+    if channel == "report" and report_text is not None:
+        report_missing = validate_report_content(artifact, report_text)
+        if report_missing:
+            return channel, report_missing
     return channel, []
+
+
+def _exclusion_threshold(
+    request_at: datetime | None,
+    request_precision: str,
+    run_started: datetime | None,
+) -> datetime | None:
+    if request_at is not None:
+        # Minute-precision timestamps (e.g. `2026/12/22 09:00` from backlog-watch)
+        # cover the entire minute [09:00:00, 09:00:59], so a key-only exclusion
+        # must be at or after the next minute boundary to prove it followed the comment.
+        if request_precision == "minute":
+            return request_at + timedelta(minutes=1)
+        return request_at
+    return run_started
 
 
 def active_exclusion(
     key: str,
     *,
+    request_id: str = "",
     request_at: datetime | None,
+    request_precision: str = "",
     run_started: datetime | None,
     decisions: Mapping[str, lead_decisions.Decision] | None,
     stored: object = None,
 ) -> dict[str, str] | None:
-    threshold = request_at if request_at is not None else run_started
+    threshold = _exclusion_threshold(request_at, request_precision, run_started)
     if decisions is not None:
+        if request_id:
+            scoped = decisions.get(f"customer-reply-exclude:backlog:{key}::{request_id}")
+            if scoped is not None:
+                scoped_answer = scoped.answer.strip()
+                if EXCLUDE_ANSWER.match(scoped_answer) and scan_sessions.parse_time(scoped.decided_at) is not None:
+                    return {
+                        "decision": scoped.decision,
+                        "reason": scoped_answer,
+                        "decided_at": scoped.decided_at,
+                    }
         decision = decisions.get(f"customer-reply-exclude:backlog:{key}")
         if decision is None:
             return None
@@ -232,15 +387,18 @@ def active_exclusion(
         return None
     reason = stored.get("reason")
     decided_raw = stored.get("decided_at")
+    decision_key = str(stored.get("decision") or f"customer-reply-exclude:backlog:{key}")
     if not isinstance(reason, str) or not EXCLUDE_ANSWER.match(reason.strip()) or not isinstance(decided_raw, str):
         return None
     decided_at = scan_sessions.parse_time(decided_raw)
     if decided_at is None:
         return None
+    if request_id and decision_key == f"customer-reply-exclude:backlog:{key}::{request_id}":
+        return {"decision": decision_key, "reason": reason.strip(), "decided_at": decided_raw}
     if threshold is not None and decided_at < threshold:
         return None
     return {
-        "decision": str(stored.get("decision") or f"customer-reply-exclude:backlog:{key}"),
+        "decision": decision_key,
         "reason": reason.strip(),
         "decided_at": decided_raw,
     }
@@ -248,15 +406,19 @@ def active_exclusion(
 
 def _row_to_queue_item(row: Mapping[str, Any], now_iso: str) -> dict[str, Any]:
     request = str(row.get("request") or "-")
-    request_at = row.get("request_at")
-    if not isinstance(request_at, str) or not request_at.strip():
-        parsed = parse_request_at(request)
-        request_at = parsed.isoformat() if parsed is not None else ""
+    request_at_dt, precision = _item_request_time(row)
+    raw_request_at = row.get("request_at")
+    request_at = (
+        raw_request_at.strip()
+        if isinstance(raw_request_at, str) and raw_request_at.strip()
+        else (request_at_dt.isoformat() if request_at_dt is not None else "")
+    )
     return {
         "key": str(row["key"]),
         "kind": str(row.get("kind") or "返信"),
         "request_id": request_identity({**row, "request_at": request_at}),
         "request_at": request_at,
+        "request_at_precision": precision,
         "request": request,
         "owner": str(row.get("owner") or "-"),
         "answer": str(row.get("answer") or "-"),
@@ -292,13 +454,17 @@ def evaluate_item(
     *,
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     run_started: datetime | None = None,
+    report_text: str | None = None,
 ) -> ItemEvaluation:
     key = str(item["key"])
     kind = str(item.get("kind") or "返信")
-    request_at = parse_request_at(item.get("request_at")) or parse_request_at(item.get("request"))
+    request_id = request_identity(item)
+    request_at, request_precision = _item_request_time(item)
     excluded = active_exclusion(
         key,
+        request_id=request_id,
         request_at=request_at,
+        request_precision=request_precision,
         run_started=run_started,
         decisions=decisions,
         stored=item.get("excluded"),
@@ -313,11 +479,16 @@ def evaluate_item(
             presentation_channel=None,
             excluded_reason=excluded["reason"],
         )
-    artifact_kind, artifact_missing = validate_artifact(item.get("artifact"))
+    artifact = item.get("artifact")
+    artifact_kind, artifact_missing = validate_artifact(artifact)
+    expected_digest = artifact_digest(artifact) if not artifact_missing else None
     channel, presentation_missing = validate_presentation(
         item.get("presentation"),
         request_at=request_at,
         run_started=run_started,
+        expected_artifact_digest=expected_digest,
+        artifact=artifact if not artifact_missing else None,
+        report_text=report_text,
     )
     missing = tuple([*artifact_missing, *presentation_missing])
     return ItemEvaluation(
@@ -335,10 +506,17 @@ def evaluate_document(
     *,
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     run_started: datetime | None = None,
+    report_text: str | None = None,
 ) -> QueueEvaluation:
+    backlog_ok = document.get("backlog_ok") is not False
+    boundary = effective_run_started(document, run_started)
     items = queue_items_from_document(document)
     return QueueEvaluation(
-        tuple(evaluate_item(item, decisions=decisions, run_started=run_started) for item in items)
+        tuple(
+            evaluate_item(item, decisions=decisions, run_started=boundary, report_text=report_text)
+            for item in items
+        ),
+        backlog_ok=backlog_ok,
     )
 
 
@@ -357,6 +535,8 @@ def _carry_previous(
     _, missing_artifact = validate_artifact(artifact)
     if isinstance(artifact, dict) and not missing_artifact:
         carried = dict(artifact)
+        if not carried.get("digest"):
+            carried["digest"] = artifact_digest(carried)
         if previous_run_dir and not carried.get("carried_from"):
             carried["carried_from"] = previous_run_dir
         current["artifact"] = carried
@@ -390,11 +570,15 @@ def build_document(
     run_dir: str,
     previous: Mapping[str, Any] | None = None,
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
+    run_started: datetime | None = None,
+    backlog_ok: bool = True,
 ) -> dict[str, Any]:
     now_iso = now.astimezone(timezone.utc).isoformat()
+    effective_start = run_started or parse_run_dir_time(run_dir) or now
+    run_started_iso = effective_start.astimezone(timezone.utc).isoformat()
     previous_items: dict[str, dict[str, Any]] = {}
     previous_run_dir: str | None = None
-    if isinstance(previous, Mapping):
+    if isinstance(previous, Mapping) and previous.get("backlog_ok") is not False:
         raw_dir = previous.get("run_dir")
         previous_run_dir = str(raw_dir) if isinstance(raw_dir, str) and raw_dir else None
         for item in queue_items_from_document(previous):
@@ -406,28 +590,48 @@ def build_document(
         item = _row_to_queue_item(row, now_iso)
         if prev := previous_items.get(item["key"]):
             _carry_previous(item, prev, previous_run_dir)
-        request_at = parse_request_at(item.get("request_at")) or parse_request_at(item.get("request"))
+        request_at, request_precision = _item_request_time(item)
         item["excluded"] = active_exclusion(
             item["key"],
+            request_id=request_identity(item),
             request_at=request_at,
-            run_started=None,
+            request_precision=request_precision,
+            run_started=effective_start,
             decisions=decisions,
             stored=item.get("excluded"),
         )
-        evaluation = evaluate_item(item, decisions=decisions)
+        evaluation = evaluate_item(item, decisions=decisions, run_started=effective_start)
         item["status"] = evaluation.status
         queue.append(item)
     document: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "pane": pane,
         "generated_at": now_iso,
+        "run_started_at": run_started_iso,
         "run_dir": run_dir,
+        "backlog_ok": backlog_ok,
         "keys": sorted(row["key"] for row in rows),
         "rows": rows,
         "queue": queue,
     }
-    document["summary"] = evaluate_document(document, decisions=decisions).summary()
+    document["summary"] = evaluate_document(document, decisions=decisions, run_started=effective_start).summary()
     return document
+
+
+def _results_backlog_failed(directory: Path) -> bool:
+    results_path = directory / "results.json"
+    if not results_path.is_file():
+        return False
+    try:
+        records = json.loads(results_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(records, list):
+        return False
+    for record in records:
+        if isinstance(record, dict) and record.get("name") == "backlog-watch":
+            return record.get("exit_code") != 0
+    return False
 
 
 def latest_previous_document(root: Path, *, exclude: Path | None = None) -> dict[str, Any] | None:
@@ -441,10 +645,13 @@ def latest_previous_document(root: Path, *, exclude: Path | None = None) -> dict
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(data, dict):
-            if not data.get("run_dir"):
-                data["run_dir"] = path.parent.name
-            return data
+        if not isinstance(data, dict):
+            continue
+        if data.get("backlog_ok") is False or ("backlog_ok" not in data and _results_backlog_failed(path.parent)):
+            continue
+        if not data.get("run_dir"):
+            data["run_dir"] = path.parent.name
+        return data
     return None
 
 
@@ -474,20 +681,30 @@ def _refresh_document(
     decisions: Mapping[str, lead_decisions.Decision] | None,
 ) -> dict[str, Any]:
     document["schema_version"] = SCHEMA_VERSION
+    boundary = effective_run_started(document)
     for item in document.get("queue", []):
         if not isinstance(item, dict) or not isinstance(item.get("key"), str):
             continue
-        request_at = parse_request_at(item.get("request_at")) or parse_request_at(item.get("request"))
+        request_at, request_precision = _item_request_time(item)
         item["excluded"] = active_exclusion(
             item["key"],
+            request_id=request_identity(item),
             request_at=request_at,
-            run_started=None,
+            request_precision=request_precision,
+            run_started=boundary,
             decisions=decisions,
             stored=item.get("excluded"),
         )
-        item["status"] = evaluate_item(item, decisions=decisions).status
-    document["summary"] = evaluate_document(document, decisions=decisions).summary()
+        item["status"] = evaluate_item(item, decisions=decisions, run_started=boundary).status
+    document["summary"] = evaluate_document(document, decisions=decisions, run_started=boundary).summary()
     return document
+
+
+def _resolve_existing_queue_path(path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"キューファイルが見つかりません: {path}")
+    return resolved
 
 
 def record_artifact(
@@ -499,39 +716,64 @@ def record_artifact(
     now: datetime | None = None,
     presentation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    target_path = _resolve_existing_queue_path(path)
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
     _, missing_artifact = validate_artifact(artifact)
     if missing_artifact:
         raise ValueError("成果物が不足しています: " + "・".join(missing_artifact))
+    new_digest = artifact_digest(artifact)
     candidate_presentation: dict[str, Any] | None = None
     if presentation is not None:
-        candidate_presentation = {**presentation, "presented_at": presentation.get("presented_at") or stamp}
-        _, missing_presentation = validate_presentation(candidate_presentation)
+        candidate_presentation = {
+            **presentation,
+            "presented_at": presentation.get("presented_at") or stamp,
+            "artifact_digest": new_digest,
+        }
+        _, missing_presentation = validate_presentation(
+            candidate_presentation, expected_artifact_digest=new_digest,
+        )
         if missing_presentation:
             raise ValueError("提示記録が不正です: " + "・".join(missing_presentation))
-    with retro.locked(path.with_suffix(".lock")):
-        document = json.loads(path.read_text(encoding="utf-8"))
+    with retro.locked(target_path.with_suffix(".lock")):
+        document = json.loads(target_path.read_text(encoding="utf-8"))
         if not isinstance(document, dict):
-            raise ValueError(f"キューファイルが JSON オブジェクトではありません: {path}")
+            raise ValueError(f"キューファイルが JSON オブジェクトではありません: {target_path}")
+        if not document.get("run_dir"):
+            document["run_dir"] = target_path.parent.name
+        boundary = effective_run_started(document)
         queue = _materialize_queue(document, stamp)
         target = next((item for item in queue if item.get("key") == key), None)
         if target is None:
             raise KeyError(f"{key} は顧客依頼キューにありません")
-        stored_artifact = {**artifact, "recorded_at": artifact.get("recorded_at") or stamp}
+        stored_artifact = {
+            **artifact,
+            "digest": new_digest,
+            "recorded_at": artifact.get("recorded_at") or stamp,
+        }
         target["artifact"] = stored_artifact
         if candidate_presentation is not None:
-            request_at = parse_request_at(target.get("request_at")) or parse_request_at(target.get("request"))
+            request_at, _ = _item_request_time(target)
             stored_presentation = {
                 **candidate_presentation,
-                "run_dir": candidate_presentation.get("run_dir") or document.get("run_dir") or path.parent.name,
+                "run_dir": candidate_presentation.get("run_dir") or document.get("run_dir") or target_path.parent.name,
             }
-            _, missing_presentation = validate_presentation(stored_presentation, request_at=request_at)
+            _, missing_presentation = validate_presentation(
+                stored_presentation,
+                request_at=request_at,
+                run_started=boundary,
+                expected_artifact_digest=new_digest,
+            )
             if missing_presentation:
                 raise ValueError("提示記録が不正です: " + "・".join(missing_presentation))
             target["presentation"] = stored_presentation
+        else:
+            existing_presentation = target.get("presentation")
+            if (isinstance(existing_presentation, dict)
+                    and existing_presentation.get("artifact_digest") != new_digest):
+                target["presentation"] = None
         target["updated_at"] = stamp
         _refresh_document(document, decisions)
-        retro.atomic_text(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+        retro.atomic_text(target_path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
         return document
 
 
@@ -545,36 +787,57 @@ def record_presentation(
 ) -> dict[str, Any]:
     if not keys:
         raise ValueError("対象の課題キーを 1 件以上指定してください")
+    target_path = _resolve_existing_queue_path(path)
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
     candidate = {**presentation, "presented_at": presentation.get("presented_at") or stamp}
     _, missing_presentation = validate_presentation(candidate)
     if missing_presentation:
         raise ValueError("提示記録が不正です: " + "・".join(missing_presentation))
-    with retro.locked(path.with_suffix(".lock")):
-        document = json.loads(path.read_text(encoding="utf-8"))
+    with retro.locked(target_path.with_suffix(".lock")):
+        document = json.loads(target_path.read_text(encoding="utf-8"))
         if not isinstance(document, dict):
-            raise ValueError(f"キューファイルが JSON オブジェクトではありません: {path}")
+            raise ValueError(f"キューファイルが JSON オブジェクトではありません: {target_path}")
+        if not document.get("run_dir"):
+            document["run_dir"] = target_path.parent.name
+        boundary = effective_run_started(document)
         queue = _materialize_queue(document, stamp)
         by_key = {str(item["key"]): item for item in queue}
         unknown = [key for key in keys if key not in by_key]
         if unknown:
             raise KeyError("顧客依頼キューにない課題キーです: " + "・".join(unknown))
-        run_dir = candidate.get("run_dir") or document.get("run_dir") or path.parent.name
+        run_dir = candidate.get("run_dir") or document.get("run_dir") or target_path.parent.name
         for key in keys:
             target = by_key[key]
-            request_at = parse_request_at(target.get("request_at")) or parse_request_at(target.get("request"))
-            stored = {**candidate, "run_dir": run_dir}
-            _, missing_for_item = validate_presentation(stored, request_at=request_at)
+            _, missing_artifact = validate_artifact(target.get("artifact"))
+            if missing_artifact:
+                raise ValueError(f"{key}: 先に成果物を記録してから提示記録を保存してください（不足: {'・'.join(missing_artifact)}）")
+            digest = artifact_digest(target.get("artifact"))
+            request_at, _ = _item_request_time(target)
+            stored = {**candidate, "run_dir": run_dir, "artifact_digest": digest}
+            _, missing_for_item = validate_presentation(
+                stored,
+                request_at=request_at,
+                run_started=boundary,
+                expected_artifact_digest=digest,
+            )
             if missing_for_item:
                 raise ValueError(f"{key}: " + "・".join(missing_for_item))
             target["presentation"] = stored
             target["updated_at"] = stamp
         _refresh_document(document, decisions)
-        retro.atomic_text(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+        retro.atomic_text(target_path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
         return document
 
 
 def format_pending_message(evaluation: QueueEvaluation, queue_path: Path | None = None) -> str:
+    script = str(Path(__file__).resolve())
+    file_arg = f" --file {shlex.quote(str(queue_path))}" if queue_path is not None else ""
+    if not evaluation.backlog_ok:
+        return (
+            "Backlog の取得に失敗したため顧客依頼キューは未確認です。"
+            "backlog-watch を再取得してから顧客依頼キューを処理してください。"
+            f"確認: {shlex.quote(script)} check{file_arg}"
+        )
     pending = evaluation.pending
     if not pending:
         return (
@@ -582,8 +845,6 @@ def format_pending_message(evaluation: QueueEvaluation, queue_path: Path | None 
             f"（処理済み {len(evaluation.processed)} 件・除外 {len(evaluation.excluded)} 件）。"
         )
     details = " / ".join(f"{item.key}（不足: {'・'.join(item.missing)}）" for item in pending)
-    script = str(Path(__file__).resolve())
-    file_arg = f" --file {shlex.quote(str(queue_path))}" if queue_path is not None else ""
     return (
         f"顧客依頼キューに未処理 {len(pending)} 件があります"
         f"（処理済み {len(evaluation.processed)} 件・除外 {len(evaluation.excluded)} 件）。"
@@ -614,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
     check_p.add_argument("--file", type=Path, default=default_queue_file())
     check_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
     check_p.add_argument("--run-started", help="ISO 8601 run start time for presentation freshness check")
+    check_p.add_argument("--report-file", type=Path, help="final report file to verify channel=report presentations")
     check_p.add_argument("--json", action="store_true")
 
     list_p = sub.add_parser("list", help="list customer reply queue items")
@@ -646,18 +908,23 @@ def main(argv: list[str] | None = None) -> int:
     pres_p.add_argument("--summary", default="")
 
     args = parser.parse_args(argv)
-    queue_path = args.file.expanduser()
     decisions = load_decisions(args.decisions)
 
     try:
+        queue_path = _resolve_existing_queue_path(args.file)
         if args.command == "check":
             document = json.loads(queue_path.read_text(encoding="utf-8"))
             if not isinstance(document, dict):
                 raise ValueError(f"JSON オブジェクトではありません: {queue_path}")
+            if not document.get("run_dir"):
+                document["run_dir"] = queue_path.parent.name
             run_started = scan_sessions.parse_time(args.run_started) if args.run_started else None
             if args.run_started and run_started is None:
                 raise ValueError(f"不正な時刻です: {args.run_started}")
-            evaluation = evaluate_document(document, decisions=decisions, run_started=run_started)
+            report_text = args.report_file.expanduser().read_text(encoding="utf-8") if args.report_file else None
+            evaluation = evaluate_document(
+                document, decisions=decisions, run_started=run_started, report_text=report_text,
+            )
             if args.json:
                 print(json.dumps(evaluation.to_dict(), ensure_ascii=False, indent=2))
             else:
@@ -668,10 +935,13 @@ def main(argv: list[str] | None = None) -> int:
             document = json.loads(queue_path.read_text(encoding="utf-8"))
             if not isinstance(document, dict):
                 raise ValueError(f"JSON オブジェクトではありません: {queue_path}")
+            if not document.get("run_dir"):
+                document["run_dir"] = queue_path.parent.name
+            boundary = effective_run_started(document)
             items = queue_items_from_document(document)
             enriched: list[dict[str, Any]] = []
             for item in items:
-                ev = evaluate_item(item, decisions=decisions)
+                ev = evaluate_item(item, decisions=decisions, run_started=boundary)
                 if args.status and ev.status != args.status:
                     continue
                 enriched.append({**item, "status": ev.status, "missing": list(ev.missing)})

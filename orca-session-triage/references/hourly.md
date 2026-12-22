@@ -769,8 +769,8 @@ once and allow notifications; a request from a terminal tab is refused.
 `customer-reply-candidates.json` のキューに成果物と三浦さんへの提示記録を保存する。
 - 回答案の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --draft-file <FILE>`（または `--draft`）
 - 確認待ちの記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --waiting-reason <理由> --next-owner <次の担当> --interim-report-file <FILE>`（または `--interim-report`）
-- 提示記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py present --file <PATH> --key <KEY> --channel ask_user_question|report|board_ask|backlog_prepare_report [--ref <ID>]`（`record` に `--present-channel` を添えて同時に記録することもできる）
-- 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH>`（未処理が残れば終了コード 1）
+- 提示記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py present --file <PATH> --key <KEY> --channel ask_user_question|report|board_ask|backlog_prepare_report [--ref <ID>]`（`record` に `--present-channel` を添えて同時に記録することもできる。成果物を後から差し替えた場合は再提示が必須で、`--channel report` は最終報告本文に回答案または確認待ち 3 項目の記載があることを照合する）
+- 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH>`（未処理や `backlog-watch` 取得失敗が残れば終了コード 1）
 実際の返信コメントか、その依頼に対する運用担当者の明示的な除外
 （「こちらで返信する」「返信不要」など）を確認するまで、同じ判断依頼 ID を
 毎回掲載する。既読、担当設定、下書き、指揮への引き継ぎ、将来の期限、
@@ -779,8 +779,9 @@ once and allow notifications; a request from a terminal tab is refused.
 Stop hook は同じ定時の回の `customer-reply-candidates.json` を `customer_reply_queue.py` と
 同じ規則で判定し、課題キーの列挙だけで成果物または三浦さんへの提示記録が欠ける `返信` 依頼が
 残っていれば「未処理 N 件」として終了を止める。最終報告にない課題キーもあわせて表示する。
-運用担当者が除外を決めた場合は、決定キー `customer-reply-exclude:backlog:課題キー` に `除外: 理由` を記録する。
-この除外は最新依頼の時刻以降（依頼時刻が不明な場合は当該回の開始以降）に記録した判断に適用する。
+運用担当者が除外を決めた場合は、決定キー `customer-reply-exclude:backlog:課題キー::comment-<ID>`
+（コメント ID 不明時は `customer-reply-exclude:backlog:課題キー`）に `除外: 理由` を記録する。
+キー単独の除外は最新依頼の時刻より後（分精度の依頼時刻は次の分以降、依頼時刻が不明な場合は当該回の開始以降）に記録した判断に適用する。
 キューの全件と最終報告を確認して通過した回は `<state_dir>/<session_id>/customer-reply-passed` に記録し、
 同じ read に対する後続の発言や後続の turn では再照合しない。
 後の定時の回が既読位置を所有している場合は照合せず、後続回の注意を通知して終了を許可する。

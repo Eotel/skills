@@ -1097,7 +1097,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
         break
     else:
         return None
-    if not keys and not customer_reply_queue.queue_items_from_document(data):
+    if not keys and not customer_reply_queue.queue_items_from_document(data) and data.get("backlog_ok") is not False:
         return None
     read_name = path.parent.name
     passed = passed_customer_reply_reads(session)
@@ -1146,7 +1146,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
         decisions = {}
     run_started = datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
     queue_evaluation = customer_reply_queue.evaluate_document(
-        data, decisions=decisions, run_started=run_started,
+        data, decisions=decisions, run_started=run_started, report_text=section,
     )
     if missing:
         for key in sorted(required):
