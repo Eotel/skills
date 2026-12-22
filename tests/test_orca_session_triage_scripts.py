@@ -14787,6 +14787,13 @@ class InboxReadTests(unittest.TestCase):
         self.assertIn("reply", lines[0][0])
         self.assertTrue(lines[0][1])
 
+    def test_hold_release_wakes_watch_without_a_lane_reply(self) -> None:
+        data = (b'{"kind":"info","text":"progress"}\n'
+                b'{"kind":"info","step":"hold-release","text":"follow-up due"}\n')
+        [notice] = inbox_read.new_lines(Path("unused"), 0, data, None)
+        self.assertIn("follow-up due", notice[0])
+        self.assertTrue(notice[1])
+
     def test_watch_shows_the_info_the_lead_waits_on(self) -> None:
         # 11/15 15:52–16:49: the C3・P4 facts the lead waited on came as info, and its watch showed only ask and done.
         with tempfile.TemporaryDirectory() as root:
