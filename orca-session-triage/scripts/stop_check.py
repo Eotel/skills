@@ -47,6 +47,7 @@ import unicodedata
 import answer_evidence
 from commitment_store import read_document
 import ask_state
+import customer_reply_queue
 import handoff
 import hourly_state
 import inbox_read
@@ -1091,7 +1092,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
         break
     else:
         return None
-    if not keys:
+    if not keys and not customer_reply_queue.queue_items_from_document(data):
         return None
     read_name = path.parent.name
     passed = passed_customer_reply_reads(session)
@@ -1133,23 +1134,30 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
     required = set(keys)
     reported = reported_keys(customer_reply_section(report), keys)
     missing = required - reported
-    if not missing:
-        record_customer_reply_passed(session, read_name, passed)
-        return None
     try:
         decisions = lead_decisions.latest(lead_decisions.records(lead_decisions.DEFAULT_LOG.expanduser()))
     except (OSError, ValueError):
         decisions = {}
-    for key in sorted(required):
-        decision = decisions.get(f"customer-reply-exclude:backlog:{key}")
-        if (decision and re.match(r"^除外[:：]\s*\S", decision.answer.strip())
-                and (at := scan_sessions.parse_time(decision.decided_at)) and at.timestamp() >= started_ms / 1000):
-            required.remove(key)
-    missing = required - reported
+    run_started = datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
+    queue_evaluation = customer_reply_queue.evaluate_document(
+        data, decisions=decisions, run_started=run_started,
+    )
     if missing:
-        return ("最終報告を1つの発言として書き直してください。"
-                f"「顧客への未返信」に必要な全{len(required)}件: {'、'.join(sorted(required))}。"
-                f"今回の不足: {'、'.join(sorted(missing))}。")
+        for key in sorted(required):
+            decision = decisions.get(f"customer-reply-exclude:backlog:{key}")
+            if (decision and re.match(r"^除外[:：]\s*\S", decision.answer.strip())
+                    and (at := scan_sessions.parse_time(decision.decided_at)) and at.timestamp() >= started_ms / 1000):
+                required.remove(key)
+        missing = required - reported
+    reasons: list[str] = []
+    if not queue_evaluation.is_done:
+        reasons.append(customer_reply_queue.format_pending_message(queue_evaluation, path))
+    if missing:
+        reasons.append("最終報告を1つの発言として書き直してください。"
+                       f"「顧客への未返信」に必要な全{len(required)}件: {'、'.join(sorted(required))}。"
+                       f"今回の不足: {'、'.join(sorted(missing))}。")
+    if reasons:
+        return "\n".join(reasons)
     record_customer_reply_passed(session, read_name, passed)
     return None
 

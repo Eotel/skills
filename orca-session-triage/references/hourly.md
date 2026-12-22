@@ -394,8 +394,9 @@ to three days away, and deadline changes made by someone else in the last
 the `gaps` rows.
 
 Use the `最終報告の『顧客への未返信』に書く課題キー` list in the same summary for the final report.
-The run saves `keys` and typed `rows` (kind, latest request, owner, recorded answer) in `customer-reply-candidates.json`. It includes Backlog Watch
+The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
 `返信` and `担当確認` rows, tracker deadlines of today or earlier in Japan (`期限`), and unstarted (`未対応`) Backlog gaps assigned to me (`mine: 1`, `need: 対応`) with no workspace (`書いた workspace なし`) unless marked `ignored` by a `tracker:<KEY>` `放置` decision.
+For `返信` rows whose `request_id` matches the previous run, `queue` carries over `first_seen_at`, valid `artifact`, and `previous_presentations` while requiring a fresh presentation record for the current run; a newer customer comment resets the item to `pending`.
 Before running reads, `hourly_read.py` checks `later_runs` and exits with code 3 when a later non-`skipped_precheck` scheduled run already started (pass `--force` to override).
 
 The 15-minute stall check also reports new external Backlog comments on issues
@@ -763,17 +764,24 @@ once and allow notifications; a request from a terminal tab is refused.
 
 顧客の最新依頼ごとに、依頼に対応する Backlog の返信コメントを確認する。
 未返信の依頼は毎時の冒頭で「この課題にどう回答するか」として提示する。
-事実を確認できたら回答案を、確認待ちなら理由、次の担当、途中報告案を提示する。
+事実を確認できたら回答案を、確認待ちなら理由、次の担当、途中報告案を提示し、
+`~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py` で
+`customer-reply-candidates.json` のキューに成果物と三浦さんへの提示記録を保存する。
+- 回答案の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --draft-file <FILE>`（または `--draft`）
+- 確認待ちの記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --waiting-reason <理由> --next-owner <次の担当> --interim-report-file <FILE>`（または `--interim-report`）
+- 提示記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py present --file <PATH> --key <KEY> --channel ask_user_question|report|board_ask|backlog_prepare_report [--ref <ID>]`（`record` に `--present-channel` を添えて同時に記録することもできる）
+- 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH>`（未処理が残れば終了コード 1）
 実際の返信コメントか、その依頼に対する運用担当者の明示的な除外
 （「こちらで返信する」「返信不要」など）を確認するまで、同じ判断依頼 ID を
 毎回掲載する。既読、担当設定、下書き、指揮への引き継ぎ、将来の期限、
 依存タスクや本番確認の待機中も掲載する。新たな顧客依頼は別途判定する。
 
-Stop hook は同じ定時の回の `customer-reply-candidates.json` と最終報告を照合し、
-報告にない課題キーを表示する。運用担当者が除外を決めた場合は、決定キー
-`customer-reply-exclude:backlog:課題キー` に `除外: 理由` を記録する。
-この除外は当該回の開始以降に記録した判断に適用する。
-同じ read の全件を確認して通過した回は `<state_dir>/<session_id>/customer-reply-passed` に記録し、
+Stop hook は同じ定時の回の `customer-reply-candidates.json` を `customer_reply_queue.py` と
+同じ規則で判定し、課題キーの列挙だけで成果物または三浦さんへの提示記録が欠ける `返信` 依頼が
+残っていれば「未処理 N 件」として終了を止める。最終報告にない課題キーもあわせて表示する。
+運用担当者が除外を決めた場合は、決定キー `customer-reply-exclude:backlog:課題キー` に `除外: 理由` を記録する。
+この除外は最新依頼の時刻以降（依頼時刻が不明な場合は当該回の開始以降）に記録した判断に適用する。
+キューの全件と最終報告を確認して通過した回は `<state_dir>/<session_id>/customer-reply-passed` に記録し、
 同じ read に対する後続の発言や後続の turn では再照合しない。
 後の定時の回が既読位置を所有している場合は照合せず、後続回の注意を通知して終了を許可する。
 
