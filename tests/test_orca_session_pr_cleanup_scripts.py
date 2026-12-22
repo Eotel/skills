@@ -1,6 +1,6 @@
 import argparse
 from collections.abc import Callable
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -27,24 +27,38 @@ class CompletedPrCleanupTests(unittest.TestCase):
             root = Path(directory)
             board = root / "board.sqlite3"
             path = str(root / "lane")
+            other = str(root / "other")
             with sqlite3.connect(board) as db:
                 db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
-                db.executemany("INSERT INTO commitment VALUES (?, ?, ?, NULL, '{}', ?)", [
-                    ("a", "ask", path, "asking"), ("b", "hold", path, "open"), ("c", "follow_up", path, "open"),
-                    ("d", "follow_up", path, "closed"), ("e", "ask", str(root / "other"), "open")])
+                db.executemany("INSERT INTO commitment VALUES (?, ?, ?, ?, ?, ?)", [
+                    ("a", "ask", "lane", "fixture-mac", '{"worktree":"lane","repo":"app"}', "asking"),
+                    ("b", "hold", None, None, json.dumps({"worktree": path}), "open"),
+                    ("c", "follow_up", "lane", "fixture-mac", '{"worktree":"lane","repo":"app"}', "open"),
+                    ("d", "follow_up", other, None, "{}", "closed"),
+                ])
             source = root / "scan.json"
-            row = {"path": path, "class": "finished", "orca_identity": "fixture", "agent_ownership_observed": True}
-            source.write_text(json.dumps([row]))
+            row = {"path": path, "repo": "app", "class": "finished", "orca_identity": "fixture",
+                   "agent_ownership_observed": True, "pr": {"number": 1, "state": "MERGED"}}
+            source.write_text(json.dumps([row, {**row, "path": other, "orca_identity": "other"}]))
             args = ["--from", str(source), "--state-file", str(root / "state.json"),
                     "--inbox", str(root / "inbox"), "--ask-answers", str(root / "answers"),
-                    "--decisions-file", str(root / "decisions"), "--verdicts", str(root / "verdicts"),
-                    "--close-finished"]
-            with (patch.dict("os.environ", {"ORCA_BOARD_DB": str(board), "TRIAGE_HOLDS": str(root / "holds.sqlite")}),
-                  patch.object(pr_cleanup, "cleanup_with_previous_keep") as cleanup, redirect_stdout(io.StringIO()) as out):
-                self.assertEqual(scan_sessions.main(args), 0)
-            cleanup.assert_not_called()
-            self.assertIn("ボードで未解決の ask a。ボードで未解決の hold b。ボードで未解決の follow_up c",
-                          out.getvalue())
+                    "--decisions-file", str(root / "decisions"), "--verdicts", str(root / "verdicts")]
+            with (patch.dict("os.environ", {"ORCA_BOARD_DB": str(board), "TRIAGE_HOST": "fixture-mac",
+                                            "TRIAGE_HOLDS": str(root / "holds.sqlite")}),
+                  patch.object(pr_cleanup, "cleanup_with_previous_keep", return_value=None) as cleanup):
+                for options, status in [(["--rm-specs"], 0), (["--rm-specs", "--row", "app/lane"], 1),
+                                        (["--close-finished"], 0)]:
+                    with (self.subTest(options=options), redirect_stdout(io.StringIO()) as out,
+                          redirect_stderr(io.StringIO()) as err):
+                        self.assertEqual(scan_sessions.main([*args, *options]), status)
+                        if options == ["--rm-specs"]:
+                            self.assertEqual(out.getvalue().splitlines(), [f"{other} 1"])
+                        else:
+                            self.assertEqual(out.getvalue(), "")
+                        for item in ("ask a", "hold b", "follow_up c"):
+                            self.assertIn(f"ボードで未解決の {item}", err.getvalue())
+                        self.assertNotIn("ボードで未解決の follow_up d", err.getvalue())
+            self.assertEqual([call.args[0]["path"] for call in cleanup.call_args_list], [other])
 
     def test_remote_cleanup_checkpoint_rechecks_commitments_added_after_the_request(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -306,8 +306,9 @@ After publishing that line, the reader starts `close-finished` in a separate
 process using the same scan. The `close-finished` record in `results.json` links
 to `cleanup-result.json` for the final exit code and timing. See
 `cleanup-summary.log` for the summary and
-`close-finished.stdout` for individual outcomes and the deferred count. The
-cleanup process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
+`close-finished.stdout` for individual outcomes and the deferred count.
+`close-finished.stderr` records exclusions for open board items. The cleanup
+process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
 and the available cleanup outcomes.
 `hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
 `--dir` it uses that run and exits 3 for a pending result or lock contention.

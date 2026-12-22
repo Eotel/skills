@@ -3454,10 +3454,10 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
             names = handoff_names(row)
             names.add(f"local::{row['path']}")
         tabs = {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
-        blockers = []
-        if board_error:
-            blockers.append(board_error)
-        blockers.extend(board_cleanup_blockers(board_commitments, row, tabs, tabs_in_scan))
+        board_blockers = [board_error] if board_error else board_cleanup_blockers(
+            board_commitments, row, tabs, tabs_in_scan)
+        row["board_cleanup_blockers"] = board_blockers
+        blockers = list(board_blockers)
         if lead == row_identity(row):
             blockers.append("指揮の作業場")
         if not environment and (unremovable := non_worktree_blocker(Path(row["path"]))):
@@ -5367,18 +5367,22 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     tab_rows = []
     completed_worktrees = []
     for row in rows:
-        if (row.get("orca_identity") and not row.get("main") and not row.get("automation_blocker")
-                and (pr_cleanup.completed_pr(row) or pr_cleanup.removable_finished(row))):
+        worktree_candidate = (row.get("orca_identity") and not row.get("main") and not row.get("automation_blocker")
+                              and (pr_cleanup.completed_pr(row) or pr_cleanup.removable_finished(row)))
+        finished = ((row.get("verdict") or {}).get("class") or row["class"]) == "finished"
+        shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and close_candidates(row)
+        if not (worktree_candidate or finished or shell_checkout):
+            continue
+        if board_blockers := row.get("board_cleanup_blockers"):
+            print(f"{row_identity(row)}: {'。'.join(board_blockers)}", file=sys.stderr)
+            continue
+        if worktree_candidate:
             if reason := pr_cleanup.pending(row, None):
                 print(f"{row_identity(row)}: WORKTREE KEPT -> {reason}", flush=True)
             else:
                 completed_worktrees.append(row)
-            continue
-        closable = close_candidates(row)
-        shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and closable
-        if ((row.get("verdict") or {}).get("class") or row["class"]) != "finished" and not shell_checkout:
-            continue
-        tab_rows.append(row)
+        else:
+            tab_rows.append(row)
 
     def tab_hold(row: dict) -> str:
         decision = row.get("removal_decision") or {}
