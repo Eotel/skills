@@ -1852,7 +1852,7 @@ assert writer is not None and writer.wait(timeout=10) == 0
         events = self.root / "events.jsonl"
         orca = self.root / "orca"
         orca.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps({"ok": True, "result": {
-            "terminals": [{"handle": "term_worker", "tabId": "worker", "leafId": "leaf"}]}}) + "'\n")
+            "truncated": False, "terminals": [{"handle": "term_worker", "tabId": "worker", "leafId": "leaf"}]}}) + "'\n")
         orca.chmod(0o700)
         self.env.update(TRIAGE_HOST="mac-a", TRIAGE_AGENT_STATUS_FILE=str(status), ORCA_BOARD_EVENTS=str(events),
                         ORCA_CLI_COMMAND=str(orca), ORCA_BOARD_DB=str(self.root / "board.sqlite3"))
