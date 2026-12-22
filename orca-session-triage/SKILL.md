@@ -342,7 +342,9 @@ permitted cleanup, and any handoff in `references/hourly.md`.
 - Removing worktrees, branches, containers, or volumes, closing tabs, merging
   or requesting review, and giving an unstarted agent a task need the user's
   choice per item. These exceptions act first and report after:
-  - A finished worktree with no meaningful tab that `rm_check.py` clears is removed.
+  - A finished worktree with no meaningful tab (including one with no agent tab,
+    a `done` report or 「完了」 comment, no uncommitted or unpushed changes, and
+    no open hold or ask) that `rm_check.py --archive-scratch` clears is removed.
   - A worktree with a merged or closed PR is removed, including when its class
     is `unsure`, after the checks in [Closing worktrees](references/cleanup.md)
     clear the checkout and its tabs on the owning Mac.

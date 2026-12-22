@@ -74,7 +74,7 @@ def alert_plist_bytes(home: str | Path | None = None, python: str | None = None,
     if tools is None:
         tools = tuple(path for name in ("orca", "terminal-notifier") if (path := shutil.which(name)))
     service_path = ":".join(dict.fromkeys((*(str(Path(tool).parent) for tool in tools), str(Path(python).parent),
-                                         "/usr/bin", "/bin", "/usr/sbin", "/sbin")))
+                                         "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")))
     return plistlib.dumps({
         "Label": ALERT_LABEL,
         "ProgramArguments": [python, str(Path(__file__).with_name("inbox_alert.py"))],

@@ -33,6 +33,17 @@ def completed_pr(row: dict) -> bool:
     return (row.get("pr") or {}).get("state") in ("MERGED", "CLOSED")
 
 
+def removable_finished(row: dict) -> bool:
+    """A finished non-PR checkout with no agent tab that close-finished may remove after rm_check clears it."""
+    if ((row.get("verdict") or {}).get("class") or row["class"]) != "finished":
+        return False
+    if (row.get("pr") or {}).get("state") == "OPEN":
+        return False
+    return (not row.get("agents")
+            and not any(term.get("agent") for term in row.get("terminals") or [])
+            and not row.get("claude_sessions"))
+
+
 def reported_pr(text: object, repo: object) -> str | None:
     matches = {(owner.casefold(), number) for owner, number in scan_sessions.PR_URL.findall(str(text or ""))
                if scan_sessions.SLUG.fullmatch(owner) and (not repo or owner.casefold() == str(repo).casefold())}
@@ -170,20 +181,35 @@ def run_check(row: dict, *options: str) -> dict:
     return result
 
 
-def check_checkout(row: dict, pr: dict, handles: set[str], expected_repo: str | None) -> str:
-    pr_head = pr["headRefOid"]
-    pr_check = "--base" if pr["state"] == "CLOSED" else "--pr-head"
-    result = run_check(row, "--since", row["scanned_at"], "--check-paused-holds", pr_check, pr_head)
+def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo: str | None, *,
+                   archive_scratch: bool = False) -> str:
+    pr_head = pr["headRefOid"] if pr is not None else ""
+    pr_args = ("--base" if pr["state"] == "CLOSED" else "--pr-head", pr_head) if pr is not None else ()
+    options = ["--since", row["scanned_at"], "--check-paused-holds",
+               *(["--archive-scratch"] if archive_scratch else []), *pr_args]
+    result = run_check(row, *options)
     blockers = result.get("blockers")
     processes = result.get("processes")
     if not isinstance(blockers, list) or not isinstance(processes, list):
         raise ValueError("。".join(result.get("reasons") or ["rm_check の結果を確認できない"]))
     live_workers = [item for item in processes if item.get("in_orca_tab") and not item.get("idle_tab")]
-    if handles and live_workers and all(item.get("tab") in handles for item in live_workers):
+    stripped_tab = bool(handles and live_workers and all(item.get("tab") in handles for item in live_workers))
+    if stripped_tab:
         blockers = [reason for reason in blockers if not reason.startswith(rm_check.TAB_PROCESS_BLOCKER)]
-    if blockers or result.get("review") or result.get("containers") or result.get("automation_blocker"):
-        raise ValueError("。".join(blockers or result.get("reasons") or ["確認が必要なファイルまたはコンテナがある"]))
-    if result.get("ok") is not True and not live_workers:
+    review = result.get("review") or []
+    records = result.get("records") or []
+    held = result.get("held") or []
+    record_paths = {item.get("path") for item in records if isinstance(item, dict) and item.get("path")}
+    review_paths = {entry.rpartition(" (")[0] or entry for entry in review if isinstance(entry, str)}
+    only_records = bool(review) and not held and len(review_paths) == len(review) and review_paths.issubset(record_paths)
+    review_blocks = bool(review) if archive_scratch else (bool(review) and not only_records)
+    if blockers or review_blocks or result.get("containers") or result.get("automation_blocker"):
+        reasons = blockers or [
+            reason for reason in (result.get("reasons") or [])
+            if not (stripped_tab and reason.startswith(rm_check.TAB_PROCESS_BLOCKER))
+        ] or ["確認が必要なファイルまたはコンテナがある"]
+        raise ValueError("。".join(reasons))
+    if result.get("ok") is not True and not (stripped_tab or (not archive_scratch and only_records)):
         raise ValueError("rm_check が削除を許可していない")
     checkout = result.get("checkout") or {}
     if expected_repo and str(checkout.get("github") or "").casefold() != expected_repo.casefold():
@@ -191,7 +217,7 @@ def check_checkout(row: dict, pr: dict, handles: set[str], expected_repo: str | 
     head = checkout.get("head") or ""
     if not scan_sessions.COMMIT_OID.fullmatch(head):
         raise ValueError("作業場の HEAD を確認できない")
-    if checkout.get("unpushed") != 0 and head != pr_head:
+    if checkout.get("unpushed") != 0 and (not pr_head or head != pr_head):
         raise ValueError("未 push のコミットを確認できないか、未 push のコミットがある")
     return head
 
@@ -248,7 +274,8 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
     try:
         reported = scan_sessions.PR_URL.fullmatch(getattr(args, "done_pr", None) or "") if done_handle else None
         from_report = not completed_pr(row) and reported is not None
-        if not completed_pr(row) and not from_report:
+        no_pr_finished = not done_handle and not completed_pr(row) and removable_finished(row)
+        if not completed_pr(row) and not from_report and not no_pr_finished:
             raise ValueError("終了した PR を確認できない")
         if reason := pending(row, done_handle):
             raise ValueError(reason)
@@ -256,30 +283,35 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
             raise ValueError("走査に Orca の作業場識別子がない")
         selector = f"identity:{row['orca_identity']}"
         live_workspace = workspace()
-        scanned_pr = row.get("pr") or {}
-        repo = scanned_pr.get("repository") or scan_sessions.github_of(row)
-        if from_report:
-            if repo and reported[1].casefold() != repo.casefold():
-                raise ValueError("完了報告の PR と作業場のリポジトリが一致しない")
-            repo = reported[1]
-            number = reported[2]
-        else:
-            number = str(scanned_pr["number"])
-        if not scan_sessions.SLUG.fullmatch(repo):
-            raise ValueError("GitHub リポジトリを確認できない")
-        gh_args = ("pr", "view", number, "--repo", repo, "--json", "state,headRefOid,headRefName")
-        pr = merged_pr_head.gh_json(*gh_args)
-        if pr.get("state") not in (("MERGED",) if done_handle else ("MERGED", "CLOSED")):
-            raise ValueError("GitHub で PR の終了を確認できない")
-        if not scan_sessions.COMMIT_OID.fullmatch(pr.get("headRefOid") or ""):
-            raise ValueError("GitHub で PR の head を確認できない")
-        if from_report and live_workspace.get("head") != pr["headRefOid"]:
-            branch = str(live_workspace.get("branch") or "").removeprefix("refs/heads/")
-            if not branch or branch != pr.get("headRefName"):
-                raise ValueError("完了報告の PR と作業場のブランチが一致しない")
+        pr: dict | None = None
+        gh_args: tuple[str, ...] = ()
+        repo: str | None = None
+        if not no_pr_finished:
+            scanned_pr = row.get("pr") or {}
+            repo = scanned_pr.get("repository") or scan_sessions.github_of(row)
+            if from_report:
+                assert reported is not None
+                if repo and reported[1].casefold() != repo.casefold():
+                    raise ValueError("完了報告の PR と作業場のリポジトリが一致しない")
+                repo = reported[1]
+                number = reported[2]
+            else:
+                number = str(scanned_pr["number"])
+            if not repo or not scan_sessions.SLUG.fullmatch(repo):
+                raise ValueError("GitHub リポジトリを確認できない")
+            gh_args = ("pr", "view", number, "--repo", repo, "--json", "state,headRefOid,headRefName")
+            pr = merged_pr_head.gh_json(*gh_args)
+            if pr.get("state") not in (("MERGED",) if done_handle else ("MERGED", "CLOSED")):
+                raise ValueError("GitHub で PR の終了を確認できない")
+            if not scan_sessions.COMMIT_OID.fullmatch(pr.get("headRefOid") or ""):
+                raise ValueError("GitHub で PR の head を確認できない")
+            if from_report and live_workspace.get("head") != pr["headRefOid"]:
+                branch = str(live_workspace.get("branch") or "").removeprefix("refs/heads/")
+                if not branch or branch != pr.get("headRefName"):
+                    raise ValueError("完了報告の PR と作業場のブランチが一致しない")
 
         def check_closed_pr() -> None:
-            if pr["state"] == "CLOSED" and merged_pr_head.gh_json(*gh_args) != pr:
+            if pr is not None and pr["state"] == "CLOSED" and merged_pr_head.gh_json(*gh_args) != pr:
                 raise ValueError("GitHub で PR の状態または head が変わった")
 
         live = host.terminals(environment, path)
@@ -361,7 +393,7 @@ def confirm_removal(row: dict, orca: str) -> bool:
 
 def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation: dict) -> None:
     path = row["path"]
-    checked = check_checkout(row, operation["pr"], set(), operation.get("expected_repo"))
+    checked = check_checkout(row, operation.get("pr"), set(), operation.get("expected_repo"), archive_scratch=True)
     if checked != operation["head"] or host.terminals(None, path):
         raise ValueError("HEAD が変わったか端末が残っている")
     status = rm_check.git(path, "status", "--porcelain", "-z")
@@ -375,6 +407,20 @@ def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation
         host.run(None, "worktree", "rm", "--worktree", selector)
     except (RuntimeError, subprocess.TimeoutExpired):
         pass
+
+
+def _has_paused_hold(record: object, path: str) -> bool:
+    read_state = getattr(record, "read_state", None)
+    phases = getattr(record, "PAUSED_HOLD_PHASES", None)
+    if callable(read_state) and phases is not None:
+        state = read_state()
+        attempts = state.get("attempts", {}) if isinstance(state, dict) else {}
+        return any(
+            isinstance(entry, dict) and entry.get("worktree") == path
+            and (entry.get("resources", {}).get("hold_pause") or {}).get("phase") in phases
+            for entry in attempts.values()
+        )
+    return bool(getattr(record, "worktree_has_paused_hold")(path))
 
 
 def serve() -> None:
@@ -399,7 +445,7 @@ def serve() -> None:
                 if action == "ping":
                     print(json.dumps({"ok": True}), flush=True)
                     continue
-                if record.worktree_has_paused_hold(path):
+                if _has_paused_hold(record, path):
                     raise ValueError("Codex の外部イベント待ちの再開情報があります")
                 current = host.run(None, "worktree", "show", "--worktree", selector)["worktree"]
                 if (current.get("path") != path or current.get("isMainWorktree") or keep_note(current.get("comment"))

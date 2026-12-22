@@ -275,9 +275,14 @@ At the start, run
 It runs cleanup, lead-state, open-asks, unanswered decisions, pending hourly
 state, the last handoff, scan, backlog-watch, Asana status, topic checks, and
 tracker gaps in parallel. After a successful scan it runs stale-asks against that scan,
-and `close-finished`, which closes the closable tabs of finished worktrees and
-names each tab they keep (`references/cleanup.md`, "Closing tabs in a kept
-worktree"). Each
+and `close-finished`, which closes the closable tabs of finished worktrees,
+removes eligible finished worktrees (archiving `.yomiyasu/` work records with
+`--archive-scratch`), and names each tab or worktree they keep (`references/cleanup.md`,
+"Closing worktrees" and "Closing tabs in a kept worktree"). It also writes
+`cleanup-ask.md` and `cleanup-ask.json` listing indefinite 「残す」 decisions,
+unanswered removal asks, and kept worktrees outside the automatic cleanup rules.
+When `cleanup-ask.md` has remaining items, ask Miura-san about them together in
+one batched ask with numbered questions and the recommended choice first. Each
 invocation prints its unique directory under `~/.cache/orca-session-triage/reads`
 and writes `results.json` there; its last line prints that path and shape.
 `results.json` is a JSON array (not an object) with one record per command,
@@ -728,7 +733,7 @@ With terminal-notifier 3.x (nix-config installs it through zerobrew), pressing
 the notification runs `orca terminal switch` for the sender's agent tab, adding
 `--environment` when the ask came from a paired Mac. Without it, or when the tab
 is gone, the notification only shows the ask. Activation records the PATH of
-`orca` and `terminal-notifier`, so after installing terminal-notifier run
+`orca`, `terminal-notifier`, and `/usr/local/bin` (for `docker`), so after installing terminal-notifier or updating the service PATH run
 `launchctl bootout gui/$(id -u)/com.eotel.orca-session-triage.alert`, remove
 `~/Library/LaunchAgents/com.eotel.orca-session-triage.alert.plist`, and run
 `activate-alerts` again. On a Mac where `terminal-notifier -diagnose` reports

@@ -51,6 +51,7 @@ SAVED_RESULTS = {
     "asana99-status": "list / url・github.state・task",
     "customer-reply-candidates": "dict / keys・rows",
     "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
+    "cleanup-ask": "dict / indefinite_retain・unanswered_removal・kept_worktrees",
 }
 LOAD_TIMEOUT_FACTOR = 2.5
 CLOSE_FINISHED_TIMEOUT_FACTOR = 3
@@ -749,6 +750,154 @@ def github_user(directory: Path, timeout: float, emit: Callable[[str], None]) ->
     return result, warning
 
 
+TRANSIENT_KEPT_REASONS = (
+    "直近に端末出力がある",
+    "直近のアクティビティ",
+    "実行中のタブがある",
+    "作業中・待機中・未解決の入力がある",
+)
+
+
+def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str]) -> dict[str, list[dict[str, str]]]:
+    """Collect indefinite retain decisions, unanswered removal asks, and kept worktrees for one batched ask."""
+    indefinite_retain: list[dict[str, str]] = []
+    unanswered_removal: list[dict[str, str]] = []
+    kept_worktrees: list[dict[str, str]] = []
+    seen_retain: set[str] = set()
+    seen_unanswered: set[str] = set()
+    by_name: dict[str, dict] = {}
+    for row in rows:
+        name = scan_sessions.row_name(row)
+        by_name[name] = row
+        if row.get("main") or row.get("automation_blocker"):
+            continue
+        blockers = row.get("cleanup_blockers") or []
+        if "指揮の作業場" in blockers:
+            continue
+        shown = (row.get("verdict") or {}).get("class") or row.get("class")
+        decision = row.get("removal_decision")
+        if decision and not decision.get("allows_removal") and not decision.get("after"):
+            seen_retain.add(name)
+            indefinite_retain.append({
+                "name": name,
+                "path": str(row.get("path") or ""),
+                "decided_at": str(decision.get("decided_at") or ""),
+                "answer": truncate_text(str(decision.get("answer") or ""), 160),
+            })
+        presented = [b.removeprefix("提示済み・未回答 ") for b in blockers if b.startswith("提示済み・未回答 ")]
+        if presented and shown not in ("working", "in_progress"):
+            seen_unanswered.add(name)
+            unanswered_removal.append({
+                "name": name,
+                "path": str(row.get("path") or ""),
+                "keys": ", ".join(presented),
+                "pr": str((row.get("pr") or {}).get("state") or "-"),
+            })
+    seen_kept: set[str] = set()
+    for line in close_finished_lines:
+        if ": WORKTREE KEPT -> " not in line:
+            continue
+        name, _, reason = line.partition(": WORKTREE KEPT -> ")
+        if name in seen_retain or name in seen_unanswered or name in seen_kept:
+            continue
+        if any(reason.startswith(prefix) for prefix in TRANSIENT_KEPT_REASONS):
+            continue
+        row = by_name.get(name) or {}
+        if row.get("main") or row.get("automation_blocker"):
+            continue
+        seen_kept.add(name)
+        kept_worktrees.append({
+            "name": name,
+            "path": str(row.get("path") or ""),
+            "reason": truncate_text(reason, 200),
+        })
+    for row in rows:
+        if row.get("main") or row.get("automation_blocker"):
+            continue
+        name = scan_sessions.row_name(row)
+        if name in seen_retain or name in seen_unanswered or name in seen_kept:
+            continue
+        blockers = row.get("cleanup_blockers") or []
+        if "指揮の作業場" in blockers:
+            continue
+        if row.get("agents") or any(term.get("agent") for term in row.get("terminals") or []):
+            continue
+        if not ((row.get("inbox") or {}).get("done") or "完了" in (row.get("comment") or "")):
+            continue
+        git = row.get("git") or {}
+        dirty, unpushed = git.get("dirty"), git.get("unpushed")
+        if (isinstance(dirty, int) and dirty > 0) or (isinstance(unpushed, int) and unpushed > 0):
+            parts = []
+            if isinstance(dirty, int) and dirty > 0:
+                parts.append(f"未 commit {dirty} 件")
+            if isinstance(unpushed, int) and unpushed > 0:
+                parts.append(f"未 push {unpushed} 件")
+            seen_kept.add(name)
+            kept_worktrees.append({
+                "name": name,
+                "path": str(row.get("path") or ""),
+                "reason": "・".join(parts),
+            })
+    return {
+        "indefinite_retain": indefinite_retain,
+        "unanswered_removal": unanswered_removal,
+        "kept_worktrees": kept_worktrees,
+    }
+
+
+def write_cleanup_ask(rows: list[dict], close_finished_lines: list[str], directory: Path) -> tuple[int, str]:
+    """Write cleanup-ask.json and cleanup-ask.md (numbered questions, recommended first) and return (total, summary)."""
+    grouped = cleanup_ask_items(rows, close_finished_lines)
+    retain = grouped["indefinite_retain"]
+    unanswered = grouped["unanswered_removal"]
+    kept = grouped["kept_worktrees"]
+    total = len(retain) + len(unanswered) + len(kept)
+    json_output.emit(grouped, directory / "cleanup-ask.json")
+    destination = directory / "cleanup-ask.md"
+    lines = ["# 残存作業場の片付け確認（1 回の ask で三浦さんへ伺う一覧）", ""]
+    q_num = 0
+    if retain:
+        q_num += 1
+        lines.extend([
+            f"## 問 {q_num}. 期限の無い「残す」の判断がある作業場（{len(retain)} 件）をどう扱いますか？",
+            "- 1. 推奨: 役目を終えた作業場は削除する（引き続き残すものだけ作業場名と期限を指定）",
+            "- 2. すべて引き続き残す（見直し期限を指定）",
+            "",
+        ])
+        for item in retain:
+            lines.append(f"- `{item['name']}` ({item['decided_at'][:10]}): {item['answer']}")
+        lines.append("")
+    if unanswered:
+        q_num += 1
+        lines.extend([
+            f"## 問 {q_num}. 未回答のまま残っている削除・確認の伺い（{len(unanswered)} 件）をどう扱いますか？",
+            "- 1. 推奨: 未回答の分はまとめて閉じる・削除する（残すものだけ指定）",
+            "- 2. 引き続き保留し、個別に確認する",
+            "",
+        ])
+        for item in unanswered:
+            lines.append(f"- `{item['name']}` (PR: {item['pr']} / {item['keys']})")
+        lines.append("")
+    if kept:
+        q_num += 1
+        lines.extend([
+            f"## 問 {q_num}. 自動片付けの条件に合わずに残った作業場（{len(kept)} 件）をどう扱いますか？",
+            "- 1. 推奨: `local-deps/` の子 worktree のみの作業場は `--detach-nested` で片付け、未 commit・未 push や判断が要るファイルのある作業場だけ個別に確認する",
+            "- 2. すべていったん残し、必要なものだけ後で個別に対応する",
+            "",
+        ])
+        for item in kept:
+            lines.append(f"- `{item['name']}`: {item['reason']}")
+        lines.append("")
+    if total == 0:
+        lines.append("三浦さんへの確認が必要な残存作業場はありません。")
+    destination.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    summary_line = (f"close-finished: 三浦さんへ伺う残存作業場 {total} 件"
+                    f"（期限なし残す {len(retain)}・未回答の削除伺い {len(unanswered)}・条件外の残存 {len(kept)}）"
+                    f" | {destination}")
+    return total, summary_line
+
+
 def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout: float, loaded: bool,
                reachable: dict[str, bool], emit: Callable[[str], None], gh_warning: str | None) -> list[dict]:
     stale_file = directory / "stale-asks.partial.json"
@@ -773,9 +922,14 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
             finished[result["name"]] = result
     retry_network(tasks, finished, directory, timeout, None, reachable, emit, gh_warning)
     if finished["stale-asks"]["exit_code"] == 0:
-        source = Path(finished["stale-asks"]["result"])
-        rows = json.loads(source.read_text(encoding="utf-8"))
-        emit(hourly_state.waiting_list(rows, directory / "waiting-list.md"))
+        stale_source = Path(finished["stale-asks"]["result"])
+        stale_rows = json.loads(stale_source.read_text(encoding="utf-8"))
+        emit(hourly_state.waiting_list(stale_rows, directory / "waiting-list.md"))
+    if finished["close-finished"].get("stdout"):
+        cf_lines = Path(finished["close-finished"]["stdout"]).read_text(encoding="utf-8").splitlines()
+        scan_rows = scan_sessions.saved_rows(str(source))
+        _, ask_summary = write_cleanup_ask(scan_rows, cf_lines, directory)
+        emit(ask_summary)
     return [finished[task.name] for task in tasks]
 
 

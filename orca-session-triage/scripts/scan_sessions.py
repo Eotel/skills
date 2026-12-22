@@ -932,6 +932,7 @@ OLD_MARKER_REASON = "old decision marker in comment: an agent is in its turn"
 
 
 NO_SESSION_REASON = "no agent session in this worktree"
+COMPLETED_NO_AGENT_REASON = "完了報告または完了コメントあり・担当タブなし"
 # A meaningful tab Orca gives no handle is listed by its title after this.
 NO_HANDLE = "(no handle) "
 
@@ -4755,6 +4756,34 @@ def recorded_restore_checkouts(decisions_file: Path) -> dict[Path, list[int | st
     return observed
 
 
+def completed_without_agent(row: dict) -> bool:
+    """A checkout with no agent tab, a done report or 完了 comment, no local changes, and no open holds/asks."""
+    if (row.get("main") or row.get("automation_blocker") or keep_note(row.get("comment"))
+            or row.get("cleanup_blockers") or row.get("pending_handoffs")):
+        return False
+    decision = row.get("removal_decision")
+    if decision and not removal_approved(row):
+        return False
+    if (row.get("agents") or any(term.get("agent") for term in row.get("terminals") or [])
+            or row.get("claude_sessions") or row.get("processes") or row.get("stop")
+            or row.get("prompt_waiting") or row.get("marker_question") or row.get("codex_updates")
+            or row.get("queued_input") or row.get("screen_progress") or row.get("unread_mail")):
+        return False
+    if ((row.get("verdict") or {}).get("class") or row["class"]) != "stalled":
+        return False
+    if row.get("reasons") != [NO_SESSION_REASON]:
+        return False
+    git = row.get("git") or {}
+    if git.get("dirty") != 0 or git.get("unpushed") != 0:
+        return False
+    return bool((row.get("inbox") or {}).get("done")) or "完了" in (row.get("comment") or "")
+
+
+def mark_completed_without_agent(rows: list[dict]) -> list[dict]:
+    return [{**row, "class": "finished", "reasons": [COMPLETED_NO_AGENT_REASON], "completed_without_agent": True}
+            if completed_without_agent(row) else row for row in rows]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     def constrain(rows: list[dict], known_tabs: Collection[tuple[str | None, str]]) -> list[dict]:
@@ -4781,7 +4810,7 @@ def main(argv: list[str] | None = None) -> int:
                     if reasons:
                         row["cleanup_blockers"].extend(reasons)
                         row["closable"] = []
-        return rows
+        return mark_completed_without_agent(rows)
 
     if args.from_file:
         try:
@@ -5096,11 +5125,11 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     caller = close_tabs.Caller.from_environment()
     projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
     refused = False
-    completed_prs = []
+    completed_worktrees = []
     for row in rows:
-        if (row.get("orca_identity") and pr_cleanup.completed_pr(row) and not row.get("main")
-                and not row.get("automation_blocker")):
-            completed_prs.append(row)
+        if (row.get("orca_identity") and not row.get("main") and not row.get("automation_blocker")
+                and (pr_cleanup.completed_pr(row) or pr_cleanup.removable_finished(row))):
+            completed_worktrees.append(row)
             continue
         closable = close_candidates(row)
         shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and closable
@@ -5132,7 +5161,7 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
                 print(f"{name}: {line}")
             else:
                 print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
-    for row in sorted(completed_prs, key=lambda item: (not item.get("done_cards"), not item.get("environment"))):
+    for row in sorted(completed_worktrees, key=lambda item: (not item.get("done_cards"), not item.get("environment"))):
         pr_cleanup.cleanup(row, args, host)
     return 1 if refused else 0
 
