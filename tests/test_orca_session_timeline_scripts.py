@@ -14,13 +14,13 @@ os.environ["ORCA_BRIEFS_BIN"] = NO_BOARD_COMPONENT.name
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "orca-session-triage" / "scripts" / "timeline.py"
-# orca is outside this repository: answer `orca terminal list --json` with the terminals in FAKE_ORCA_TERMINALS.
+# orca is outside this repository: answer `orca terminal list --limit 10000 --json` with the terminals in FAKE_ORCA_TERMINALS.
 FAKE_ORCA = """#!{python}
 import json, os, sys
 
 if sys.argv[1:3] != ["terminal", "list"]:
     sys.exit("unexpected orca call: " + " ".join(sys.argv[1:]))
-print(json.dumps({{"ok": True, "result": {{"terminals": json.loads(os.environ["FAKE_ORCA_TERMINALS"])}}}}))
+print(json.dumps({{"ok": True, "result": {{"truncated": False, "terminals": json.loads(os.environ["FAKE_ORCA_TERMINALS"])}}}}))
 """
 LEAD = "term_lead-0000-0000-0000-000000000001"
 LANE = "term_lane-0000-0000-0000-000000000002"

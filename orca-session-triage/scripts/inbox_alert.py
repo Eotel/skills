@@ -115,7 +115,7 @@ class OrcaTabs:
             return None
         target = ("--environment", environment) if environment else ()
         try:
-            terminals = [terminal for terminal in self.result("terminal", "list", *target)["terminals"]
+            terminals = [terminal for terminal in hourly_runtime.terminal_list(self.orca, *target, timeout=5)
                          if terminal.get("connected")]
         except errors as exc:
             # The reported tab is usually still open, so pressing it can switch there.

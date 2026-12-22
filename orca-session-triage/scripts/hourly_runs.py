@@ -157,7 +157,7 @@ def locate_selectors(orca: str, runs: list[Run], conversations: list[Conversatio
     if any(pane for pane, _ in pending):
         try:
             terminals = {hourly_runtime.pane_key(term): term["handle"]
-                         for term in hourly_runtime.orca_result(orca, "terminal", "list")["terminals"]
+                         for term in hourly_runtime.terminal_list(orca)
                          if term.get("handle")}
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
             pass

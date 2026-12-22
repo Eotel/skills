@@ -30,6 +30,22 @@ def orca_result(orca: str, *args: str, timeout: float = 30,
 
 
 WORKTREE_LIMIT = 10_000
+TERMINAL_LIMIT = 10_000
+
+
+def terminal_list(orca: str, *where: str, timeout: float = 30,
+                  json_file: str | Path | None = None) -> list[dict[str, Any]]:
+    if json_file:
+        data = json.loads(Path(json_file).read_text())
+        page = data.get("result", data) if isinstance(data, dict) and data.get("ok") is not False else None
+    else:
+        page = orca_result(orca, "terminal", "list", *where, "--limit", str(TERMINAL_LIMIT), timeout=timeout)
+    if not isinstance(page, dict) or not isinstance(rows := page.get("terminals"), list) or any(
+            not isinstance(row, dict) for row in rows):
+        raise ValueError("Orca terminal list must return an array of terminal objects")
+    if page.get("truncated", False if json_file else None) is not False or page.get("totalCount", len(rows)) != len(rows):
+        raise ValueError(f"Orca terminal list: truncated or unverified list ({len(rows)} terminals returned)")
+    return rows
 
 
 def worktree_page(orca: str, *, environment: str | None = None, json_file: str | Path | None = None,
@@ -44,7 +60,7 @@ def worktree_page(orca: str, *, environment: str | None = None, json_file: str |
     if not isinstance(page, dict) or not isinstance(rows := page.get("worktrees"), list) or any(
             not isinstance(row, dict) for row in rows):
         raise ValueError("Orca worktree ps must return an array of worktree objects")
-    if page.get("truncated"):
+    if page.get("truncated") or page.get("totalCount", len(rows)) != len(rows):
         raise ValueError(f"Orca worktree ps: truncated list ({len(rows)} worktrees returned)")
     return page
 
@@ -164,7 +180,7 @@ def cursor_owner(orca: str = "orca") -> tuple[bool, dict[str, Any] | None]:
     # Read the terminals only when the newest run with a tab may be one marked dispatch_failed.
     failed_first = next((run.get("status") == "dispatch_failed" for run in runs
                          if run.get("status") in ("dispatched", "completed", "dispatch_failed")), False)
-    live = live_panes(orca_result(orca, "terminal", "list")["terminals"]) if failed_first else frozenset()
+    live = live_panes(terminal_list(orca)) if failed_first else frozenset()
     run = latest_run(runs, live)
     return run is not None and pane == run.get("terminalPaneKey"), run
 
@@ -182,7 +198,7 @@ def later_runs(orca: str = "orca") -> list[dict[str, Any]]:
     if own is None:
         return []
     after = [run for run in reversed(runs) if (run.get("scheduledFor") or 0) > (own.get("scheduledFor") or 0)]
-    live = (live_panes(orca_result(orca, "terminal", "list")["terminals"])
+    live = (live_panes(terminal_list(orca))
             if any(run.get("status") == "dispatch_failed" for run in after) else frozenset())
     return [run for run in after if run.get("status") in STARTED
             or run.get("status") == "dispatch_failed" and run.get("terminalPaneKey") in live

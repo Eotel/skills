@@ -50,6 +50,7 @@ class TextRunOptions(TypedDict):
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKTREE_PS = ("worktree", "ps", "--limit", "10000")
+TERMINAL_LIST = ("terminal", "list", "--limit", "10000")
 SCRIPTS = ROOT / "orca-session-triage" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
@@ -4575,7 +4576,7 @@ class ScanCommandTests(unittest.TestCase):
         tab = terminal(path, None, "term_shell")
         tab["lastOutputAt"] = 1_797_072_000_000
         with patch.object(hourly_runtime, "worktree_page", return_value={"worktrees": [worktree(path, main=True)]}), \
-                patch.object(scan, "orca_payload", return_value={"terminals": [tab]}), \
+                patch.object(hourly_runtime, "terminal_list", return_value=[tab]), \
                 redirect_stdout(io.StringIO()) as out:
             self.assertEqual(scan.main(["--from", str(saved), "--row", f"mbp16::{path}"]), 0)
         result = json.loads(out.getvalue())
@@ -4594,12 +4595,12 @@ class ScanCommandTests(unittest.TestCase):
             user("continue"), {**assistant(text("現在の進捗")), "timestamp": "2026-11-25T04:00:00Z"},
             {**assistant(asked), "timestamp": "2026-11-25T04:02:00Z"},
         ])
-        replies = [{"terminals": [terminal(path, "claude")]},
-                   {"terminal": {"source": "screen",
+        replies = [{"terminal": {"source": "screen",
                                  "tail": ["変更を適用しますか？", "❯ 1. 適用する", "2. 保留する",
                                           "Enter to select · Tab/Arrow keys to navigate · Esc to cancel"]}},
                    {"app": {}}]
         with patch.object(hourly_runtime, "worktree_page", return_value={"worktrees": [worktree(path, "waiting")]}), \
+                patch.object(hourly_runtime, "terminal_list", return_value=[terminal(path, "claude")]), \
                 patch.object(scan, "orca_payload", side_effect=replies), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(scan.main(["--from", str(saved), "--recheck", "app/lane",
                                         "--claude-projects", str(projects), "--codex-sessions", str(self.dir / "none")]), 0)
@@ -4909,6 +4910,27 @@ class ScanCommandTests(unittest.TestCase):
             for expected in ("class=unsure", "open_pr_cleanup=False", "removal_decision=", "結果が出るまで残す", "保留"):
                 self.assertIn(expected, err.getvalue())
 
+    def test_terminal_inventory_includes_the_201st_terminal(self) -> None:
+        terminals = [{"handle": f"term_{i}"} for i in range(201)]
+
+        def orca(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            limit = int(cmd[cmd.index("--limit") + 1]) if "--limit" in cmd else 200
+            page = {"terminals": terminals[:limit], "truncated": limit < len(terminals),
+                    "totalCount": len(terminals)}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True, "result": page}))
+
+        with (patch.object(hourly_runtime, "worktree_page", return_value={"worktrees": []}),
+              patch.object(subprocess, "run", side_effect=orca)):
+            self.assertEqual(scan.collect_worktrees_and_terminals("orca")[1], terminals)
+
+    def test_terminal_inventory_rejects_a_truncated_response(self) -> None:
+        page = {"terminals": [{"handle": "term_1"}], "truncated": True, "totalCount": 2}
+        with (patch.object(hourly_runtime, "worktree_page", return_value={"worktrees": []}),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                  ["orca"], 0, stdout=json.dumps({"ok": True, "result": page})))):
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                scan.collect_worktrees_and_terminals("orca")
+
     def test_scan_includes_paired_mac_and_keeps_local_rows_if_it_is_unreachable(self) -> None:
         local = {"worktrees": [worktree("/local/w", "done")],
                  "hostScope": {"omittedHostSelectors": [
@@ -4925,6 +4947,7 @@ class ScanCommandTests(unittest.TestCase):
             return remote if environment else local
 
         with patch.object(hourly_runtime, "worktree_page", side_effect=page), \
+                patch.object(hourly_runtime, "terminal_list", return_value=[]), \
                 patch.object(scan, "orca_result", return_value=[]):
             trees, terminals = scan.collect_worktrees_and_terminals("orca")
         self.assertEqual([w["path"] for w in trees], ["/local/w", "/remote/enhancements-9-mbp16"])
@@ -4934,7 +4957,8 @@ class ScanCommandTests(unittest.TestCase):
 
         with patch.object(hourly_runtime, "worktree_page",
                           side_effect=[local, subprocess.CalledProcessError(1, "orca")]), \
-                patch.object(scan, "orca_result", side_effect=[[], environments]), \
+                patch.object(hourly_runtime, "terminal_list", return_value=[]), \
+                patch.object(scan, "orca_result", return_value=environments), \
                 patch.object(scan.socket, "create_connection", side_effect=ConnectionRefusedError("refused")), \
                 redirect_stderr(io.StringIO()) as err:
             trees, _ = scan.collect_worktrees_and_terminals("orca")
@@ -4944,11 +4968,12 @@ class ScanCommandTests(unittest.TestCase):
         self.assertIn("TCP port 6768 reachable from this Mac: no", err.getvalue())
 
         with patch.object(hourly_runtime, "worktree_page", side_effect=page), \
-                patch.object(scan, "orca_result", side_effect=[[], environments,
-                    subprocess.CalledProcessError(1, "orca")]), \
+                patch.object(hourly_runtime, "terminal_list", side_effect=[[], ValueError("truncated")]), \
+                patch.object(scan, "orca_result", return_value=environments), \
                 patch.object(scan.socket, "create_connection", side_effect=ConnectionRefusedError("refused")), \
                 redirect_stderr(io.StringIO()) as err:
-            scan.collect_worktrees_and_terminals("orca")
+            trees, _ = scan.collect_worktrees_and_terminals("orca")
+        self.assertEqual([w["path"] for w in trees], ["/local/w"])
         self.assertIn("cannot read terminals", err.getvalue())
         self.assertIn("ws://remote.example:6768", err.getvalue())
 
@@ -4976,7 +5001,8 @@ class ScanCommandTests(unittest.TestCase):
         local = {"worktrees": [], "hostScope": {"omittedHostSelectors": [
             {"hostId": "runtime:deleted-id", "selector": None}]}}
         with patch.object(hourly_runtime, "worktree_page", return_value=local), \
-                patch.object(scan, "orca_result", side_effect=[[], []]), \
+                patch.object(hourly_runtime, "terminal_list", return_value=[]), \
+                patch.object(scan, "orca_result", return_value=[]), \
                 redirect_stderr(io.StringIO()) as err:
             scan.collect_worktrees_and_terminals("orca")
         self.assertIn("runtime:deleted-id", err.getvalue())
@@ -9479,7 +9505,7 @@ class HandoffProposalTests(unittest.TestCase):
         agent = done_agent("claude", "tab:leaf")
         row = {**worktree("/w/lead"), "agents": [agent]}
         replies: dict[tuple[str, ...], dict] = {WORKTREE_PS: {"worktrees": [worktree("/w/other"), row]},
-                   ("terminal", "list"): {"terminals": [terminal("/w/other", "claude", "other"),
+                   TERMINAL_LIST: {"truncated": False, "terminals": [terminal("/w/other", "claude", "other"),
                                                            terminal("/w/lead", "claude", "lead-tab")]},
                    ("terminal", "read", "--terminal", "lead-tab", "--screen"):
                        {"terminal": {"source": "screen", "tail": ["latest", "❯"]}}}
@@ -9531,7 +9557,7 @@ class HandoffProposalTests(unittest.TestCase):
         handoff.SavedHandoff(text="前回", kind="info", decisions=[], sent_at="2026-11-09T01:00:00+00:00",
                              next_offset=0).save(self.root / "handoffs", datetime(2026, 11, 9, 1, tzinfo=timezone.utc))
         replies: dict[tuple[str, ...], dict] = {WORKTREE_PS: {"worktrees": [{**worktree("/w/lead"), "agents": []}]},
-                                                ("terminal", "list"): {"terminals": []}}
+                                                TERMINAL_LIST: {"truncated": False, "terminals": []}}
 
         with patch("subprocess.run", side_effect=lambda args, **kwargs: subprocess.CompletedProcess(
                 args, 0, json.dumps({"result": replies[tuple(args[1:-1])]}))):
@@ -9558,7 +9584,7 @@ class HandoffProposalTests(unittest.TestCase):
         write_jsonl(self.projects / "-w-lead" / "lead.jsonl", [
             assistant(text("前の発言")), {**assistant(text(error)), "isApiErrorMessage": True, "error": "server_error"}])
         replies = {WORKTREE_PS: {"worktrees": [worktree("/w/lead")]},
-                   ("terminal", "list"): {"terminals": [terminal("/w/lead", "claude", "term_lead")]}}
+                   TERMINAL_LIST: {"truncated": False, "terminals": [terminal("/w/lead", "claude", "term_lead")]}}
         for lines, recovered in [([error, "⏺ 検査を続けています。", progress], True),
                                   ([error, "⏺ 検査を続けています。", progress,
                                     "⎿  API Error: Can't reach the API server", "❯"], False),
@@ -9592,7 +9618,7 @@ class HandoffProposalTests(unittest.TestCase):
         handoff.SavedHandoff(text="handoff", kind="info", decisions=[], sent_at="2026-11-14T01:00:00Z",
                              next_offset=0).save(self.root / "handoffs", datetime(2026, 11, 14, 1, tzinfo=timezone.utc))
         replies = {WORKTREE_PS: {"worktrees": [worktree("/w/lead")]},
-                   ("terminal", "list"): {"terminals": []}}
+                   TERMINAL_LIST: {"truncated": False, "terminals": []}}
         with patch("subprocess.run", side_effect=lambda args, **kwargs: subprocess.CompletedProcess(
                 args, 0, json.dumps({"result": replies[tuple(args[1:-1])]}))):
             code, shown, err = self.call("lead-state", "--grep", "MuSe", "--since", "2026-11-14T10:00:00+09:00")
@@ -9619,7 +9645,7 @@ class HandoffProposalTests(unittest.TestCase):
             {**assistant({"type": "tool_use", "id": "pending", "name": "AskUserQuestion",
                           "input": {"questions": questions}}), "timestamp": "2026-11-14T01:01:00Z"}])
         replies = {WORKTREE_PS: {"worktrees": [worktree("/w/lead")]},
-                   ("terminal", "list"): {"terminals": [terminal("/w/lead", "claude", "term_lead")]},
+                   TERMINAL_LIST: {"truncated": False, "terminals": [terminal("/w/lead", "claude", "term_lead")]},
                    ("terminal", "read", "--terminal", "term_lead", "--screen"):
                        {"terminal": {"tail": ["release's approval | merge", "Enter to select"]}}}
         with patch("subprocess.run", side_effect=lambda args, **kwargs: subprocess.CompletedProcess(
@@ -9650,7 +9676,7 @@ class HandoffProposalTests(unittest.TestCase):
             {**assistant({"type": "tool_use", "id": "pending", "name": "AskUserQuestion",
                           "input": {"questions": [question]}}), "timestamp": "2026-11-14T01:00:00Z"}])
         replies = {WORKTREE_PS: {"worktrees": [worktree("/w/lead")]},
-                   ("terminal", "list"): {"terminals": []}}
+                   TERMINAL_LIST: {"truncated": False, "terminals": []}}
         with patch("subprocess.run", side_effect=lambda args, **kwargs: subprocess.CompletedProcess(
                 args, 0, json.dumps({"result": replies[tuple(args[1:-1])]}))):
             for how, ids in [("send", ["a", "b"]), ("triage-notify --withdraws", ["a"]),
@@ -9673,7 +9699,7 @@ class HandoffProposalTests(unittest.TestCase):
             {**assistant({"type": "tool_use", "id": "pending", "name": "AskUserQuestion",
                           "input": {"questions": [question]}}), "timestamp": "2026-11-14T01:00:00Z"}])
         replies = {WORKTREE_PS: {"worktrees": [worktree("/w/lead")]},
-                   ("terminal", "list"): {"terminals": []}}
+                   TERMINAL_LIST: {"truncated": False, "terminals": []}}
         with patch("subprocess.run", side_effect=lambda args, **kwargs: subprocess.CompletedProcess(
                 args, 0, json.dumps({"result": replies[tuple(args[1:-1])]}))):
             code, shown, err = self.call("lead-state")
@@ -10124,7 +10150,7 @@ class HourlyStateTests(unittest.TestCase):
         (self.root / "inbox.jsonl").write_text("")
         orca_replies: dict[tuple[str, ...], dict] = {
                        WORKTREE_PS: {"worktrees": [{"path": "/w/lead", "agents": []}]},
-                       ("terminal", "list"): {"terminals": []}}
+                       TERMINAL_LIST: {"truncated": False, "terminals": []}}
         def orca(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if args[0] == "ps":
                 return subprocess.CompletedProcess(args, 0, "")
@@ -11607,7 +11633,7 @@ class HourlyStateTests(unittest.TestCase):
         scan_json.write_text("[]")
         write_jsonl(self.root / "inbox.jsonl", [])
         replies: dict[tuple[str, ...], dict] = {WORKTREE_PS: {"worktrees": [{**worktree(str(lead)), "agents": []}]},
-                   ("terminal", "list"): {"terminals": []}}
+                   TERMINAL_LIST: {"truncated": False, "terminals": []}}
 
         _, stale = self.call("stale-asks", "--from", str(scan_json))
         with patch.object(handoff.scan_sessions, "process_table", return_value={}), \
@@ -11846,7 +11872,7 @@ class HourlyStateTests(unittest.TestCase):
                                 "linkedPR": {"number": 4, "url": "https://github.com/acme/app/pull/4"}}],
                  "hostScope": {"omittedHostSelectors": [
                      {"hostId": "remote-1", "selector": "--environment office-mac-mini"}]}}
-        replies: dict[tuple[str, ...], dict] = {WORKTREE_PS: local, ("terminal", "list"): {"terminals": []},
+        replies: dict[tuple[str, ...], dict] = {WORKTREE_PS: local, TERMINAL_LIST: {"truncated": False, "terminals": []},
                    ("environment", "list"): {"environments": []}}
         remote_waits = []
 
@@ -12364,8 +12390,8 @@ class HourlyCleanupCommandTests(unittest.TestCase):
                       {"status": "completed", "trigger": "scheduled", "terminalPaneKey": self.run_pane,
                        "workspaceId": "repo::/w/triage", "startedAt": 1,
                        "usage": {"providerSessionId": "old-session"}}]}
-        elif command == ["terminal", "list"]:
-            result = {"terminals": [{"worktreeId": "repo::/w/triage", "tabId": name, "leafId": "leaf",
+        elif tuple(command) == TERMINAL_LIST:
+            result = {"truncated": False, "terminals": [{"worktreeId": "repo::/w/triage", "tabId": name, "leafId": "leaf",
                        "handle": name, "connected": True, "orphaned": self.detached} for name in ("now", "old")]}
         elif tuple(command) == WORKTREE_PS:
             if self.ps_failures:
@@ -13232,7 +13258,7 @@ class HourlyTabCleanupTests(unittest.TestCase):
         terms.append({**terms[0], "handle": "elsewhere", "worktreeId": "repo::/w/other"})
         with patch.object(cleanup_hourly.hourly_runtime, "scheduled_runs", return_value=[]), \
                 patch.object(cleanup_hourly.hourly_runtime, "orca_result", side_effect=[
-                    {"terminals": terms}, {"worktrees": [{"path": "/w/triage", "agents": []}]}]) as calls, \
+                    {"truncated": False, "terminals": terms}, {"worktrees": [{"path": "/w/triage", "agents": []}]}]) as calls, \
                 redirect_stdout(io.StringIO()) as out:
             code = cleanup_hourly.main(["--workspace", "/w/triage", "--agent-status-file", str(self.status)])
         self.assertEqual(code, 0)
@@ -13249,7 +13275,7 @@ class HourlyTabCleanupTests(unittest.TestCase):
         terms = [{"worktreeId": "repo::/w/triage", "tabId": "old", "leafId": "leaf", "handle": "old", "connected": True}]
         with patch.object(cleanup_hourly.hourly_runtime, "scheduled_runs", return_value=[]), \
                 patch.object(cleanup_hourly.hourly_runtime, "orca_result", side_effect=[
-                    {"terminals": terms}, {"worktrees": [{"path": "/w/triage", "agents": []}]}]) as calls, \
+                    {"truncated": False, "terminals": terms}, {"worktrees": [{"path": "/w/triage", "agents": []}]}]) as calls, \
                 redirect_stdout(io.StringIO()) as out:
             code = cleanup_hourly.main(["--workspace", "/w/triage",
                                         "--agent-status-file", str(self.root / "last-status.json")])
@@ -13278,8 +13304,8 @@ class HourlyTabCleanupTests(unittest.TestCase):
         closed = []
 
         def orca(_: str, *args: str, timeout: float = 30) -> dict:
-            if args == ("terminal", "list"):
-                return {"terminals": terms}
+            if args == TERMINAL_LIST:
+                return {"truncated": False, "terminals": terms}
             if args == WORKTREE_PS:
                 return {"worktrees": [{"path": "/w/triage", "agents": agents}]}
             if args[:2] == ("terminal", "read"):
@@ -13354,8 +13380,8 @@ class HourlyTabCleanupTests(unittest.TestCase):
                             result = {"automations": [triage_automation("a1", "/w/triage")]}
                         elif args == ["automations", "runs", "--id", "a1"]:
                             result = {"runs": runs}
-                        elif args == ["terminal", "list"]:
-                            result = {"terminals": terms}
+                        elif tuple(args) == TERMINAL_LIST:
+                            result = {"truncated": False, "terminals": terms}
                         elif tuple(args) == WORKTREE_PS:
                             result = {"worktrees": [{"path": "/w/triage", "agents": []}]}
                         elif args == ["terminal", "read", "--terminal", "old-handle", "--screen"]:
@@ -13542,12 +13568,12 @@ class HourlyRunsTests(unittest.TestCase):
             write_jsonl(home / ".claude/projects/-w-triage/waiting.jsonl", [assistant(prompt)])
             runs = [{"status": "dispatch_failed", "terminalPaneKey": "tab:leaf",
                      "usage": {"providerSessionId": "waiting"}, "workspaceId": "repo::/w/triage"}]
-            replies = {("terminal", "list"): {"terminals": [{"recordedPaneKey": "tab:leaf", "handle": "term_1"}]},
+            replies = {TERMINAL_LIST: {"truncated": False, "terminals": [{"recordedPaneKey": "tab:leaf", "handle": "term_1"}]},
                        ("terminal", "read", "--terminal", "term_1", "--screen"): {"terminal": {
                            "source": "screen", "tail": ["←  ☒ Release  ✔ Submit  →", "Which release?",
                                "❯ 1. A", "Enter to select · ↑/↓ to navigate · Esc to cancel"]}}}
             with patch.object(hourly_runtime, "scheduled_runs", return_value=runs), \
-                    patch.object(hourly_runtime, "orca_result", side_effect=lambda _orca, *args: replies[args]), \
+                    patch.object(hourly_runtime, "orca_result", side_effect=lambda _orca, *args, **kwargs: replies[args]), \
                     patch.object(Path, "home", return_value=home), redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(hourly_runs.main(["--workspace", "/w/triage", "--questions", "--json"]), 0)
             questions = json.loads(out.getvalue())[0]["questions"]
@@ -13954,7 +13980,7 @@ class InboxReadTests(unittest.TestCase):
             if command[1:3] == ["terminal", "read"]:
                 raise subprocess.TimeoutExpired(command, 10)
             data = {"worktrees": [{"path": "/w/lead", "worktreeId": "lead"}],
-                    "terminals": [{"worktreeId": "lead", "handle": "lead-tab"}]}
+                    "truncated": False, "terminals": [{"worktreeId": "lead", "handle": "lead-tab"}]}
             return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": data}), "")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -14010,7 +14036,7 @@ class InboxReadTests(unittest.TestCase):
                                          "lead": {"worktree": "/w/lead"}}))
             def orca(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 data = ({"worktrees": [{"path": "/w/lead", "worktreeId": "repo::/w/lead"}]}
-                        if command[1:3] == ["worktree", "ps"] else {"terminals": []})
+                        if command[1:3] == ["worktree", "ps"] else {"truncated": False, "terminals": []})
                 return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": data}), "")
 
             cursor, inbox, events, claims = (Path(tmp) / name for name in ("cursor", "inbox", "events", "claims"))
@@ -14104,7 +14130,7 @@ class InboxReadTests(unittest.TestCase):
 
             def orca(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 data = ({"worktrees": [{"path": "/w/lead", "worktreeId": "repo::/w/lead"}]}
-                        if command[1:3] == ["worktree", "ps"] else {"terminals": []})
+                        if command[1:3] == ["worktree", "ps"] else {"truncated": False, "terminals": []})
                 return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": data}), "")
 
             with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox), "TRIAGE_HOURLY_STATE": str(state),
@@ -14251,7 +14277,7 @@ class InboxReadTests(unittest.TestCase):
             def orca(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 result = ({"worktrees": [{"worktreeId": "repo::/w/old-lead", "path": "/w/old-lead",
                                           "agents": [{"state": "done", "stateStartedAt": 1793498400000}]}]}
-                          if args[1:3] == ["worktree", "ps"] else {"terminals": []})
+                          if args[1:3] == ["worktree", "ps"] else {"truncated": False, "terminals": []})
                 return subprocess.CompletedProcess(args, 0, json.dumps({"ok": True, "result": result}))
 
             with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_CLAIMS": str(claims),
@@ -15312,7 +15338,7 @@ class InboxReadTests(unittest.TestCase):
                    "ORCA_WORKTREE_ID": "repo::/w/triage", "ORCA_PANE_KEY": "tab14:leaf"}
             with patch.dict(os.environ, env), patch.object(inbox_read, "paths", return_value=(inbox, cursor)), \
                     patch.object(hourly_runtime, "scheduled_runs", return_value=runs), \
-                    patch.object(hourly_runtime, "orca_result", return_value={"terminals": terminals}):
+                    patch.object(hourly_runtime, "orca_result", return_value={"truncated": False, "terminals": terminals}):
                 with redirect_stderr(io.StringIO()) as error:
                     self.assertEqual(inbox_read.main(["ack", str(inbox.stat().st_size)]), 1)
                 self.assertIn("latest scheduled", error.getvalue())
@@ -15522,7 +15548,7 @@ def fake_orca(terminals: Mapping[str | None, list[dict]], machines: Mapping) -> 
         environment = args[args.index("--environment") + 1] if "--environment" in args else None
         command = tuple(args[1:3])
         if command == ("terminal", "list"):
-            result = {"terminals": terminals[environment]}
+            result = {"truncated": False, "terminals": terminals[environment]}
         elif command == ("environment", "list"):
             result = {"environments": [{"name": name} for name in machines]}
         elif command == ("host", "name"):

@@ -176,7 +176,7 @@ class HandoffTests(unittest.TestCase):
         orca = self.root / "orca"
         records = {"worktrees": [{"path": "/w/triage-lead", "worktreeId": "lead",
                                   "agents": [{"agentType": "claude", "state": "working", "stateStartedAt": start}]}],
-                   "terminals": []}
+                   "truncated": False, "terminals": []}
         orca.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({records!r}))\n")
         orca.chmod(0o755)
 
@@ -348,7 +348,7 @@ class HandoffTests(unittest.TestCase):
         orca = self.root / "orca"
         orca.write_text(f"#!{sys.executable}\nimport json, sys\n"
                         "result = {'worktrees': [{'path': '/w/lead', 'worktreeId': 'lead', 'agents': []}]} "
-                        "if sys.argv[1:3] == ['worktree', 'ps'] else {'terminals': []}\n"
+                        "if sys.argv[1:3] == ['worktree', 'ps'] else {'truncated': False, 'terminals': []}\n"
                         "print(json.dumps({'result': result}))\n")
         orca.chmod(0o755)
         shown = subprocess.run([sys.executable, str(SCRIPT), "lead-state", "--lead-worktree", "/w/lead",
@@ -396,7 +396,7 @@ class HandoffTests(unittest.TestCase):
         orca = self.root / "orca"
         orca.write_text(f"#!{sys.executable}\nimport json, sys\n"
                         "result = {'worktrees': [{'path': '/w/lead', 'worktreeId': 'lead', 'agents': []}]} "
-                        "if sys.argv[1:3] == ['worktree', 'ps'] else {'terminals': []}\n"
+                        "if sys.argv[1:3] == ['worktree', 'ps'] else {'truncated': False, 'terminals': []}\n"
                         "print(json.dumps({'result': result}))\n")
         orca.chmod(0o755)
         env = {"TRIAGE_INBOX": str(self.inbox), "TRIAGE_ASK_ANSWERS": str(self.root / "ask-answers.jsonl")}
@@ -738,7 +738,7 @@ class HandoffTests(unittest.TestCase):
         orca = self.root / "orca"
         records = {"worktrees": [{"path": "/w/triage-lead", "worktreeId": "lead",
                                   "agents": [{"agentType": "claude", "state": "done", "stateStartedAt": start}]}],
-                   "terminals": [], "automations": []}
+                   "truncated": False, "terminals": [], "automations": []}
         orca.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({records!r}))\n")
         orca.chmod(0o755)
         common = ("--reads-dir", str(self.root / "reads"), "--lead-worktree", "/w/triage-lead", "--orca", str(orca))
@@ -809,7 +809,7 @@ class HandoffTests(unittest.TestCase):
             "    print(json.dumps({'worktrees': [{'path': '/w/triage-lead', 'worktreeId': 'lead', "
             "'agents': [{'agentType': 'claude', 'state': 'working'}]}]}))\n"
             "elif args[:2] == ['terminal', 'list']:\n"
-            "    print(json.dumps({'terminals': [{'worktreeId': 'lead', 'handle': 'term_lead', "
+            "    print(json.dumps({'truncated': False, 'terminals': [{'worktreeId': 'lead', 'handle': 'term_lead', "
             "'connected': True, 'agentIdentity': 'claude'}]}))\n"
             "elif args[:2] == ['terminal', 'read']:\n"
             f"    print(json.dumps({{'terminal': {{'source': 'screen', 'tail': {screen_tail!r}}}}}))\n"
@@ -855,7 +855,7 @@ class HandoffTests(unittest.TestCase):
             "    print(json.dumps({'worktrees': [{'path': '/w/app/fix-proj-123', 'worktreeId': 'wt-123', "
             "'displayName': 'fix-proj-123', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
             "elif args[:2] == ['terminal', 'list']:\n"
-            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-123', 'handle': 'term_123', "
+            "    print(json.dumps({'truncated': False, 'terminals': [{'worktreeId': 'wt-123', 'handle': 'term_123', "
             "'connected': True, 'agentIdentity': 'claude'}]}))\n"
             "else:\n"
             "    print(json.dumps({'automations': []}))\n",
@@ -926,7 +926,7 @@ class HandoffTests(unittest.TestCase):
                     f"    print(json.dumps({{'worktrees': [{{'path': '/w/app/fix-proj-456', 'worktreeId': 'wt-456', "
                     f"'displayName': 'fix-proj-456', 'agents': {agents!r}}}]}}))\n"
                     "elif args[:2] == ['terminal', 'list']:\n"
-                    f"    print(json.dumps({{'terminals': {terms!r}}}))\n"
+                    f"    print(json.dumps({{'truncated': False, 'terminals': {terms!r}}}))\n"
                     "else:\n"
                     "    print(json.dumps({'automations': []}))\n",
                     encoding="utf-8",
@@ -989,7 +989,7 @@ class HandoffTests(unittest.TestCase):
             "    print(json.dumps({'worktrees': [{'path': '/w/app/fix-proj-789', 'worktreeId': 'wt-789', "
             "'displayName': 'fix-proj-789', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
             "elif args[:2] == ['terminal', 'list']:\n"
-            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-789', 'handle': 'term_789', "
+            "    print(json.dumps({'truncated': False, 'terminals': [{'worktreeId': 'wt-789', 'handle': 'term_789', "
             "'connected': True, 'agentIdentity': 'claude'}]}))\n"
             "else:\n"
             "    print(json.dumps({'automations': []}))\n",
@@ -1033,7 +1033,7 @@ class HandoffTests(unittest.TestCase):
             "    print(json.dumps({'worktrees': [{'path': '/w/app/fix-proj-123', 'worktreeId': 'wt-123', "
             "'displayName': 'fix-proj-123', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
             "elif args[:2] == ['terminal', 'list']:\n"
-            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-123', 'handle': 'term_123', "
+            "    print(json.dumps({'truncated': False, 'terminals': [{'worktreeId': 'wt-123', 'handle': 'term_123', "
             "'connected': True, 'agentIdentity': 'claude'}]}))\n"
             "else:\n"
             "    print(json.dumps({'automations': []}))\n",
@@ -1078,10 +1078,10 @@ class HandoffTests(unittest.TestCase):
             "]}))\n"
             "elif args[:2] == ['terminal', 'list']:\n"
             "    if env == 'mac-b':\n"
-            "        print(json.dumps({'terminals': [{'worktreeId': 'wt-r1', 'handle': 'term_r1', "
+            "        print(json.dumps({'truncated': False, 'terminals': [{'worktreeId': 'wt-r1', 'handle': 'term_r1', "
             "'connected': True, 'agentIdentity': 'claude'}]}))\n"
             "    else:\n"
-            "        print(json.dumps({'terminals': ["
+            "        print(json.dumps({'truncated': False, 'terminals': ["
             "{'worktreeId': 'wt-a', 'handle': 'term_a', 'connected': True, 'agentIdentity': 'claude'},"
             "{'worktreeId': 'wt-b', 'handle': 'term_b', 'connected': True, 'agentIdentity': 'claude'}"
             "]}))\n"
@@ -1151,7 +1151,7 @@ class HandoffTests(unittest.TestCase):
         notify_bin.chmod(0o755)
         orca = self.root / "partial-orca"
         orca.write_text(
-            f"#!{sys.executable}\nimport json\nprint(json.dumps({{'worktrees': [], 'terminals': [], 'automations': []}}))\n",
+            f"#!{sys.executable}\nimport json\nprint(json.dumps({{'worktrees': [], 'truncated': False, 'terminals': [], 'automations': []}}))\n",
             encoding="utf-8",
         )
         orca.chmod(0o755)
@@ -1200,7 +1200,7 @@ class HandoffTests(unittest.TestCase):
             "    print(json.dumps({'worktrees': [{'path': '/w/app/lane-a', 'worktreeId': 'wt-a', "
             "'displayName': 'lane-a', 'agents': [{'agentType': 'claude', 'state': 'done'}]}]}))\n"
             "elif args[:2] == ['terminal', 'list']:\n"
-            "    print(json.dumps({'terminals': [{'worktreeId': 'wt-a', 'handle': 'term_reopened', "
+            "    print(json.dumps({'truncated': False, 'terminals': [{'worktreeId': 'wt-a', 'handle': 'term_reopened', "
             "'connected': True, 'agentIdentity': 'claude'}]}))\n"
             "else:\n"
             "    print(json.dumps({'automations': []}))\n",
@@ -1269,7 +1269,7 @@ class HandoffTests(unittest.TestCase):
             "        {'path': '/w/repo-a/unique-lane', 'worktreeId': 'wt-u', 'displayName': 'unique-lane', 'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
             "    ]}))\n"
             "elif args[:2] == ['terminal', 'list']:\n"
-            "    print(json.dumps({'terminals': [\n"
+            "    print(json.dumps({'truncated': False, 'terminals': [\n"
             "        {'worktreeId': 'wt-a', 'handle': 'term_a', 'connected': True, 'agentIdentity': 'claude'},\n"
             "        {'worktreeId': 'wt-b', 'handle': 'term_b', 'connected': True, 'agentIdentity': 'claude'},\n"
             "        {'worktreeId': 'wt-u', 'handle': 'term_lane', 'connected': True, 'agentIdentity': 'claude'},\n"
@@ -1332,7 +1332,7 @@ class HandoffTests(unittest.TestCase):
             "'agents': [{'agentType': 'claude', 'state': 'done'}]},\n"
             "    ]}))\n"
             "elif args[:2] == ['terminal', 'list']:\n"
-            "    print(json.dumps({'terminals': [\n"
+            "    print(json.dumps({'truncated': False, 'terminals': [\n"
             "        {'worktreeId': 'wt-d2', 'handle': 'term_dup', 'connected': True, 'agentIdentity': 'claude'},\n"
             "    ]}))\n"
             "else:\n"

@@ -46,7 +46,7 @@ class HourlyShellsTests(unittest.TestCase):
                                                  "usage": {"providerSessionId": SESSION}}]}))
             output = io.StringIO()
             with (patch.object(hourly_shells.hourly_runtime, "orca_result", return_value={
-                      "terminals": [{"recordedPaneKey": "old-pane", "handle": "term_hourly"}]}),
+                      "truncated": False, "terminals": [{"recordedPaneKey": "old-pane", "handle": "term_hourly"}]}),
                   patch.object(hourly_shells.rm_check, "process_table", return_value=TABLE) as table,
                   patch.object(hourly_shells.rm_check, "process_handles", return_value={}),
                   redirect_stdout(output)):

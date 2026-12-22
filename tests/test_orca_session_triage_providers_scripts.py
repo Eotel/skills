@@ -28,6 +28,7 @@ import scan_sessions  # noqa: E402
 
 ASK = "abcdabcd-1234-4321-4321-123456789abc"
 WORKTREE_PS = ("worktree", "ps", "--limit", "10000")
+TERMINAL_LIST = ("terminal", "list", "--limit", "10000")
 ISSUED = "2026-11-30T00:00:00Z"
 CLAIMED = "2026-11-30T00:01:00Z"
 QUESTIONED = "2026-11-30T00:02:00Z"
@@ -200,7 +201,7 @@ class TriageProviderTests(unittest.TestCase):
                 self.pages = {WORKTREE_PS: {"worktrees": [
                     {"path": str(self.lead), "worktreeId": f"repo::{self.lead}",
                      "agents": [{"agentType": provider, "state": "done"}]},
-                ]}, ("terminal", "list"): {"terminals": []}}
+                ]}, TERMINAL_LIST: {"truncated": False, "terminals": []}}
                 with patch.dict(os.environ, {"TRIAGE_HOURLY_STATE": str(self.state),
                                              "CLAUDE_CONFIG_DIR": str(self.projects.parent)}), \
                         redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -231,7 +232,7 @@ class TriageProviderTests(unittest.TestCase):
                         {"path": str(self.hourly), "worktreeId": f"repo::{self.hourly}",
                          "agents": [{"agentType": hourly, "state": "working", "paneKey": "hourly:leaf"}]},
                     ]},
-                    ("terminal", "list"): {"terminals": []},
+                    TERMINAL_LIST: {"truncated": False, "terminals": []},
                     ("automations", "list"): {"automations": [
                         {"id": "configured-hourly", "workspaceId": f"repo::{self.hourly}", "agentId": "claude",
                          "precheck": {"timeoutSeconds": 37}, "extraAgentArgs": "--model=old --effort high",
@@ -403,7 +404,7 @@ class TriageProviderTests(unittest.TestCase):
         self.pages = {WORKTREE_PS: {"worktrees": [
             {"path": str(self.lead), "worktreeId": f"repo::{self.lead}",
              "agents": [{"agentType": "codex", "state": "done", "paneKey": "lead:leaf"}]},
-        ]}, ("terminal", "list"): {"terminals": []}}
+        ]}, TERMINAL_LIST: {"truncated": False, "terminals": []}}
         unseen_id = "deadbeef-1234-4321-4321-123456789abc"
         claude = self.session(self.lead, "claude", "old-lead")
         write_lines(claude, {"type": "assistant", "timestamp": FINISHED, "message": {"role": "assistant",
@@ -458,7 +459,7 @@ class TriageProviderTests(unittest.TestCase):
                  "agents": [{"agentType": "codex", "state": "done", "paneKey": "old:leaf",
                              "mainAgent": {"state": "done"}}]},
             ]},
-            ("terminal", "list"): {"terminals": [
+            TERMINAL_LIST: {"truncated": False, "terminals": [
                 {"worktreeId": workspace, "tabId": "old", "leafId": "leaf", "connected": True, "handle": "old"},
             ]},
             ("terminal", "read", "--terminal", "old", "--screen"): {"terminal": {"source": "screen", "tail": ["›"]}},
@@ -483,7 +484,7 @@ class TriageProviderTests(unittest.TestCase):
         self.configure("codex", "claude")
         agent = {"agentType": "codex", "state": "working", "paneKey": "lead:leaf",
                  "toolName": "request_user_input_async"}
-        self.pages = {("terminal", "list"): {"terminals": []}, WORKTREE_PS: {"worktrees": [
+        self.pages = {TERMINAL_LIST: {"truncated": False, "terminals": []}, WORKTREE_PS: {"worktrees": [
             {"path": str(self.lead), "worktreeId": f"repo::{self.lead}", "agents": [agent]},
         ]}}
         transcript = self.codex_path("codex-session")

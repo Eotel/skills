@@ -465,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         history = hourly_runtime.scheduled_runs(args.orca, args.workspace, include_manual=True)
         runs = [run for run in history if run.get("trigger", "scheduled") == "scheduled"]
-        terminals = hourly_runtime.orca_result(args.orca, "terminal", "list")["terminals"]
+        terminals = hourly_runtime.terminal_list(args.orca)
         page = worktree_page(args.orca)
         worktrees, terminals = scan_sessions.one_per_path(page["worktrees"], terminals)
         row = next((row for row in worktrees
