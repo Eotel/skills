@@ -79,8 +79,8 @@ def read_json(path: Path) -> object:
 
 VERDICT_CLASSES = ("waiting", "blocked", "in_progress", "done_unmerged", "finished")
 KEY_SUFFIX = re.compile(
-    r"([・、〜～~])([0-9]{1,10})(?:[〜～~]([0-9]{1,10}))?"
-    r"(?=[ \t　]*(?:$|[\r\nをはがとのにもでへ→⇒※_・、。！？!?\x60*|()（）「」【】\[\]<>]|[:：/／.,](?![0-9])))")
+    r"([・、〜～~]|[ \t　]+/[ \t　]+|[ \t　]*／[ \t　]*)([0-9]{1,10})(?:[〜～~]([0-9]{1,10}))?"
+    r"(?=[ \t　]*(?:$|[\r\nをはがとのにもでへ→⇒※_・、。！？!?\x60*|()（）「」【】\[\]<>]|[:：/／.,](?![0-9])|／[ \t　]*[0-9]))")
 BACKLOG_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-\d+(?![\w-])", re.ASCII)
 
 
@@ -1032,28 +1032,33 @@ def section_heading(line: str) -> tuple[int, str] | None:
     return None
 
 
-def customer_reply_section(report: str) -> str:
+def customer_reply_section(report: str) -> tuple[str, str]:
+    """The lines under the 未返信 headings, and a description of that range for the refusal."""
     lines = report.splitlines()
     headings = [section_heading(line) for line in lines]
-    if not any(headings):
-        return report
-    collected: list[str] = []
+    if not any(heading and "未返信" in heading[1] for heading in headings):
+        return report, "最終報告の全文（「未返信」を含む見出しが無いため）"
+    sections: list[list[str]] = []
+    closed_by: list[str | None] = []
     active_level: int | None = None
     for line, heading in zip(lines, headings):
-        if heading is not None:
+        if heading is not None and active_level is not None:
             level, title = heading
-            if "未返信" in title:
-                active_level = level
-                collected.append(line)
-            elif active_level is not None:
-                is_sub = level == 7 and any(word in title for word in CUSTOMER_REPLY_SUBHEADING)
-                if is_sub or (level > active_level and level < 7):
-                    collected.append(line)
-                else:
-                    active_level = None
-        elif active_level is not None:
-            collected.append(line)
-    return "\n".join(collected)
+            inside = (level == 7 and any(word in title for word in CUSTOMER_REPLY_SUBHEADING)
+                      if active_level == 7 else level > active_level)
+            if not inside:
+                active_level = None
+                closed_by[-1] = line.strip()
+        if active_level is None and heading is not None and "未返信" in heading[1]:
+            active_level = heading[0]
+            sections.append([])
+            closed_by.append(None)
+        if active_level is not None:
+            sections[-1].append(line)
+    scope = "、".join(f"「{section[0].strip()}」から {len(section)} 行（"
+                      + (f"「{end}」の行で終了" if end else "報告の末尾まで") + "）"
+                      for section, end in zip(sections, closed_by))
+    return "\n".join(line for section in sections for line in section), scope
 
 
 def passed_customer_reply_reads(session: Path | None) -> set[str]:
@@ -1131,7 +1136,8 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
                         if report.strip():
                             break
     required = set(keys)
-    reported = reported_keys(customer_reply_section(report), keys)
+    section, scope = customer_reply_section(report)
+    reported = reported_keys(section, keys)
     missing = required - reported
     if not missing:
         record_customer_reply_passed(session, read_name, passed)
@@ -1149,7 +1155,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
     if missing:
         return ("最終報告を1つの発言として書き直してください。"
                 f"「顧客への未返信」に必要な全{len(required)}件: {'、'.join(sorted(required))}。"
-                f"今回の不足: {'、'.join(sorted(missing))}。")
+                f"今回の不足: {'、'.join(sorted(missing))}。照合した範囲: {scope}。")
     record_customer_reply_passed(session, read_name, passed)
     return None
 

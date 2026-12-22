@@ -1107,6 +1107,7 @@ CODEX_PROMPT = "› "
 CODEX_MODEL_FOOTER = re.compile(r"(?:gpt|codex)-[\w.-]+(?: \w+)? · (?:[~/].*)", re.IGNORECASE)
 CODEX_SHORTCUT_FOOTER = re.compile(
     r"(?:← for agents · )?\? for shortcuts(?:\s+⚠ \d+ warnings? · f2 to view)?")
+CODEX_WARNING_FOOTER = re.compile(r"⚠ \d+ warnings? · f2 to view")
 CODEX_INTERRUPTED = re.compile(r"■ Conversation interrupted(?:$|[ .—-])")
 
 
@@ -1213,7 +1214,8 @@ def composer_empty(screen: dict, agent: str | None = None) -> bool | None:
         trailing = lines[prompt + 1:]
         if last_codex_activity(trailing):
             return None
-        content = [line for line in trailing if line and not RULE.fullmatch(line)]
+        content = [line for line in trailing
+                   if line and not RULE.fullmatch(line) and not CODEX_WARNING_FOOTER.fullmatch(line)]
         if content and CODEX_SHORTCUT_FOOTER.fullmatch(content[-1]):
             content.pop()
         if lines[prompt] == "› Ask Codex to do anything" and content and CODEX_MODEL_FOOTER.fullmatch(content[0]):
