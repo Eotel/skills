@@ -16,9 +16,10 @@ TURN_WORKING = re.compile(r"skip: a scheduled turn in .+ is working")
 STARTED = ("dispatched", "completed")
 
 
-def orca_result(orca: str, *args: str, timeout: float = 30) -> dict[str, Any]:
+def orca_result(orca: str, *args: str, timeout: float = 30,
+                env: dict[str, str] | None = None) -> dict[str, Any]:
     out = subprocess.run([orca, *args, "--json"], capture_output=True, text=True,
-                         check=True, timeout=timeout).stdout
+                         check=True, timeout=timeout, env=env).stdout
     data = json.loads(out)
     if not isinstance(data, dict):
         raise ValueError(f"Orca {' '.join(args)} did not return a successful JSON object")

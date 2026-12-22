@@ -274,22 +274,16 @@ At the start, run
 `~/.claude/skills/orca-session-triage/scripts/hourly_read.py`.
 It runs cleanup, lead-state, open-asks, unanswered decisions, pending hourly
 state, the last handoff, scan, backlog-watch, Asana status, topic checks, and
-tracker gaps in parallel. After a successful scan it runs stale-asks against that scan,
-and `close-finished`, which closes the closable tabs of finished worktrees,
-removes eligible finished worktrees (archiving `.yomiyasu/` work records with
-`--archive-scratch`), and names each tab or worktree they keep (`references/cleanup.md`,
-"Closing worktrees" and "Closing tabs in a kept worktree"). It also writes
-`cleanup-ask.md` and `cleanup-ask.json` listing indefinite 「残す」 decisions,
-unanswered removal asks, and kept worktrees outside the automatic cleanup rules.
-When `cleanup-ask.md` has remaining items, ask Miura-san about them together in
-one batched ask with numbered questions and the recommended choice first. Each
-invocation prints its unique directory under `~/.cache/orca-session-triage/reads`
+tracker gaps in parallel. After a successful scan it runs stale-asks,
+requests-needing-owner, and pr-followups against that scan. Each invocation
+prints its unique directory under `~/.cache/orca-session-triage/reads`
 and writes `results.json` there; its last line prints that path and shape.
 `results.json` is a JSON array (not an object) with one record per command,
 each with the keys `name`, `command`, `exit_code`, `stdout` and `stderr` (paths
 of the command's output files), `result` (the path of its JSON result, or
 null), `error`, `retry`, `compared_to`, `changes`, `read_at` (Unix seconds),
-`next_offset`, and `gh_warning`. At startup the command reads the effective API login with
+`next_offset`, `gh_warning`, `started_at`, `finished_at` (Unix seconds), and
+`elapsed_seconds`. At startup the command reads the effective API login with
 `gh api user --jq .login`. A login other than Eotel or a failed lookup appears at the
 start of standard output and on the GitHub reads in `results.json`. Standard output lists
 the exit codes, one line per open ask, the stale-asks summary, and the read
@@ -300,14 +294,27 @@ runs once more with that timeout. A scan that exits 124 at any load retries once
 the connection to GitHub responds.
 Backlog Watch keeps exit 124 when its notification cursor advanced or could
 not be checked. Its initial output remains available.
-The record retains the original and retry output and exit codes. A successful
-scan, including a successful retry, runs stale-asks, requests-needing-owner,
-pr-followups, and close-finished. If the scan times out and cannot be recovered,
-the output shows an `--resume-scan` command for running those four commands against a
-complete saved scan. Inspect every nonzero or
+The record retains the original and retry output, timing, and exit codes.
+If the scan times out and cannot be recovered, the output shows an
+`--resume-scan` command that runs the followups against a complete saved scan.
+Inspect every nonzero or
 skipped exit status before using the results.
 If Claude Code moves the command to the background, wait for its final
 `results:` line before consuming the read.
+
+After publishing that line, the reader starts `close-finished` in a separate
+process using the same scan. The `close-finished` record in `results.json` links
+to `cleanup-result.json` for the final exit code and timing. See
+`cleanup-summary.log` for the summary and
+`close-finished.stdout` for individual outcomes and the deferred count. The
+cleanup process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
+and the available cleanup outcomes.
+`hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
+`--dir` it uses that run and exits 3 for a pending result or lock contention.
+An overlapping run leaves the previous completed cleanup available. Group the
+remaining requests into one ask for Miura-san and include the recommended
+choice first. See `cleanup.md` for the checks performed before closing tabs or
+removing worktrees.
 
 For an individual read, `inbox_read.py open-asks --out FILE`,
 `handoff.py lead-state --out FILE`, and `hourly_state.py stale-asks --from

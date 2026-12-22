@@ -15,9 +15,25 @@ worktree's Mac with `--archive-scratch` at removal time so work records such as
 or deleted unarchived. Pending asks, holds, handoffs, local changes, unpublished
 commits, containers, nested worktrees, and held files keep the worktree. It checks live tabs
 before closing any of them and rechecks the worktree before
-`orca worktree rm`. A Run lookup failure keeps the tab and reports Orca's
-error. The lookup happens at close time, including when the saved scan
-recorded an error.
+`orca worktree rm`. It follows every page of `run-list --full` on the tab's
+Orca environment. A coordinator handle or an incomplete lookup keeps the tab.
+Before closing, Orca resolves the target's current Run through its pane, which
+also protects coordinators whose terminal handle changed. Inside a structured
+Orca session, cleanup compares the Run list with the live terminal inventory.
+An unmatched coordinator keeps the tabs in that environment. Open board
+follow-ups, holds, and asks keep their worktrees out of cleanup. Cleanup
+rechecks holds after inspecting the Run. The target Mac asks the initiating
+process to recheck the board before archiving records or removing a worktree.
+
+`--close-finished` has a 600-second budget (`--cleanup-budget` overrides it).
+On expiration it reports the uninspected worktrees and any interrupted check.
+The next pass prioritizes the uninspected worktrees, then rechecks the
+interrupted worktree. For a worktree kept by an uncommitted-change blocker, it saves
+the reason, HEAD, Git status (including untracked paths), and PR state beside
+`--state-file`. If these match on the next pass, the prior blocker is reused for
+up to six hours. Lookup failures and timeouts are checked again. The target
+Mac checks the deadline before closing a tab, archiving work records, or
+removing a worktree. Cleanup checks the live worktree and terminals on retry.
 
 Inspect the result for one worktree with
 `scripts/scan_sessions.py --only REPO/NAME --cleanup-pr --cleanup-preview`.

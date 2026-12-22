@@ -68,6 +68,12 @@ class TabHost(Protocol):
 class OrcaTabs:
     def __init__(self, orca: str) -> None:
         self.orca = orca
+        self.preview_coordinators: dict[str | None, set[str] | str] = {}
+
+    def preview_coordinator_blocker(self, environment: str | None, handle: str) -> str | None:
+        if environment not in self.preview_coordinators:
+            self.preview_coordinators[environment] = scan_sessions.run_coordinators(self.orca, environment)
+        return scan_sessions.coordinator_blocker_from(self.preview_coordinators[environment], handle)
 
     def run(self, environment: str | None, *args: str) -> dict:
         where = ["--environment", environment] if environment else []
@@ -338,8 +344,8 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
         agents = [tab.get("agent") for source in ("terminals", "done_cards") for tab in row.get(source) or []
                   if tab.get("handle") == handle and tab.get("agent")]
         shell = not agents and any(tab.get("handle") == handle for tab in row.get("terminals") or [])
-        if isinstance(host, OrcaTabs) and (shell or unattended):
-            if blocker := scan_sessions.coordinator_close_blocker(host.orca, environment, handle):
+        if isinstance(host, OrcaTabs):
+            if blocker := host.preview_coordinator_blocker(environment, handle):
                 return False, f"{handle}: KEPT -> {blocker}"
         if isinstance(host, OrcaTabs) and (agents or shell) and not disconnected:
             key = environment, handle
@@ -364,7 +370,14 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
                 return False, f"{handle}: KEPT -> 未送信の入力"
             if agent and (agent == "codex" or unattended) and empty is None:
                 return False, f"{handle}: KEPT -> 入力欄を確認できない"
-        if (row.get("environment"), handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
+        if isinstance(host, OrcaTabs) and not preview:
+            if blocker := scan_sessions.coordinator_close_blocker(host.orca, environment, handle):
+                return False, f"{handle}: KEPT -> {blocker}"
+            try:
+                scan_sessions.check_board_cleanup(row, state_file.expanduser())
+            except (OSError, ValueError, sqlite3.Error) as error:
+                return False, f"{handle}: KEPT -> {error}"
+        if (environment, handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
             return False, f"{handle}: KEPT -> 保留中のタブ"
         if preview:
             return True, f"{handle}: READY"
