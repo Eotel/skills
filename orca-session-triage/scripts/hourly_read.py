@@ -272,6 +272,16 @@ def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | No
             github = item.get("github") or {}
             stamp = github.get("merged_at") or github.get("closed_at") or github.get("approved_at") or github.get("commented_at")
             yield item.get("url") or item["task"], name, github.get("state") or "-", stamp, item["task"]
+    elif name == "cleanup-ask":
+        for section, items in data.items():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                key = str(item.get("identity") or item.get("path") or item.get("name") or "-")
+                stamp = str(item.get("decided_at") or "")
+                detail = str(item.get("answer") or item.get("reason") or item.get("keys") or "")
+                text = " | ".join(part for part in (str(item.get("name") or ""), str(item.get("path") or ""), detail) if part)
+                yield key, section, section, stamp, text or "-"
     else:
         sections = {"stale-asks": data} if name == "stale-asks" else data
         for section, rows in sections.items():
@@ -756,73 +766,139 @@ TRANSIENT_KEPT_REASONS = (
     "実行中のタブがある",
     "作業中・待機中・未解決の入力がある",
 )
+RETAIN_CONDITION = re.compile(
+    r"まで|次第|たら|れば|なら|完了後|配備後|確認後|反映後|終了後|待ち|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}"
+)
+REMOVAL_ASK_TEXT = re.compile(r"作業場.{0,20}(?:消|削除|片付|閉じ)|(?:消してよい|削除してよい|片付け|閉じてもよい)")
 
 
-def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str]) -> dict[str, list[dict[str, str]]]:
+def _row_display_label(row: dict) -> str:
+    base = Path(str(row.get("path") or "")).name
+    repo = str(row.get("repo") or "")
+    qualified = f"{repo}/{base}" if repo else base
+    return f"{row['environment']}::{qualified}" if row.get("environment") else qualified
+
+
+def _is_removal_presented_key(key: str, presented_map: dict[str, dict]) -> bool:
+    if key.startswith("remove:"):
+        return True
+    entry = presented_map.get(key)
+    if isinstance(entry, dict):
+        return bool(REMOVAL_ASK_TEXT.search(str(entry.get("text") or "")))
+    return False
+
+
+def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
+                      state_file: Path | None = None) -> dict[str, list[dict[str, str]]]:
     """Collect indefinite retain decisions, unanswered removal asks, and kept worktrees for one batched ask."""
+    presented_map: dict[str, dict] = {}
+    if state_file is not None:
+        raw_state = scan_sessions.read_document(state_file)
+        if raw_state:
+            try:
+                loaded = json.loads(raw_state)
+                if isinstance(loaded, dict) and isinstance(loaded.get("presented"), dict):
+                    presented_map = loaded["presented"]
+            except ValueError:
+                pass
     indefinite_retain: list[dict[str, str]] = []
     unanswered_removal: list[dict[str, str]] = []
     kept_worktrees: list[dict[str, str]] = []
     seen_retain: set[str] = set()
     seen_unanswered: set[str] = set()
-    by_name: dict[str, dict] = {}
+    by_identity: dict[str, dict] = {}
+    by_name: dict[str, list[dict]] = {}
     for row in rows:
-        name = scan_sessions.row_name(row)
-        by_name[name] = row
+        identity = scan_sessions.row_identity(row)
+        by_identity[identity] = row
+        by_name.setdefault(scan_sessions.row_name(row), []).append(row)
+        by_name.setdefault(_row_display_label(row), []).append(row)
         if row.get("main") or row.get("automation_blocker"):
             continue
         blockers = row.get("cleanup_blockers") or []
         if "指揮の作業場" in blockers:
             continue
         shown = (row.get("verdict") or {}).get("class") or row.get("class")
+        label = _row_display_label(row)
+        path = str(row.get("path") or "")
         decision = row.get("removal_decision")
         if decision and not decision.get("allows_removal") and not decision.get("after"):
-            seen_retain.add(name)
-            indefinite_retain.append({
-                "name": name,
-                "path": str(row.get("path") or ""),
-                "decided_at": str(decision.get("decided_at") or ""),
-                "answer": truncate_text(str(decision.get("answer") or ""), 160),
-            })
+            answer = str(decision.get("answer") or "")
+            if not RETAIN_CONDITION.search(answer):
+                seen_retain.add(identity)
+                indefinite_retain.append({
+                    "identity": identity,
+                    "name": label,
+                    "path": path,
+                    "decision_key": str(decision.get("decision") or f"remove:{identity}"),
+                    "decided_at": str(decision.get("decided_at") or ""),
+                    "answer": truncate_text(answer, 160),
+                })
         presented = [b.removeprefix("提示済み・未回答 ") for b in blockers if b.startswith("提示済み・未回答 ")]
-        if presented and shown not in ("working", "in_progress"):
-            seen_unanswered.add(name)
+        removal_keys = [key for key in presented if _is_removal_presented_key(key, presented_map)]
+        if removal_keys and shown not in ("working", "in_progress"):
+            seen_unanswered.add(identity)
             unanswered_removal.append({
-                "name": name,
-                "path": str(row.get("path") or ""),
-                "keys": ", ".join(presented),
+                "identity": identity,
+                "name": label,
+                "path": path,
+                "decision_key": f"remove:{identity}",
+                "keys": ", ".join(removal_keys),
                 "pr": str((row.get("pr") or {}).get("state") or "-"),
             })
     seen_kept: set[str] = set()
+    used_for_name: dict[str, int] = {}
     for line in close_finished_lines:
         if ": WORKTREE KEPT -> " not in line:
             continue
-        name, _, reason = line.partition(": WORKTREE KEPT -> ")
-        if name in seen_retain or name in seen_unanswered or name in seen_kept:
-            continue
+        token, _, reason = line.partition(": WORKTREE KEPT -> ")
         if any(reason.startswith(prefix) for prefix in TRANSIENT_KEPT_REASONS):
             continue
-        row = by_name.get(name) or {}
-        if row.get("main") or row.get("automation_blocker"):
-            continue
-        seen_kept.add(name)
-        kept_worktrees.append({
-            "name": name,
-            "path": str(row.get("path") or ""),
-            "reason": truncate_text(reason, 200),
-        })
+        row = by_identity.get(token)
+        if row is None:
+            candidates = by_name.get(token) or []
+            if len(candidates) == 1:
+                row = candidates[0]
+            elif len(candidates) > 1:
+                index = used_for_name.get(token, 0)
+                if index < len(candidates):
+                    row = candidates[index]
+                    used_for_name[token] = index + 1
+        if row is not None:
+            identity = scan_sessions.row_identity(row)
+            if row.get("main") or row.get("automation_blocker"):
+                continue
+            if identity in seen_retain or identity in seen_unanswered or identity in seen_kept:
+                continue
+            seen_kept.add(identity)
+            kept_worktrees.append({
+                "identity": identity,
+                "name": _row_display_label(row),
+                "path": str(row.get("path") or ""),
+                "decision_key": f"remove:{identity}",
+                "reason": truncate_text(reason, 200),
+            })
+        else:
+            fallback_id = f"{token}#{len(kept_worktrees)}"
+            kept_worktrees.append({
+                "identity": fallback_id,
+                "name": token,
+                "path": "",
+                "decision_key": f"remove:{token}",
+                "reason": truncate_text(reason, 200),
+            })
     for row in rows:
         if row.get("main") or row.get("automation_blocker"):
             continue
-        name = scan_sessions.row_name(row)
-        if name in seen_retain or name in seen_unanswered or name in seen_kept:
+        identity = scan_sessions.row_identity(row)
+        if identity in seen_retain or identity in seen_unanswered or identity in seen_kept:
             continue
         blockers = row.get("cleanup_blockers") or []
         if "指揮の作業場" in blockers:
             continue
         if row.get("agents") or any(term.get("agent") for term in row.get("terminals") or []):
             continue
-        if not ((row.get("inbox") or {}).get("done") or "完了" in (row.get("comment") or "")):
+        if not (scan_sessions.done_report_matches_row(row) or scan_sessions.completed_comment(row.get("comment"))):
             continue
         git = row.get("git") or {}
         dirty, unpushed = git.get("dirty"), git.get("unpushed")
@@ -832,10 +908,12 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str]) -> dict
                 parts.append(f"未 commit {dirty} 件")
             if isinstance(unpushed, int) and unpushed > 0:
                 parts.append(f"未 push {unpushed} 件")
-            seen_kept.add(name)
+            seen_kept.add(identity)
             kept_worktrees.append({
-                "name": name,
+                "identity": identity,
+                "name": _row_display_label(row),
                 "path": str(row.get("path") or ""),
+                "decision_key": f"remove:{identity}",
                 "reason": "・".join(parts),
             })
     return {
@@ -845,9 +923,10 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str]) -> dict
     }
 
 
-def write_cleanup_ask(rows: list[dict], close_finished_lines: list[str], directory: Path) -> tuple[int, str]:
+def write_cleanup_ask(rows: list[dict], close_finished_lines: list[str], directory: Path, *,
+                      state_file: Path | None = None) -> tuple[int, str]:
     """Write cleanup-ask.json and cleanup-ask.md (numbered questions, recommended first) and return (total, summary)."""
-    grouped = cleanup_ask_items(rows, close_finished_lines)
+    grouped = cleanup_ask_items(rows, close_finished_lines, state_file=state_file)
     retain = grouped["indefinite_retain"]
     unanswered = grouped["unanswered_removal"]
     kept = grouped["kept_worktrees"]
@@ -859,24 +938,24 @@ def write_cleanup_ask(rows: list[dict], close_finished_lines: list[str], directo
     if retain:
         q_num += 1
         lines.extend([
-            f"## 問 {q_num}. 期限の無い「残す」の判断がある作業場（{len(retain)} 件）をどう扱いますか？",
-            "- 1. 推奨: 役目を終えた作業場は削除する（引き続き残すものだけ作業場名と期限を指定）",
+            f"## 問 {q_num}. 期限の無い「残す」の判断がある作業場（{len(retain)} 件）について、削除してよい作業場を指定してください",
+            "- 1. 推奨: 役目を終えた作業場だけ番号・名前で削除承認を記録する（残すものは見直し期限を付ける）",
             "- 2. すべて引き続き残す（見直し期限を指定）",
             "",
         ])
-        for item in retain:
-            lines.append(f"- `{item['name']}` ({item['decided_at'][:10]}): {item['answer']}")
+        for index, item in enumerate(retain, 1):
+            lines.append(f"- {index}. `{item['name']}` ({item['path']} / `{item['decision_key']}` / {item['decided_at'][:10]}): {item['answer']}")
         lines.append("")
     if unanswered:
         q_num += 1
         lines.extend([
-            f"## 問 {q_num}. 未回答のまま残っている削除・確認の伺い（{len(unanswered)} 件）をどう扱いますか？",
-            "- 1. 推奨: 未回答の分はまとめて閉じる・削除する（残すものだけ指定）",
+            f"## 問 {q_num}. 未回答のまま残っている削除の伺い（{len(unanswered)} 件）について、作業場ごとの可否を決めてください",
+            "- 1. 推奨: 削除してよい作業場を番号・名前で承認する（残すものは理由または期限を指定）",
             "- 2. 引き続き保留し、個別に確認する",
             "",
         ])
-        for item in unanswered:
-            lines.append(f"- `{item['name']}` (PR: {item['pr']} / {item['keys']})")
+        for index, item in enumerate(unanswered, 1):
+            lines.append(f"- {index}. `{item['name']}` ({item['path']} / `{item['decision_key']}` / PR: {item['pr']} / {item['keys']})")
         lines.append("")
     if kept:
         q_num += 1
@@ -886,8 +965,9 @@ def write_cleanup_ask(rows: list[dict], close_finished_lines: list[str], directo
             "- 2. すべていったん残し、必要なものだけ後で個別に対応する",
             "",
         ])
-        for item in kept:
-            lines.append(f"- `{item['name']}`: {item['reason']}")
+        for index, item in enumerate(kept, 1):
+            path_part = f" ({item['path']})" if item["path"] else ""
+            lines.append(f"- {index}. `{item['name']}`{path_part}: {item['reason']}")
         lines.append("")
     if total == 0:
         lines.append("三浦さんへの確認が必要な残存作業場はありません。")
@@ -928,7 +1008,8 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
     if finished["close-finished"].get("stdout"):
         cf_lines = Path(finished["close-finished"]["stdout"]).read_text(encoding="utf-8").splitlines()
         scan_rows = scan_sessions.saved_rows(str(source))
-        _, ask_summary = write_cleanup_ask(scan_rows, cf_lines, directory)
+        _, ask_summary = write_cleanup_ask(scan_rows, cf_lines, directory,
+                                           state_file=args.state_file.expanduser())
         emit(ask_summary)
     return [finished[task.name] for task in tasks]
 

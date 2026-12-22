@@ -118,18 +118,66 @@ class CompletedPrCleanupTests(unittest.TestCase):
                 "git": {"dirty": 0, "unpushed": 0}, "cleanup_blockers": []}
         by_done = {**base, "inbox": {"done": {"at": "2026-12-20T00:00:00Z", "text": "done"}}}
         by_comment = {**base, "comment": "作業完了"}
+        incomplete_comment = {**base, "comment": "Backlog返信は未完了"}
+        after_complete_comment = {**base, "comment": "削除完了後に確認"}
+        other_mac_done = {**base, "inbox": {"done": {"at": "2026-12-20T00:00:00Z", "host": "other-mac", "text": "done"}}}
+        remote_done = {**base, "environment": "mbp16", "comment": "完了: 作業済み",
+                       "git": {"dirty": None, "unpushed": None}}
         dirty = {**by_done, "git": {"dirty": 1, "unpushed": 0}}
         unpushed = {**by_done, "git": {"dirty": 0, "unpushed": 1}}
         with_ask = {**by_done, "cleanup_blockers": ["開いた ask a1"]}
         with_keep = {**by_comment, "comment": "完了だが残す"}
         with_agent = {**by_done, "terminals": [{"handle": "term_a", "agent": "claude"}]}
-        rows = scan_sessions.mark_completed_without_agent(
-            [by_done, by_comment, dirty, unpushed, with_ask, with_keep, with_agent]
+        rows = scan_sessions.mark_completed_without_agent([
+            by_done, by_comment, incomplete_comment, after_complete_comment, other_mac_done,
+            remote_done, dirty, unpushed, with_ask, with_keep, with_agent,
+        ])
+        self.assertEqual(
+            [row["class"] for row in rows],
+            ["finished", "finished", "stalled", "stalled", "stalled",
+             "finished", "stalled", "stalled", "stalled", "stalled", "stalled"],
         )
-        self.assertEqual([row["class"] for row in rows],
-                         ["finished", "finished", "stalled", "stalled", "stalled", "stalled", "stalled"])
         self.assertTrue(pr_cleanup.removable_finished(rows[0]))
         self.assertTrue(pr_cleanup.removable_finished(rows[1]))
+        self.assertTrue(pr_cleanup.removable_finished(rows[5]))
+
+    def test_backlog_follow_up_hold_blocks_worktree_without_tabs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wt = root / "lane"
+            wt.mkdir()
+            (wt / ".git").write_text("gitdir: /tmp/fake\n")
+            holds = root / "holds.sqlite"
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(holds)) as conn:
+                conn.execute(
+                    "CREATE TABLE holds (id TEXT PRIMARY KEY, handle TEXT, environment TEXT, "
+                    "condition_kind TEXT, condition_value TEXT, release_by TEXT, may_continue TEXT, "
+                    "instruction TEXT, created_at REAL, alert_after REAL, status TEXT, released_at REAL)"
+                )
+                conn.execute(
+                    "INSERT INTO holds VALUES ('h1', 'term_gone', NULL, 'backlog-comment', 'KEY-1', "
+                    "'watch', ?, 'follow-up:backlog:KEY-1:123 reply', 100.0, 200.0, 'active', NULL)",
+                    (f"worktree:{wt}",),
+                )
+                conn.commit()
+            row = {"path": str(wt), "repo": "app", "class": "stalled",
+                   "reasons": [scan_sessions.NO_SESSION_REASON], "agents": [], "terminals": [],
+                   "comment": "完了", "git": {"dirty": 0, "unpushed": 0}, "agent_ownership_observed": True}
+            with patch.object(scan_sessions.inbox_read, "holds_path", return_value=holds):
+                constrained = scan_sessions.with_cleanup_constraints([row], root / "state", root / "decisions")
+                marked = scan_sessions.mark_completed_without_agent(constrained)
+            self.assertEqual(marked[0]["class"], "blocked")
+            self.assertTrue(any("保留中:" in b for b in marked[0]["cleanup_blockers"]))
+
+    def test_live_comment_change_to_incomplete_blocks_preview_and_removal(self) -> None:
+        row = {"path": "/w/app/lane", "repo": "app", "class": "finished", "completed_without_agent": True}
+        with self.assertRaisesRegex(ValueError, "未完了"):
+            pr_cleanup.verify_completion_basis(row, "Backlog返信は未完了", require_basis=True)
+        with self.assertRaisesRegex(ValueError, "再確認できない"):
+            pr_cleanup.verify_completion_basis(row, "作業メモのみ", require_basis=True)
+        pr_cleanup.verify_completion_basis(row, "完了: 対応済み", require_basis=True)
 
     def test_no_pr_finished_worktree_archives_records_and_removes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -167,22 +215,61 @@ class CompletedPrCleanupTests(unittest.TestCase):
                           subprocess.CompletedProcess([], 0, head + "\n", ""),
                       ])):
                     pr_cleanup.remove_locked(row, host, "identity:wt2:local:lane", {"pr": None, "head": head})
+                self.assertNotIn("--archive-scratch", seen_args[-2])
                 self.assertIn("--archive-scratch", seen_args[-1])
                 orca_run.assert_called_once_with(None, "worktree", "rm", "--worktree", "identity:wt2:local:lane")
 
-    def test_check_checkout_keeps_held_files_even_with_records(self) -> None:
-        head = "c" * 40
-        row = {"path": "/w/app/lane", "scanned_at": "2026-12-21T00:00:00Z"}
-        result = {"worktree": "/w/app/lane", "ok": False, "blockers": [], "processes": [],
-                  "review": [".yomiyasu/", ".DS_Store"],
-                  "records": [{"path": ".yomiyasu/", "kind": "notes"}],
-                  "held": [{"path": ".DS_Store", "kind": "unknown"}],
-                  "reasons": ["判断が要るファイル: .DS_Store"],
-                  "checkout": {"head": head, "unpushed": 0}}
-        with patch.object(pr_cleanup.subprocess, "run",
-                          return_value=subprocess.CompletedProcess([], 1, json.dumps(result, indent=2) + "\n", "")):
-            with self.assertRaisesRegex(ValueError, "判断が要るファイル"):
-                pr_cleanup.check_checkout(row, None, set(), None, archive_scratch=False)
+    def test_remove_locked_does_not_archive_or_copy_when_container_or_held_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            main = root / "main"
+            wt = root / "wt"
+            subprocess.run(["git", "init", "-q", "-b", "main", str(main)], check=True)
+            subprocess.run(["git", "-C", str(main), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(main), "config", "user.name", "Test"], check=True)
+            (main / ".gitignore").write_text(".yomiyasu/\n.claude/reviews/\n.claude/settings.local.json\n")
+            subprocess.run(["git", "-C", str(main), "add", ".gitignore"], check=True)
+            subprocess.run(["git", "-C", str(main), "commit", "-q", "-m", "init"], check=True)
+            subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "lane", str(wt)], check=True)
+            head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+            (wt / ".yomiyasu").mkdir()
+            (wt / ".yomiyasu/note.txt").write_text("keep\n")
+            (wt / ".claude/reviews").mkdir(parents=True)
+            (wt / ".claude/reviews/r1.md").write_text("review\n")
+            (wt / ".claude/settings.local.json").write_text("{}\n")
+            row = {"path": str(wt), "scanned_at": "2026-12-21T00:00:00Z"}
+            host = close_tabs.OrcaTabs("fixture-orca")
+            # Case 1: held file prevents copying .claude/reviews to main or moving .yomiyasu
+            result_held = {"worktree": str(wt), "ok": False, "blockers": [], "processes": [], "containers": [],
+                           "review": [".yomiyasu/ (not in main checkout)", ".claude/reviews/ (not in main checkout)",
+                                      ".claude/settings.local.json (not in main checkout)"],
+                           "records": [{"path": ".yomiyasu/", "kind": "notes"},
+                                       {"path": ".claude/reviews/", "kind": "reviews"}],
+                           "held": [{"path": ".claude/settings.local.json", "kind": "setting"}],
+                           "reasons": ["判断が要るファイル: .claude/settings.local.json"],
+                           "checkout": {"head": head, "unpushed": 0}}
+            with patch.object(pr_cleanup.subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], 1, json.dumps(result_held, indent=2) + "\n", "")):
+                with self.assertRaisesRegex(ValueError, "判断が要るファイル"):
+                    pr_cleanup.remove_locked(row, host, "identity:wt", {"pr": None, "head": head})
+            self.assertTrue((wt / ".yomiyasu/note.txt").exists())
+            self.assertFalse((main / ".claude/reviews/r1.md").exists())
+            # Case 2: running container blocks archiving even when only records are present
+            result_container = {"worktree": str(wt), "ok": False, "blockers": [], "processes": [],
+                                "containers": [{"project": "app", "status": "running(1)"}],
+                                "review": [".yomiyasu/ (not in main checkout)"],
+                                "records": [{"path": ".yomiyasu/", "kind": "notes"}],
+                                "held": [], "reasons": ["Compose app running(1)"],
+                                "checkout": {"head": head, "unpushed": 0}}
+            with patch.object(pr_cleanup.subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], 1, json.dumps(result_container, indent=2) + "\n", "")):
+                with self.assertRaisesRegex(ValueError, "Compose"):
+                    pr_cleanup.remove_locked(row, host, "identity:wt", {"pr": None, "head": head})
+            self.assertTrue((wt / ".yomiyasu/note.txt").exists())
+            # Also verify rm_check.archive_movers / holds_only_records directly refuse containers
+            self.assertEqual(rm_check.archive_movers(wt, {**result_container, "uncommitted": []}, (".yomiyasu/",)), [])
+            self.assertFalse(rm_check.holds_only_records({**result_container, "uncommitted": []}, (".yomiyasu/",)))
 
     def test_alert_plist_includes_usr_local_bin_and_paused_hold_timeout_scales(self) -> None:
         with tempfile.TemporaryDirectory() as root:
@@ -196,30 +283,59 @@ class CompletedPrCleanupTests(unittest.TestCase):
         with patch.object(rm_check.os, "getloadavg", return_value=(100.0, 100.0, 100.0)):
             self.assertEqual(rm_check.paused_hold_timeout(), 180.0)
 
-    def test_write_cleanup_ask_groups_remaining_worktrees_with_numbered_recommended_questions(self) -> None:
+    def test_write_cleanup_ask_groups_disambiguates_and_shows_cli_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
+            state_file = out / "hourly-state.json"
+            state_file.write_text(json.dumps({
+                "version": 1, "left": {}, "questions": {}, "handoffs": {},
+                "presented": {
+                    "remove:local::/w/app/unanswered": {"text": "作業場 unanswered を削除してよいか"},
+                    "user:db-lane::waiting-db": {"text": "DB の列型をどうするか"},
+                },
+            }), encoding="utf-8")
             rows = [
                 {"path": "/w/app/retained", "repo": "app", "class": "finished",
-                 "removal_decision": {"allows_removal": False, "decided_at": "2026-11-17T00:00:00Z", "answer": "残す"}},
+                 "removal_decision": {"decision": "remove:/w/app/retained", "allows_removal": False,
+                                      "decided_at": "2026-11-17T00:00:00Z", "answer": "残す"}},
+                {"path": "/w/app/conditional", "repo": "app", "class": "finished",
+                 "removal_decision": {"decision": "remove:/w/app/conditional", "allows_removal": False,
+                                      "decided_at": "2026-12-01T00:00:00Z", "answer": "結果が出るまで残す"}},
                 {"path": "/w/app/unanswered", "repo": "app", "class": "waiting", "pr": {"state": "MERGED"},
-                 "cleanup_blockers": ["提示済み・未回答 user:unanswered::waiting-1216"]},
-                {"path": "/w/app/nested", "repo": "app", "class": "finished"},
+                 "cleanup_blockers": ["提示済み・未回答 remove:local::/w/app/unanswered"]},
+                {"path": "/w/app/db-lane", "repo": "app", "class": "waiting",
+                 "cleanup_blockers": ["提示済み・未回答 user:db-lane::waiting-db"]},
+                {"path": "/w/repo1/lane", "repo": "repo1", "class": "finished"},
+                {"path": "/w/repo2/lane", "repo": "repo2", "class": "finished"},
                 {"path": "/w/app/dirty-done", "repo": "app", "class": "stalled", "agents": [], "terminals": [],
                  "inbox": {"done": {"at": "2026-12-20T00:00:00Z"}}, "git": {"dirty": 2, "unpushed": 0}},
                 {"path": "/w/app/auto", "repo": "app", "class": "finished", "automation_blocker": "自動実行"},
             ]
             cf_lines = [
-                "nested: WORKTREE KEPT -> worktrees of other repositories remain inside: local-deps/lib",
+                "/w/repo1/lane: WORKTREE KEPT -> worktrees of other repositories remain inside: local-deps/a",
+                "/w/repo2/lane: WORKTREE KEPT -> 判断が要るファイル: .env",
                 "auto: WORKTREE KEPT -> 自動実行",
             ]
-            total, summary = hourly_read.write_cleanup_ask(rows, cf_lines, out)
-            self.assertEqual(total, 4)
-            self.assertIn("期限なし残す 1・未回答の削除伺い 1・条件外の残存 2", summary)
+            total, summary = hourly_read.write_cleanup_ask(rows, cf_lines, out, state_file=state_file)
+            self.assertEqual(total, 5)
+            self.assertIn("期限なし残す 1・未回答の削除伺い 1・条件外の残存 3", summary)
+            data = json.loads((out / "cleanup-ask.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["path"] for item in data["indefinite_retain"]], ["/w/app/retained"])
+            self.assertEqual([item["path"] for item in data["unanswered_removal"]], ["/w/app/unanswered"])
+            kept_by_path = {item["path"]: item["reason"] for item in data["kept_worktrees"]}
+            self.assertIn("local-deps/a", kept_by_path["/w/repo1/lane"])
+            self.assertIn(".env", kept_by_path["/w/repo2/lane"])
+            self.assertIn("未 commit 2 件", kept_by_path["/w/app/dirty-done"])
             text = (out / "cleanup-ask.md").read_text(encoding="utf-8")
             self.assertIn("## 問 1.", text)
             self.assertIn("## 問 2.", text)
             self.assertIn("## 問 3.", text)
             self.assertIn("- 1. 推奨:", text)
-            self.assertIn("dirty-done", text)
+            self.assertNotIn("db-lane", text)
             self.assertNotIn("auto", text)
+            with redirect_stdout(io.StringIO()) as show_out:
+                code = hourly_read.main(["show", "cleanup-ask", "--dir", str(out)])
+            self.assertEqual(code, 0)
+            self.assertIn("/w/repo1/lane", show_out.getvalue())
+            self.assertIn("/w/repo2/lane", show_out.getvalue())
+            self.assertIn("app/retained", show_out.getvalue())

@@ -27,6 +27,7 @@ from worktree_notes import keep_note
 IDLE = timedelta(minutes=5)
 REMOTE_PYTHON = ("uv", "run", "--offline", "--no-project", "--no-config", "--python", ">=3.12", "python")
 Owner = Callable[[dict], None]
+_NEEDS_ARCHIVE: dict[tuple[str, str], bool] = {}
 
 
 def completed_pr(row: dict) -> bool:
@@ -219,26 +220,39 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
         raise ValueError("作業場の HEAD を確認できない")
     if checkout.get("unpushed") != 0 and (not pr_head or head != pr_head):
         raise ValueError("未 push のコミットを確認できないか、未 push のコミットがある")
+    if not archive_scratch:
+        _NEEDS_ARCHIVE[(row["path"], head)] = only_records
+    else:
+        _NEEDS_ARCHIVE.pop((row["path"], head), None)
     return head
 
 
-def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs) -> bool:
+def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *, label: str | None = None) -> bool:
     """Check the worktree and return whether its done report can be acknowledged."""
+    display = label or scan_sessions.row_name(row)
     try:
         if args.cleanup_preview:
-            return cleanup_locked(row, args, host)
+            return cleanup_locked(row, args, host, label=display)
         if reason := pending(row, getattr(args, "done_handle", None)):
-            print(f"{scan_sessions.row_name(row)}: WORKTREE KEPT -> {reason}", flush=True)
+            print(f"{display}: WORKTREE KEPT -> {reason}", flush=True)
             return True
         with delivery_lock(row, host.orca) as owner:
-            return cleanup_locked(row, args, host, owner)
+            return cleanup_locked(row, args, host, owner, label=display)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f"{scan_sessions.row_name(row)}: WORKTREE KEPT -> {error}", flush=True)
+        print(f"{display}: WORKTREE KEPT -> {error}", flush=True)
         return False
 
 
-def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, owner: Owner | None = None) -> bool:
-    name = scan_sessions.row_name(row)
+def verify_completion_basis(row: dict, live_comment: str | None, *, require_basis: bool) -> None:
+    if scan_sessions.NOT_COMPLETED_COMMENT.search(live_comment or ""):
+        raise ValueError("Orca のコメントが未完了を示している")
+    if require_basis and not (scan_sessions.completed_comment(live_comment) or scan_sessions.done_report_matches_row(row)):
+        raise ValueError("作業場の完了報告または完了コメントを再確認できない")
+
+
+def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, owner: Owner | None = None, *,
+                   label: str | None = None) -> bool:
+    name = label or scan_sessions.row_name(row)
     environment, path = row.get("environment"), row["path"]
     inbox, projects = Path(args.inbox).expanduser(), Path(args.claude_projects).expanduser()
     caller = close_tabs.Caller.from_environment()
@@ -317,6 +331,9 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         live = host.terminals(environment, path)
         handles = {handle for tab in live if isinstance(handle := tab.get("handle"), str) and handle}
         fresh = check_pending()
+        require_basis = no_pr_finished and bool(row.get("completed_without_agent"))
+        if no_pr_finished:
+            verify_completion_basis(fresh, live_workspace.get("comment"), require_basis=require_basis)
         cards = {card.get("handle") for card in fresh.get("done_cards") or []}
         candidates = set(scan_sessions.close_candidates(fresh)) | cards
         if len(handles) != len(live) or handles - candidates or (done_handle and done_handle not in handles):
@@ -355,14 +372,22 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
             return True
         check_pending()
         check_closed_pr()
-        current_head = workspace().get("head")
+        current_workspace = workspace()
+        current_head = current_workspace.get("head")
+        if no_pr_finished:
+            verify_completion_basis(fresh, current_workspace.get("comment"), require_basis=require_basis)
         if (head is not None and current_head != head) or host.terminals(environment, path):
             raise ValueError("HEAD が変わったか端末が残っている")
         assert owner is not None
         if receipt:
             scan_sessions.write_json_atomically(receipt, {"path": path, "environment": environment})
         try:
-            owner({"action": "remove", "pr": pr, "head": current_head, "expected_repo": expected_repo})
+            payload: dict[str, object] = {"action": "remove", "pr": pr, "head": current_head,
+                                          "expected_repo": expected_repo}
+            if no_pr_finished:
+                payload["require_completion_basis"] = require_basis
+                payload["has_done_report"] = scan_sessions.done_report_matches_row(fresh)
+            owner(payload)
         except ValueError as error:
             if receipt:
                 receipt.unlink(missing_ok=True)
@@ -374,11 +399,11 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         detail = getattr(error, "stderr", None) or str(error)
         print(f"{name}: WORKTREE KEPT -> {' '.join(str(detail).split())[:600]}", flush=True)
         return isinstance(error, (ValueError, KeyError, TypeError)) and not isinstance(error, json.JSONDecodeError)
-    return confirm_removal(row, host.orca)
+    return confirm_removal(row, host.orca, label=name)
 
 
-def confirm_removal(row: dict, orca: str) -> bool:
-    name = scan_sessions.row_name(row)
+def confirm_removal(row: dict, orca: str, *, label: str | None = None) -> bool:
+    name = label or scan_sessions.row_name(row)
     try:
         where = () if row.get("environment") else ("--orca", orca)
         result = run_check(row, "--confirm-gone", *where)
@@ -393,7 +418,11 @@ def confirm_removal(row: dict, orca: str) -> bool:
 
 def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation: dict) -> None:
     path = row["path"]
-    checked = check_checkout(row, operation.get("pr"), set(), operation.get("expected_repo"), archive_scratch=True)
+    pr = operation.get("pr")
+    expected_repo = operation.get("expected_repo")
+    checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=False)
+    if _NEEDS_ARCHIVE.pop((path, checked), False):
+        checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=True)
     if checked != operation["head"] or host.terminals(None, path):
         raise ValueError("HEAD が変わったか端末が残っている")
     status = rm_check.git(path, "status", "--porcelain", "-z")
@@ -457,6 +486,14 @@ def serve() -> None:
                         raise ValueError("端末が走査時と一致しない")
                     host.close(None, operation["handle"])
                 elif action == "remove":
+                    if "require_completion_basis" in operation:
+                        live_comment = current.get("comment")
+                        if scan_sessions.NOT_COMPLETED_COMMENT.search(live_comment or ""):
+                            raise ValueError("Orca のコメントが未完了を示している")
+                        if (operation.get("require_completion_basis")
+                                and not (scan_sessions.completed_comment(live_comment)
+                                         or operation.get("has_done_report"))):
+                            raise ValueError("作業場の完了報告または完了コメントを再確認できない")
                     if handles or current.get("head") != operation["head"]:
                         raise ValueError("HEAD が変わったか端末が残っている")
                     remove_locked(row, host, selector, operation)

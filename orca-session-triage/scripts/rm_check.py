@@ -2208,7 +2208,7 @@ def archive_movers(worktree: Path, result: dict, movable: tuple[str, ...], *,
     paths = [*result["uncommitted"], *(entry.rpartition(" (")[0] for entry in result["review"])]
     others = [blocker for blocker in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", blocker)
               and not (besides_nested and blocker.startswith(NESTED_READY))]
-    if others or not (paths or explicit):
+    if others or result.get("containers") or not (paths or explicit):
         return []
     # Only what is on disk moves: a deleted tracked file named here keeps the worktree as a change.
     present = [named for named in movable if (worktree / named).exists() or (worktree / named).is_symlink()]
@@ -2237,7 +2237,8 @@ def holds_only_records(result: dict, movable: tuple[str, ...]) -> bool:
     keep the worktree, so copying its records to main is a step toward removing it."""
     others = [blocker for blocker in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", blocker)
               and not blocker.startswith(NESTED_READY)]
-    return not others and all(any(within(rel, named) for named in movable) for rel in result["uncommitted"])
+    return (not others and not result.get("containers")
+            and all(any(within(rel, named) for named in movable) for rel in result["uncommitted"]))
 
 
 def archive_obstacles(worktree: Path, result: dict, movable: tuple[str, ...]) -> list[str]:
