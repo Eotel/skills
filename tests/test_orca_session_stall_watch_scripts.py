@@ -18,7 +18,7 @@ import time
 from types import ModuleType
 from typing import Any
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 NO_BOARD_COMPONENT = tempfile.TemporaryDirectory(prefix="triage-tests-bin-")
 os.environ["ORCA_BRIEFS_BIN"] = NO_BOARD_COMPONENT.name
@@ -805,6 +805,54 @@ class RunTests(unittest.TestCase):
         signal, = json.loads((self.dir / "work-checks.json").read_text())
         self.assertEqual(signal["work"], stall.work_name(rows[0]))
         self.assertEqual(signal["signal"], "wait_resolved")
+
+    def backlog_candidate(self) -> None:
+        waiting = row("waiting", claude=claude("2026-11-16T07:39:00+09:00"))
+        self.scan.write_text(json.dumps([*json.loads(self.scan.read_text()), waiting]))
+        (self.dir / "verdicts.json").write_text(json.dumps({
+            stall.scan.row_identity(waiting): {"class": "blocked", "read": stall.scan.read_key(waiting)},
+        }))
+        topic = self.dir / "topic"
+        topic.write_text("#!/bin/sh\nprintf '%s\\n' '  TEST-1080（backlog-post）'\n")
+        topic.chmod(0o755)
+        (self.dir / "backlog-watch").touch()
+
+    def test_backlog_timeout_preserves_core_signals(self) -> None:
+        self.backlog_candidate()
+        run_command = Mock(wraps=subprocess.run)
+        judged = []
+        timeouts = []
+
+        def run_with_backlog_timeout(command: list[str], *, timeout: float,
+                                     **kwargs: object) -> subprocess.CompletedProcess[str]:
+            tool = Path(command[0]).name
+            if tool in ("topic", "backlog-watch"):
+                timeouts.append(timeout)
+            if tool == "backlog-watch":
+                judged.append(judge.call_count)
+                raise subprocess.TimeoutExpired(command, timeout)
+            return run_command(command, timeout=timeout, **kwargs)
+
+        with patch.object(stall, "judge", wraps=stall.judge) as judge, \
+                patch.object(stall, "monotonic", side_effect=[0, 80, 80, 80, 85]), \
+                patch.object(stall.subprocess, "run", side_effect=run_with_backlog_timeout):
+            self.assertEqual(self.run_watch(NOW), 0)
+
+        self.assertEqual(judged, [2])
+        self.assertEqual(timeouts, [10, 5])
+        checks = json.loads((self.dir / "work-checks.json").read_text())
+        self.assertIn("answer_undelivered", {item["signal"] for item in checks})
+        self.assertNotIn("wait_resolved", {item["signal"] for item in checks})
+
+    def test_backlog_is_skipped_when_core_checks_used_its_budget(self) -> None:
+        self.backlog_candidate()
+        with patch.object(stall, "monotonic", side_effect=[0, 91, 91]), \
+                patch.object(stall.subprocess, "run", wraps=subprocess.run) as run_command:
+            self.assertEqual(self.run_watch(NOW), 0)
+
+        self.assertEqual([Path(call.args[0][0]).name for call in run_command.call_args_list], ["triage-notify"])
+        checks = json.loads((self.dir / "work-checks.json").read_text())
+        self.assertIn("answer_undelivered", {item["signal"] for item in checks})
 
     def test_tool_notifications_do_not_count_as_lane_reports(self) -> None:
         briefs = self.dir / ".cache" / "orca-briefs"
