@@ -63,7 +63,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -74,7 +74,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import time
+from time import monotonic
 from typing import Literal, Protocol
 from urllib.parse import urlparse
 
@@ -120,6 +120,8 @@ GRACE = timedelta(minutes=15)
 PROMISE_HORIZON = timedelta(days=60)
 CODEX_SINCE = timedelta(days=2)
 PROBE_TIMEOUT = 15
+BACKLOG_TIMEOUT = 45
+BACKLOG_FINISH_BY = 90
 DELIVERED = ("send", "send --decision")
 WITHDRAWN = "triage-notify --withdraws"
 STOP_KINDS = ("connection", "context_limit", "other", "login", "interrupted")
@@ -218,7 +220,6 @@ class Records:
     reached_environments: frozenset[str] = frozenset()
     environment_by_alias: Mapping[str, str] = field(default_factory=dict)
     lead_path: str | None = None
-    backlog_replies: Mapping[str, tuple[BacklogReply, ...]] = field(default_factory=dict)
 
 
 class Probe(Protocol):
@@ -562,24 +563,30 @@ def forge_named(text: str, origin: str | None) -> bool:
     return any(word in lowered for word in FORGE_WORDS) or host in lowered or (len(labels) > 1 and labels[-2] in lowered)
 
 
+def backlog_reply_signals(row: Mapping, act: Activity, records: Records, now: datetime,
+                          comments: Iterable[BacklogReply]) -> list[Signal]:
+    if act.at is None:
+        return []
+    sent = [at for handle in handles(row) for at in records.sends_by_handle.get(handle, ())]
+    last_activity = max([act.at, *sent])
+    replies = []
+    for reply in comments:
+        if not last_activity < reply.at <= now:
+            continue
+        command = [str(BIN / "send"), row["path"], f"{reply.key} に社外からコメントがありました。{reply.url} を確認してください。"]
+        if row.get("environment"):
+            command.extend(["--environment", row["environment"]])
+        replies.append(base_signal(row, act, records, "wait_resolved", reply.url,
+                                   f"{reply.key} の社外コメント {iso(reply.at)} {reply.url}\n"
+                                   f"     {shlex.join(command)}", Wait("external", reply.key)))
+    return replies
+
+
 def wait_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: Records, now: datetime,
                  probe: Probe) -> list[Signal]:
-    replies = []
-    if (verdict or {}).get("class") in ("blocked", "waiting") and act.at is not None:
-        sent = [at for handle in handles(row) for at in records.sends_by_handle.get(handle, ())]
-        last_activity = max([act.at, *sent])
-        for reply in records.backlog_replies.get(scan.row_identity(row), ()):
-            if not last_activity < reply.at <= now:
-                continue
-            command = [str(BIN / "send"), row["path"], f"{reply.key} に社外からコメントがありました。{reply.url} を確認してください。"]
-            if row.get("environment"):
-                command.extend(["--environment", row["environment"]])
-            replies.append(base_signal(row, act, records, "wait_resolved", reply.url,
-                                       f"{reply.key} の社外コメント {iso(reply.at)} {reply.url}\n"
-                                       f"     {shlex.join(command)}", Wait("external", reply.key)))
     waits_on = (verdict or {}).get("waits_on") or ""
     if not waits_on:
-        return replies
+        return []
     found: list[tuple[WaitKind, str, str]] = []
     if dates := [at for at in wait_dates(waits_on, act.at or now) if came_while_quiet(at, act, now)]:
         found.append(("time", short(max(dates))[:5], "待ち先の日付が来た"))
@@ -588,9 +595,9 @@ def wait_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: 
             found.append(("external", env, f"待ち先の Mac（{env}）に今は届く"))
     if not row.get("environment") and forge_named(waits_on, probe.origin(row["path"])) and probe.forge_reachable(row["path"]):
         found.append(("external", "origin", "待ち先の forge に今は git ls-remote が届く"))
-    return [*replies, *(base_signal(row, act, records, "wait_resolved", f"{kind}:{target}:{waits_on[:40]}",
-                                   f"判定の待ち先「{waits_on[:100]}」: {why}", Wait(kind, target))
-                        for kind, target, why in found)]
+    return [base_signal(row, act, records, "wait_resolved", f"{kind}:{target}:{waits_on[:40]}",
+                        f"判定の待ち先「{waits_on[:100]}」: {why}", Wait(kind, target))
+            for kind, target, why in found]
 
 
 def recoveries(row: Mapping, records: Records, now: datetime) -> list[datetime]:
@@ -1152,40 +1159,55 @@ def load_checks() -> list[dict]:
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
 
-def backlog_topics(path: str) -> set[str]:
+def backlog_topics(path: str, deadline: float) -> set[str]:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return set()
     try:
         output = subprocess.run([str(BIN / "topic"), "find", path], capture_output=True, text=True,
-                                check=True, timeout=PROBE_TIMEOUT).stdout
+                                check=True, timeout=min(PROBE_TIMEOUT, remaining)).stdout
     except (OSError, subprocess.SubprocessError):
         print(f"stall_watch: {path} の topic を確認できません", file=sys.stderr)
         return set()
     return set(re.findall(r"(?m)^  ([A-Z][A-Z0-9_]*-\d+)（", output))
 
 
-def backlog_replies(rows: Sequence[Mapping], verdicts: Mapping[str, dict], records: Records) -> dict[str, tuple[BacklogReply, ...]]:
-    candidates = [(row, at) for row in rows if row["path"] != records.lead_path
+def backlog_signals(rows: Sequence[Mapping], verdicts: Mapping[str, dict], records: Records, now: datetime,
+                    deadline: float) -> list[Signal]:
+    if deadline <= monotonic():
+        print("stall_watch: 実行時間の制限により Backlog の確認を省略しました", file=sys.stderr)
+        return []
+    candidates = [(row, act, at) for row in rows if row["path"] != records.lead_path
                   and (verdict_of(row, verdicts) or {}).get("class") in ("blocked", "waiting")
-                  and (at := activity(row, records, live=True).at)]
+                  and (at := (act := activity(row, records, live=True)).at)]
     if not candidates or not (BIN / "topic").is_file() or not (BIN / "backlog-watch").is_file():
-        return {}
+        return []
     with ThreadPoolExecutor(max_workers=6) as pool:
-        matches = list(pool.map(backlog_topics, (row["path"] for row, _ in candidates)))
-    linked = [(row, at, keys) for (row, at), keys in zip(candidates, matches) if keys]
+        matches = list(pool.map(lambda path: backlog_topics(path, deadline), (row["path"] for row, _, _ in candidates)))
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        print("stall_watch: Backlog の topic 確認が時間制限を超えました", file=sys.stderr)
+        return []
+    linked = [(row, act, at, keys) for (row, act, at), keys in zip(candidates, matches) if keys]
     if not linked:
-        return {}
-    keys = sorted(set().union(*(keys for _, _, keys in linked)))
-    since = min(at for _, at, _ in linked)
+        return []
+    keys = sorted(set().union(*(keys for _, _, _, keys in linked)))
+    since = min(at for _, _, at, _ in linked)
     try:
         command = [str(BIN / "backlog-watch"), "--external-comments-since", since.isoformat(), *keys]
-        output = subprocess.run(command, capture_output=True, text=True, check=True, timeout=45).stdout
+        output = subprocess.run(command, capture_output=True, text=True, check=True, timeout=remaining).stdout
         comments = json.loads(output)
         replies = {key: BacklogReply(key, at, item["url"]) for key, item in comments.items()
                    if (at := parse(item["at"])) and isinstance(item.get("url"), str)}
+    except subprocess.TimeoutExpired:
+        print("stall_watch: Backlog の社外コメント照会が時間制限を超えました", file=sys.stderr)
+        return []
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
         print("stall_watch: Backlog の社外コメントを確認できません", file=sys.stderr)
-        return {}
-    return {scan.row_identity(row): tuple(replies[key] for key in sorted(keys) if key in replies)
-            for row, _, keys in linked}
+        return []
+    return [signal for row, act, _, keys in linked
+            for signal in backlog_reply_signals(row, act, records, now,
+                                                (replies[key] for key in sorted(keys) if key in replies))]
 
 
 def key_of(item: Mapping) -> tuple[str, str, str]:
@@ -1237,6 +1259,7 @@ def to_board(records: Sequence[dict]) -> str | None:
 
 
 def run(args: argparse.Namespace) -> int:
+    started = monotonic()
     now = datetime.now().astimezone()
     source = Path(args.scan) if args.scan else newest_scan()
     if source is None or not source.is_file():
@@ -1251,12 +1274,13 @@ def run(args: argparse.Namespace) -> int:
         print(f"stall_watch: 記録を読めません: {exc}", file=sys.stderr)
         return 1
     fresh = refreshed(rows, now)
-    records = replace(records, backlog_replies=backlog_replies(fresh, verdicts, records))
     checks = load_checks()
     cache = {item["watcher_pr"]: "MERGED" for item in checks if item.get("watcher_pr")}
     probe = LiveProbe(cache)
     seen = {key_of(item) for item in checks}
     found = [item for row in fresh for item in judge(row, verdict_of(row, verdicts), records, now, probe)]
+    deadline = min(started + BACKLOG_FINISH_BY, monotonic() + BACKLOG_TIMEOUT)
+    found.extend(backlog_signals(fresh, verdicts, records, now, deadline))
     new = [item for item in found if key_of(asdict(item)) not in seen]
     if args.dry_run:
         print(ask_text(new) if new else "新しい合図はありません", f"(scan: {source})", sep="\n")
