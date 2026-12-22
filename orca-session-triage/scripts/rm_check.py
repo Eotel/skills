@@ -2267,6 +2267,9 @@ def archive_obstacles(worktree: Path, result: dict, movable: tuple[str, ...]) ->
     return sorted(outside)
 
 
+ARCHIVE_RECORD_REASON = "work record to move with --archive-scratch: "
+
+
 def reasons(result: dict) -> list[str]:
     """Every reason the worktree stays, in one list: the blockers, with the uncommitted paths after their count,
     then each work record --archive-scratch moves, then each file held for a decision with why and what to
@@ -2275,7 +2278,7 @@ def reasons(result: dict) -> list[str]:
     listed = ", ".join(uncommitted[:REASON_PATHS]) + (", …" if len(uncommitted) > REASON_PATHS else "")
     return [*("%s: %s" % (blocker, listed) if uncommitted and uncommitted_blocker(blocker)
               else blocker for blocker in result["blockers"]),
-            *("work record to move with --archive-scratch: %s (%s)" % (item["path"], item["kind"])
+            *(f'{ARCHIVE_RECORD_REASON}{item["path"]} ({item["kind"]})'
               for item in result.get("records") or []),
             *(f"判断が要るファイル: {item['path']}（{item['kind']}）— " +
               "。".join(part for part in (item["reason"], item.get("content_summary"), item["decision"]) if part)

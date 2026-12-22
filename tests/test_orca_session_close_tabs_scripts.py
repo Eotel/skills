@@ -153,6 +153,32 @@ class CloseTabsTests(unittest.TestCase):
         frames.assert_not_called()
         closed.assert_called_once_with(None, "term_agent")
 
+    def test_codex_repaint_does_not_keep_an_idle_tab_with_the_same_rendered_output(self) -> None:
+        scan = close_tabs.scan_sessions
+        term = {"handle": "term_agent", "incarnationId": "original", "agentIdentity": "codex",
+                "lastOutputAt": (SCANNED_AT + timedelta(seconds=1)).timestamp() * 1000}
+        frame = {"source": "screen", "latestCursor": "8", "tail": ["• final reply", "› Ask Codex to do anything"]}
+        rows = json.loads(self.scan.read_text())
+        rows[0]["terminals"][0].update(agent="codex", codex_idle_screen_signature=
+                                       scan.codex_idle_screen_signature(term, frame))
+        tabs = close_tabs.OrcaTabs("unused")
+
+        for current, recent_screen, allowed in [
+            (term, frame, True),
+            (term, {**frame, "latestCursor": "9"}, False),
+            (term, {**frame, "tail": ["• new reply", "› Ask Codex to do anything"]}, False),
+            ({**term, "incarnationId": "replacement"}, frame, False),
+        ]:
+            with (self.subTest(current=current, recent_screen=recent_screen),
+                  patch.object(tabs, "agent_changes", return_value=[]),
+                  patch.object(tabs, "terminals", return_value=[current]),
+                  patch.object(tabs, "preview_coordinator_blocker", return_value=None),
+                  patch.object(scan, "read_screens", return_value={(None, "term_agent"): recent_screen})):
+                ok, message = close_tabs.close_one(
+                    rows, "term_agent", tabs, self.projects, self.inbox, close_tabs.Caller(None, None, None),
+                    self.dir / "state.json", unattended=True, preview=True)
+            self.assertEqual(ok, allowed, message)
+
     def test_current_working_agent_stays_even_if_it_started_before_the_scan(self) -> None:
         rows = json.loads(self.scan.read_text())
         rows[0]["terminals"][0]["pane"] = "tab:leaf"

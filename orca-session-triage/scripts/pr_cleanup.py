@@ -273,6 +273,7 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
         reasons = blockers or [
             reason for reason in (result.get("reasons") or [])
             if not (stripped_tab and reason.startswith(rm_check.TAB_PROCESS_BLOCKER))
+            and not (not archive_scratch and reason.startswith(rm_check.ARCHIVE_RECORD_REASON))
         ] or ["確認が必要なファイルまたはコンテナがある"]
         if blockers and all(rm_check.uncommitted_blocker(reason) for reason in blockers):
             raise CheckoutChanges("。".join(reasons))

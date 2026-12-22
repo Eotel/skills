@@ -497,12 +497,14 @@ print(json.dumps(decision), flush=True)
                            "records": [{"path": ".yomiyasu/", "kind": "notes"},
                                        {"path": ".claude/reviews/", "kind": "reviews"}],
                            "held": [{"path": ".claude/settings.local.json", "kind": "setting"}],
-                           "reasons": ["判断が要るファイル: .claude/settings.local.json"],
+                           "reasons": ["work record to move with --archive-scratch: .yomiyasu/ (notes)",
+                                       "判断が要るファイル: .claude/settings.local.json"],
                            "checkout": {"head": head, "unpushed": 0}}
             with patch.object(pr_cleanup.subprocess, "run",
                               return_value=subprocess.CompletedProcess([], 1, json.dumps(result_held, indent=2) + "\n", "")):
-                with self.assertRaisesRegex(ValueError, "判断が要るファイル"):
+                with self.assertRaisesRegex(ValueError, "判断が要るファイル") as caught:
                     pr_cleanup.remove_locked(row, host, "identity:wt", {"pr": None, "head": head})
+                self.assertNotIn("--archive-scratch", str(caught.exception))
             self.assertTrue((wt / ".yomiyasu/note.txt").exists())
             self.assertFalse((main / ".claude/reviews/r1.md").exists())
             # Case 2: running container blocks archiving even when only records are present
