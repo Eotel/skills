@@ -22,7 +22,8 @@ also protects coordinators whose terminal handle changed. Inside a structured
 Orca session, cleanup compares the Run list with the live terminal inventory.
 An unmatched coordinator keeps the tabs in that environment. Open board
 follow-ups, holds, and asks keep their worktrees out of cleanup. Cleanup
-rechecks holds after inspecting the Run.
+rechecks holds after inspecting the Run. The target Mac asks the initiating
+process to recheck the board before archiving records or removing a worktree.
 
 `--close-finished` has a 600-second budget (`--cleanup-budget` overrides it).
 On expiration it reports the uninspected worktrees and any interrupted check.

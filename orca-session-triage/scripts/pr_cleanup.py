@@ -145,7 +145,7 @@ def ssh_command(environment: str, remote_command: str) -> list[str]:
 
 @contextmanager
 def hold_delivery(command: list[str], row: dict, lock_environment: str | None,
-                  orca: str) -> Generator[Owner, None, None]:
+                  orca: str, authorize: Callable[[], None] | None = None) -> Generator[Owner, None, None]:
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         incoming, outgoing = process.stdin, process.stdout
         assert incoming is not None and outgoing is not None
@@ -165,7 +165,18 @@ def hold_delivery(command: list[str], row: dict, lock_environment: str | None,
 
         def request(operation: dict) -> None:
             send(operation)
-            reply = read(330 if operation.get("action") == "remove" else 75)
+            timeout = 330 if operation.get("action") == "remove" else 75
+            reply = read(timeout)
+            while reply.get("checkpoint") == "board":
+                if authorize is None:
+                    raise RuntimeError("ボードの再照合に対応していない処理です")
+                try:
+                    authorize()
+                except (ImportError, OSError, ValueError, sqlite3.Error) as error:
+                    send({"ok": False, "error": str(error)})
+                else:
+                    send({"ok": True})
+                reply = read(timeout)
             if reply.get("ok") is not True:
                 reason = reply.get("error") or "対象 Mac の操作を確認できない"
                 if reply.get("checkout_changes") is True:
@@ -173,9 +184,13 @@ def hold_delivery(command: list[str], row: dict, lock_environment: str | None,
                 raise ValueError(reason)
 
         try:
-            send({"row": row, "lock_environment": lock_environment, "orca": orca})
-            if read(30).get("ready") is not True:
+            send({"row": row, "lock_environment": lock_environment, "orca": orca,
+                  "board_checkpoint": authorize is not None})
+            ready = read(30)
+            if ready.get("ready") is not True:
                 raise RuntimeError("配信ロックを確認できない")
+            if authorize is not None and ready.get("board_checkpoint") is not True:
+                raise RuntimeError("対象 Mac でボードを再照合できない")
             yield request
         finally:
             try:
@@ -190,16 +205,17 @@ def hold_delivery(command: list[str], row: dict, lock_environment: str | None,
 
 
 @contextmanager
-def delivery_lock(row: dict, orca: str) -> Generator[Owner, None, None]:
+def delivery_lock(row: dict, orca: str, authorize: Callable[[], None]) -> Generator[Owner, None, None]:
     environment = row.get("environment")
     target = {key: row[key] for key in ("path", "orca_identity", "scanned_at")}
     with ExitStack() as locks:
-        local = locks.enter_context(hold_delivery([sys.executable, __file__, "--serve"], target, environment, orca))
+        local = locks.enter_context(hold_delivery([sys.executable, __file__, "--serve"], target, environment, orca,
+                                                  authorize))
         if environment:
             remote = ("exec " + shlex.join(REMOTE_PYTHON)
                       + ' "$HOME/.agents/skills/orca-session-triage/scripts/pr_cleanup.py" --serve')
             command = ssh_command(environment, "zsh -lc " + shlex.quote(remote))
-            paired = locks.enter_context(hold_delivery(command, target, None, "orca"))
+            paired = locks.enter_context(hold_delivery(command, target, None, "orca", authorize))
 
             def request(operation: dict) -> None:
                 local({"action": "ping"})
@@ -288,7 +304,10 @@ def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *, l
         if reason := pending(row, getattr(args, "done_handle", None)):
             print(f"{display}: WORKTREE KEPT -> {reason}", flush=True)
             return True
-        with delivery_lock(row, host.orca) as owner:
+        def authorize() -> None:
+            scan_sessions.check_board_cleanup(row, args.state_file.expanduser())
+
+        with delivery_lock(row, host.orca, authorize) as owner:
             return cleanup_locked(row, args, host, owner, label=display, remember_keep=remember_keep,
                                   deadline_at=deadline_at)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -490,7 +509,8 @@ def confirm_removal(row: dict, orca: str, *, label: str | None = None) -> bool:
         return False
 
 
-def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation: dict) -> None:
+def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation: dict, *,
+                  authorize: Callable[[], None] | None = None) -> None:
     path = row["path"]
     pr = operation.get("pr")
     expected_repo = operation.get("expected_repo")
@@ -502,11 +522,16 @@ def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation
         raise ValueError("HEAD が変わったか端末が残っている")
     if _NEEDS_ARCHIVE.pop((path, checked), False):
         rm_check.require_cleanup_time(deadline_at)
+        if authorize is not None:
+            authorize()
+        rm_check.require_cleanup_time(deadline_at)
         checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=True, deadline_at=deadline_at)
         if checked != operation["head"] or host.terminals(None, path):
             raise ValueError("HEAD が変わったか端末が残っている")
     if checked != operation["head"] or host.terminals(None, path):
         raise ValueError("HEAD が変わったか端末が残っている")
+    if authorize is not None:
+        authorize()
     status = rm_check.git(path, "status", "--porcelain", "-z")
     if status.returncode or any(entry for entry in status.stdout.split("\0") if entry
                                 and (not entry.startswith("?? ")
@@ -548,8 +573,17 @@ def serve() -> None:
     os.environ.pop("ORCA_PAIRING_CODE", None)
     lane_guard = importlib.import_module("lane_guard")
     record = importlib.import_module("orchestration_record")
+
+    def authorize() -> None:
+        if configuration.get("board_checkpoint") is True:
+            print(json.dumps({"checkpoint": "board"}), flush=True)
+            line = sys.stdin.readline()
+            reply = json.loads(line) if line else {}
+            if reply.get("ok") is not True:
+                raise ValueError(reply.get("error") or "ボードの再照合を確認できない")
+
     with lane_guard.delivery_lock(path, configuration["lock_environment"]):
-        print(json.dumps({"ready": True}), flush=True)
+        print(json.dumps({"ready": True, "board_checkpoint": True}), flush=True)
         for line in sys.stdin:
             operation = json.loads(line)
             try:
@@ -575,6 +609,7 @@ def serve() -> None:
                         raise ValueError("保留中のタブ")
                     if _has_paused_hold(record, path):
                         raise ValueError("Codex の外部イベント待ちの再開情報があります")
+                    authorize()
                     rm_check.require_cleanup_time(deadline_at)
                     host.close(None, operation["handle"])
                 elif action == "remove":
@@ -588,7 +623,7 @@ def serve() -> None:
                             raise ValueError("作業場の完了報告または完了コメントを再確認できない")
                     if handles or current.get("head") != operation["head"]:
                         raise ValueError("HEAD が変わったか端末が残っている")
-                    remove_locked(row, host, selector, operation)
+                    remove_locked(row, host, selector, operation, authorize=authorize)
                 else:
                     raise ValueError("不明な片付け操作")
                 print(json.dumps({"ok": True}), flush=True)

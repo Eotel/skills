@@ -3368,10 +3368,21 @@ def board_cleanup_blockers(commitments: list[dict], row: dict, tabs: set[str],
         source = str(data.get("host") or data.get("environment") or item["host"] or "")
         source_matches = not source or source.casefold().removesuffix(".local") in aliases
         if (ask_targets(data, row, tabs, known_tabs)
-                or lane == row_identity(row) or (source_matches and lane in names)
-                or (source_matches and hold_worktree(data) == row["path"])):
+                or lane in (row_identity(row), row["path"]) or (source_matches and lane in names)
+                or hold_worktree(data) == row["path"]):
             blockers.append(f"ボードで未解決の {item['kind']} {item['id']}")
     return blockers
+
+
+def check_board_cleanup(row: dict, state_file: Path) -> None:
+    environment = row.get("environment")
+    handles = {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
+    try:
+        items = open_cleanup_commitments(state_file)
+    except (ImportError, OSError, ValueError, sqlite3.Error) as error:
+        raise ValueError(f"ボードの後追い・保留・ask を照合できない（{error}）") from error
+    if blockers := board_cleanup_blockers(items, row, handles, {(environment, handle) for handle in handles}):
+        raise ValueError("。".join(blockers))
 
 
 def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file: Path,
@@ -5411,8 +5422,6 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
         else:
             candidates[row_identity(row)] = row
     candidates.update({row_identity(row): row for row in completed_worktrees})
-    if not candidates:
-        return 0
     state_path = args.state_file.expanduser().with_name(args.state_file.name + ".close-finished.json")
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with state_path.with_suffix(".lock").open("a") as lock:
@@ -5420,6 +5429,8 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print(f"{CLEANUP_BUSY}（未検査 {len(candidates)} 件）")
+            return 0
+        if not candidates:
             return 0
         state = read_json_file(state_path)
         state = state if isinstance(state, dict) else {}

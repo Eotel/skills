@@ -12427,7 +12427,12 @@ class HourlyReadTests(unittest.TestCase):
                 {"path": str(work / "lane"), "orca_identity": "fixture", "class": "finished"}
             ]))
             args = Namespace(state_file=state, orca="fixture-orca")
-            with (work / "state.json.close-finished.lock").open("w") as lock, redirect_stdout(io.StringIO()):
+            board = work / "board.sqlite3"
+            with closing(sqlite3.connect(board)) as db, db:
+                db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
+                db.execute("INSERT INTO commitment VALUES ('a', 'hold', ?, NULL, '{}', 'open')", (str(work / "lane"),))
+            with ((work / "state.json.close-finished.lock").open("w") as lock, redirect_stdout(io.StringIO()),
+                  patch.dict(os.environ, {"ORCA_BOARD_DB": str(board)})):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self.assertEqual(hourly.run_cleanup(args, source, work), 0)
             result = json.loads((work / "cleanup-result.json").read_text())

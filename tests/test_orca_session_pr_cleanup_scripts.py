@@ -46,6 +46,38 @@ class CompletedPrCleanupTests(unittest.TestCase):
             self.assertIn("ボードで未解決の ask a。ボードで未解決の hold b。ボードで未解決の follow_up c",
                           out.getvalue())
 
+    def test_remote_cleanup_checkpoint_rechecks_commitments_added_after_the_request(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            board = root / "board.sqlite3"
+            row = {"path": "/fixture/lane", "environment": "paired-mac", "orca_identity": "fixture"}
+            fixture = """
+import json
+import sqlite3
+import sys
+
+configuration = json.loads(sys.stdin.readline())
+assert configuration["board_checkpoint"]
+print(json.dumps({"ready": True, "board_checkpoint": True}), flush=True)
+assert json.loads(sys.stdin.readline())["action"] == "remove"
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
+    db.execute("INSERT INTO commitment VALUES ('late', 'follow_up', '/fixture/lane', 'lead-mac', '{}', 'open')")
+print(json.dumps({"checkpoint": "board"}), flush=True)
+decision = json.loads(sys.stdin.readline())
+if decision["ok"]:
+    raise AssertionError("A late follow-up must deny removal")
+print(json.dumps(decision), flush=True)
+"""
+
+            def authorize() -> None:
+                scan_sessions.check_board_cleanup(row, root / "state.json")
+
+            with patch.dict("os.environ", {"ORCA_BOARD_DB": str(board)}), pr_cleanup.hold_delivery(
+                    [sys.executable, "-c", fixture, str(board)], row, None, "fixture-orca", authorize) as request:
+                with self.assertRaisesRegex(ValueError, "ボードで未解決の follow_up late"):
+                    request({"action": "remove"})
+
     def test_archive_retains_original_if_the_deadline_passes_before_removal(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
