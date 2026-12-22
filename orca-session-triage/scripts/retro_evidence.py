@@ -52,7 +52,16 @@ def visible_text(row: dict, provider: str) -> str:
     return ""
 
 
-def human_text(row: dict, provider: str) -> str:
+def queued_prompt(prompt: object) -> tuple[str, int]:
+    """A queued command's text and how many images it carries."""
+    if isinstance(prompt, str):
+        return prompt, 0
+    parts = [part for part in prompt if isinstance(part, dict)] if isinstance(prompt, list) else []
+    return ("\n".join(part["text"] for part in parts if part.get("type") == "text" and isinstance(part.get("text"), str)),
+            sum(part.get("type") == "image" for part in parts))
+
+
+def human_text(row: dict, provider: str, *, image_note: bool = True) -> str:
     if row.get("isSidechain") or row.get("isMeta"):
         return ""
     if provider == "claude":
@@ -64,9 +73,9 @@ def human_text(row: dict, provider: str) -> str:
         if row.get("type") == "attachment":
             attachment = row.get("attachment") or {}
             origin = attachment.get("origin") or {}
-            if (attachment.get("type") == "queued_command" and origin.get("kind") == "human"
-                    and isinstance(prompt := attachment.get("prompt"), str)):
-                return prompt
+            if attachment.get("type") == "queued_command" and origin.get("kind") == "human":
+                said, images = queued_prompt(attachment.get("prompt"))
+                return "\n".join(filter(None, (said, f"[画像 {images} 件]" if image_note and images else "")))
         if row.get("type") == "user" and not row.get("isCompactSummary"):
             content = (row.get("message") or {}).get("content")
             if isinstance(content, str):
@@ -120,7 +129,7 @@ def pending_claude_lines(stream: BinaryIO) -> list[int]:
                     elif operation == "dequeue" or row.get("reason") == "absorbed_mid_turn":
                         dispatched[item[0]] += 1
         elif row.get("type") in ("user", "attachment"):
-            content = " ".join(human_text(row, "claude").split())
+            content = " ".join(human_text(row, "claude", image_note=False).split())
             if not content:
                 continue
             if dispatched[content]:
