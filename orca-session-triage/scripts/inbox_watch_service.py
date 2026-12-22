@@ -66,6 +66,7 @@ def alert_paths(home: str | Path | None = None) -> tuple[Path, Path, Path, Path]
 
 def alert_plist_bytes(home: str | Path | None = None, python: str | None = None,
                       tools: tuple[str, ...] | None = None) -> bytes:
+    home = Path(home or Path.home())
     _, _, _, log = alert_paths(home)
     python = python or shutil.which("python3")
     if not python:
@@ -73,6 +74,10 @@ def alert_plist_bytes(home: str | Path | None = None, python: str | None = None,
     # A pressed notification opens the sender's tab with these, and launchd's PATH has neither.
     if tools is None:
         tools = tuple(path for name in ("orca", "terminal-notifier") if (path := shutil.which(name)))
+        gh_search = os.pathsep.join((f"/etc/profiles/per-user/{home.name}/bin", str(home / ".nix-profile/bin"),
+                                     "/opt/homebrew/bin", "/usr/local/bin", *os.get_exec_path()))
+        if gh := shutil.which("gh", path=gh_search):
+            tools = (str(Path(gh).absolute()), *tools)
     service_path = ":".join(dict.fromkeys((*(str(Path(tool).parent) for tool in tools), str(Path(python).parent),
                                          "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")))
     return plistlib.dumps({
