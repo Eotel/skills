@@ -102,6 +102,7 @@ DECISIONS = {"adopt", "reject", "hold", "revoke"}
 OUTCOMES = {"applied", "reverted", "failed", "handed_off"}
 # The retrospective worker: its handed_off only says the proposal waits for a lane (references/ledger.md).
 RETRO = "triage-retro"
+RETRO_TOOL_TARGET = re.compile(r"triage-retro:skill:[^:]*:(?:script|upstream)(?:$|[\s(（])")
 # spawn-lane's handed_off result: 「担当の handle <handle>・指示書 <brief>」.
 BRIEF = re.compile(r"指示書 (.+)$")
 # merges: this proposal combines the listed ones; retires: it withdraws the listed stale ones.
@@ -191,6 +192,14 @@ def all_rows(events: Path, imports: Path) -> list[Event]:
     return ordered
 
 
+def is_implementation(item: Proposal, run: Event) -> bool:
+    return run["outcome"] == "applied" and not (
+        run["actor"] == RETRO
+        and run.get("result", "").startswith("appended to ")
+        and RETRO_TOOL_TARGET.match(item.get("target") or "")
+    )
+
+
 def project(rows: list[Event]) -> list[Proposal]:
     proposals: dict[str, Proposal] = {}
     execution_ids: dict[str, str] = {}
@@ -277,6 +286,8 @@ def project(rows: list[Event]) -> list[Proposal]:
             item["latest_event_id"] = row["id"]
             if execution_ids.get(proposal_id) == decision["id"]:
                 if outcome == "applied":
+                    if not is_implementation(item, row):
+                        continue
                     item["implemented_at"] = row["ts"]
                 if outcome == "reverted":
                     item["reverted_at"] = row["ts"]
@@ -348,12 +359,12 @@ def confirming_executions(owner: Proposal, known: dict[str, Proposal], actor: st
 def owner_view(item: Proposal) -> dict:
     """Who holds the proposal under its last adoption, the brief they were given, and whether the work is done.
 
-    The holder is the last applied, or the last handed_off by a lane, under that adoption."""
+    The holder is the latest implementation or lane handoff under that adoption."""
     adoption = next((decision["id"] for decision in reversed(item["decisions"]) if decision["decision"] == "adopt"),
                     None)
     runs = [run for run in item["executions"] if adoption and run["decision_id"] == adoption]
     lanes = [run for run in runs if run["outcome"] == "handed_off" and run["actor"] != RETRO]
-    holder = next((run for run in reversed(runs) if run["outcome"] == "applied" or run in lanes), None)
+    holder = next((run for run in reversed(runs) if is_implementation(item, run) or run in lanes), None)
     brief = found.group(1) if lanes and (found := BRIEF.search(lanes[-1]["result"])) else None
     current = item["current_execution"] or {}
     active_failure = current.get("outcome") == "failed" and (item["status"] != "adopted" or not item["implemented_at"])
