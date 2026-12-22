@@ -2208,7 +2208,7 @@ def archive_movers(worktree: Path, result: dict, movable: tuple[str, ...], *,
     paths = [*result["uncommitted"], *(entry.rpartition(" (")[0] for entry in result["review"])]
     others = [blocker for blocker in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", blocker)
               and not (besides_nested and blocker.startswith(NESTED_READY))]
-    if others or not (paths or explicit):
+    if others or result.get("containers") or not (paths or explicit):
         return []
     # Only what is on disk moves: a deleted tracked file named here keeps the worktree as a change.
     present = [named for named in movable if (worktree / named).exists() or (worktree / named).is_symlink()]
@@ -2237,7 +2237,8 @@ def holds_only_records(result: dict, movable: tuple[str, ...]) -> bool:
     keep the worktree, so copying its records to main is a step toward removing it."""
     others = [blocker for blocker in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", blocker)
               and not blocker.startswith(NESTED_READY)]
-    return not others and all(any(within(rel, named) for named in movable) for rel in result["uncommitted"])
+    return (not others and not result.get("containers")
+            and all(any(within(rel, named) for named in movable) for rel in result["uncommitted"]))
 
 
 def archive_obstacles(worktree: Path, result: dict, movable: tuple[str, ...]) -> list[str]:
@@ -2409,15 +2410,35 @@ def print_check(result: dict, summary: bool) -> None:
         print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+PAUSED_HOLD_BASE_TIMEOUT = 60
+PAUSED_HOLD_MAX_TIMEOUT = 180
+
+
+def paused_hold_timeout() -> float:
+    """Extend the paused-hold check timeout under high system load."""
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        return float(PAUSED_HOLD_BASE_TIMEOUT)
+    if load < 20.0:
+        return float(PAUSED_HOLD_BASE_TIMEOUT)
+    return float(min(PAUSED_HOLD_MAX_TIMEOUT, int(PAUSED_HOLD_BASE_TIMEOUT + (load - 20.0) * 3.0)))
+
+
 def paused_hold_blocker(worktree: str) -> str | None:
     bin_dir = Path(os.environ.get("ORCA_BRIEFS_BIN") or "~/.local/share/eotel-harness/current/bin").expanduser()
     script = ("import sys; sys.path.insert(0, sys.argv[1]); "
               "from release_context import configure; configure(); "
-              "from orchestration_record import worktree_has_paused_hold; "
-              "print(int(worktree_has_paused_hold(sys.argv[2])))")
+              "import orchestration_record as r; "
+              "found = (any(e.get('worktree') == sys.argv[2] and "
+              "(e.get('resources', {}).get('hold_pause') or {}).get('phase') in r.PAUSED_HOLD_PHASES "
+              "for e in r.read_state().get('attempts', {}).values()) "
+              "if hasattr(r, 'read_state') and hasattr(r, 'PAUSED_HOLD_PHASES') "
+              "else r.worktree_has_paused_hold(sys.argv[2])); "
+              "print(int(found))")
     try:
         output = subprocess.run([sys.executable, "-c", script, str(bin_dir), worktree],
-                                capture_output=True, text=True, timeout=20, check=True).stdout.strip()
+                                capture_output=True, text=True, timeout=paused_hold_timeout(), check=True).stdout.strip()
     except (OSError, subprocess.SubprocessError) as error:
         return f"外部イベント待ちを確認できない（{error}）"
     if output == "1":
