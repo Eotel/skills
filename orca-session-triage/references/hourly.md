@@ -743,8 +743,10 @@ alert service after updating the skill so it loads the worker:
 With terminal-notifier 3.x (nix-config installs it through zerobrew), pressing
 the notification runs `orca terminal switch` for the sender's agent tab, adding
 `--environment` when the ask came from a paired Mac. Without it, or when the tab
-is gone, the notification only shows the ask. Activation records the PATH of
-`orca`, `terminal-notifier`, and `/usr/local/bin` (for `docker`), so after installing terminal-notifier or updating the service PATH run
+is gone, the notification only shows the ask. Activation resolves `gh` and adds
+its directory to the service PATH for the merged-PR checks. The PATH also includes
+`orca`, `terminal-notifier`, and `/usr/local/bin` (for `docker`). After installing
+terminal-notifier or updating the service PATH, run
 `launchctl bootout gui/$(id -u)/com.eotel.orca-session-triage.alert`, remove
 `~/Library/LaunchAgents/com.eotel.orca-session-triage.alert.plist`, and run
 `activate-alerts` again. On a Mac where `terminal-notifier -diagnose` reports

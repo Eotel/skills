@@ -4,6 +4,7 @@ from contextlib import AbstractContextManager, closing, nullcontext, redirect_st
 import io
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -550,6 +551,20 @@ print(json.dumps(decision), flush=True)
             self.assertEqual(rm_check.paused_hold_timeout(), 120.0)
         with patch.object(rm_check.os, "getloadavg", return_value=(100.0, 100.0, 100.0)):
             self.assertEqual(rm_check.paused_hold_timeout(), 180.0)
+
+    def test_alert_environment_can_query_merged_prs_with_the_installed_gh(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            gh = Path(root) / ".nix-profile/bin/gh"
+            gh.parent.mkdir(parents=True)
+            gh.write_text("#!/bin/sh\nprintf '%s\\n' '{\"data\":{\"repository\":{\"pr\":{\"state\":\"MERGED\"}}}}'\n")
+            gh.chmod(0o700)
+            with patch.dict("os.environ", {"PATH": "/usr/bin:/bin"}):
+                data = inbox_watch_service.alert_plist_bytes(root, python="/test/bin/python3")
+            environment = inbox_watch_service.plistlib.loads(data)["EnvironmentVariables"]
+            self.assertEqual(shutil.which("gh", path=environment["PATH"]), str(gh))
+            with patch.dict("os.environ", environment):
+                self.assertEqual(scan_sessions.graphql_repository("fixture/project", "query fixture"),
+                                 {"pr": {"state": "MERGED"}})
 
     def test_write_cleanup_ask_groups_disambiguates_and_shows_cli_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
