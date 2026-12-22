@@ -5,10 +5,15 @@ remove it without asking when `rm_check.py` reports `ok` with no `containers`,
 and report it afterwards.
 
 The hourly `--close-finished` also cleans up a worktree with a merged or closed
-PR when its classification is `unsure` and its agents are idle. It checks the
-current PR state on GitHub, then runs `rm_check.py` on the worktree's Mac.
-Pending asks, holds, handoffs, local changes, unpublished
-commits, containers, and held files keep the worktree. It checks live tabs
+PR when its classification is `unsure` and its agents are idle, as well as a
+`finished` non-PR worktree with no agent tab (including a checkout with no agent
+tab, a `done` report or 「完了」 Orca comment, no uncommitted or unpushed git
+changes, and no open holds or asks). It checks the
+current PR state on GitHub (when a PR applies), then runs `rm_check.py` on the
+worktree's Mac with `--archive-scratch` at removal time so work records such as
+`.yomiyasu/` are archived and verified before deletion rather than left blocking
+or deleted unarchived. Pending asks, holds, handoffs, local changes, unpublished
+commits, containers, nested worktrees, and held files keep the worktree. It checks live tabs
 before closing any of them and rechecks the worktree before
 `orca worktree rm`. A Run lookup failure keeps the tab and reports Orca's
 error. The lookup happens at close time, including when the saved scan

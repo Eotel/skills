@@ -932,6 +932,7 @@ OLD_MARKER_REASON = "old decision marker in comment: an agent is in its turn"
 
 
 NO_SESSION_REASON = "no agent session in this worktree"
+COMPLETED_NO_AGENT_REASON = "完了報告または完了コメントあり・担当タブなし"
 # A meaningful tab Orca gives no handle is listed by its title after this.
 NO_HANDLE = "(no handle) "
 
@@ -3004,6 +3005,12 @@ def inbox_reports(path: Path, answers_file: Path | None = None) -> InboxReports:
                 held["ask"]["id"] = item["id"]
                 if answered := ask_answer(item, answers):
                     held["ask"]["answered"] = answered
+        if item["kind"] == "done":
+            host_key = f"done@{(item.get('host') or '').lower().removesuffix('.local')}"
+            prev = held.get(host_key)
+            if prev is None or at >= (parse_time(prev["at"]) or EPOCH):
+                held[host_key] = {"at": item["ts"], "host": item.get("host"),
+                                  "text": (item.get("text") or "")[-JEV_MAX_CHARS:]}
     return reports
 
 
@@ -3029,6 +3036,13 @@ def with_inbox(rows: list[dict], reports: InboxReports) -> list[dict]:
         found = [reports.get((repo, name)) or {} for repo in row_repos(row)]
         inbox = {kind: max(held, key=lambda report: parse_time(report["at"]) or EPOCH)
                  for kind in INBOX_KINDS if (held := [f[kind] for f in found if kind in f])}
+        hosts = row_hosts(row)
+        host_dones = [report for f in found for key, report in f.items()
+                      if key.startswith("done@")
+                      and (host_key in hosts if (host_key := key.removeprefix("done@"))
+                           else not row.get("environment"))]
+        if host_dones:
+            inbox["done"] = max(host_dones, key=lambda report: parse_time(report["at"]) or EPOCH)
         if "info" in inbox and not ((began := last_instruction_at(row))
                                     and (parse_time(inbox["info"]["at"]) or EPOCH) > began):
             del inbox["info"]
@@ -3203,13 +3217,30 @@ def restore_cleanup_row(row: dict) -> dict:
     return row
 
 
-def active_holds(now: datetime) -> dict[tuple[str | None, str], dict]:
+def active_hold_records(now: datetime) -> list[dict]:
     stamp = now.timestamp()
-    return {(hold.get("environment") or None, hold["handle"]): hold
-            for hold in hold_rows(inbox_read.holds_path())
+    return [hold for hold in hold_rows(inbox_read.holds_path())
             if hold["created_at"] <= stamp
             and (hold["status"] in ("staged", "active", "releasing")
-                 if hold["released_at"] is None else hold["released_at"] > stamp)}
+                 if hold["released_at"] is None else hold["released_at"] > stamp)]
+
+
+def hold_worktree(hold: Mapping) -> str | None:
+    if isinstance(path := hold.get("worktree"), str) and path.strip():
+        return path.strip()
+    may_continue = hold.get("may_continue")
+    if isinstance(may_continue, str) and may_continue.startswith("worktree:"):
+        return may_continue.removeprefix("worktree:").strip() or None
+    return None
+
+
+def _hold_env(hold: Mapping) -> str | None:
+    env = hold.get("environment")
+    return None if not env or env == "local" else str(env)
+
+
+def active_holds(now: datetime) -> dict[tuple[str | None, str], dict]:
+    return {(_hold_env(hold), hold["handle"]): hold for hold in active_hold_records(now)}
 
 
 def non_worktree_blocker(directory: Path) -> str | None:
@@ -3302,6 +3333,18 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
                                    for term in row.get("terminals") or [] if term.get("handle"))}
 
     current_holds = active_holds(now)
+    holds_by_worktree: dict[tuple[str | None, str], list[dict]] = {}
+    for hold in active_hold_records(now):
+        if wt := hold_worktree(hold):
+            env = _hold_env(hold)
+            holds_by_worktree.setdefault((env, wt), []).append(hold)
+            if not env:
+                try:
+                    resolved = str(Path(wt).resolve())
+                except OSError:
+                    resolved = wt
+                if resolved != wt:
+                    holds_by_worktree.setdefault((None, resolved), []).append(hold)
     removal_candidates: list[tuple[dict, list[dict]]] = []
 
     def moment(at: str) -> datetime:
@@ -3334,7 +3377,18 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
         if question_blockers:
             blockers.extend(question_blockers)
             protect_pending_questions(row, question_blockers)
-        holds = [current_holds[(environment, tab)] for tab in sorted(tabs) if (environment, tab) in current_holds]
+        wt_keys = [(environment, row["path"])]
+        if not environment:
+            try:
+                resolved_path = str(Path(row["path"]).resolve())
+            except OSError:
+                resolved_path = row["path"]
+            if resolved_path != row["path"]:
+                wt_keys.append((None, resolved_path))
+        matched_holds = [current_holds[(environment, tab)] for tab in sorted(tabs) if (environment, tab) in current_holds]
+        for wt_key in wt_keys:
+            matched_holds.extend(holds_by_worktree.get(wt_key, ()))
+        holds = list({hold.get("id") or id(hold): hold for hold in matched_holds}.values())
         if holds:
             row["cleanup_before_hold"] = {field: row[field] for field in HOLD_FIELDS if field in row}
             row["reasons"] = list(row.get("reasons") or [])
@@ -4757,6 +4811,87 @@ def recorded_restore_checkouts(decisions_file: Path) -> dict[Path, list[int | st
     return observed
 
 
+NOT_COMPLETED_COMMENT = re.compile(
+    r"未完了|これから|未着手|残作業あり|完了(?:前|後|待ち|まで|していな|しな|せず|の連絡待ち)"
+)
+COMPLETED_COMMENT = re.compile(
+    r"^(?:作業)?完了(?:済み|済|報告送信済み|報告済み)?(?=$|[\s:：。、・（(）)\]])"
+    r"|(?:^|[\s。、・])完了報告(?:送信)?済み(?=$|[\s。、・（(])"
+)
+
+
+def completed_comment(comment: str | None) -> bool:
+    """An explicit overall-completion marker in the worktree's Orca comment."""
+    text = (comment or "").strip()
+    if not text or keep_note(text) or text.startswith(("要判断", "判断保留", "待ち")):
+        return False
+    if NOT_COMPLETED_COMMENT.search(text):
+        return False
+    return bool(COMPLETED_COMMENT.search(text))
+
+
+def row_hosts(row: Mapping) -> set[str]:
+    def hostname(value: str) -> str:
+        return value.lower().removesuffix(".local")
+
+    environment = row.get("environment")
+    local = os.environ.get("TRIAGE_HOST") or socket.gethostname()
+    return {hostname(value) for value in (environment or local, row.get("host_id"),
+                                          None if environment else socket.gethostname()) if value}
+
+
+def done_report_matches_row(row: Mapping) -> bool:
+    """Whether the row's inbox `done` report belongs to this Mac and is not older than the current HEAD commit."""
+    done = (row.get("inbox") or {}).get("done")
+    if not isinstance(done, dict):
+        return False
+    host = done.get("host")
+    if isinstance(host, str) and host.strip():
+        if host.lower().removesuffix(".local") not in row_hosts(row):
+            return False
+    elif row.get("environment"):
+        return False
+    done_at = parse_time(done.get("at"))
+    head_at = parse_time((row.get("git") or {}).get("head_at"))
+    if done_at is not None and head_at is not None and head_at > done_at:
+        return False
+    return True
+
+
+def completed_without_agent(row: dict) -> bool:
+    """A checkout with no agent tab, a done report or explicit 完了 comment, no local changes, and no open holds/asks."""
+    if (row.get("main") or row.get("automation_blocker") or keep_note(row.get("comment"))
+            or row.get("cleanup_blockers") or row.get("pending_handoffs")):
+        return False
+    decision = row.get("removal_decision")
+    if decision and not removal_approved(row):
+        return False
+    if (row.get("agents") or any(term.get("agent") for term in row.get("terminals") or [])
+            or row.get("claude_sessions") or row.get("processes") or row.get("stop")
+            or row.get("prompt_waiting") or row.get("marker_question") or row.get("codex_updates")
+            or row.get("queued_input") or row.get("screen_progress") or row.get("unread_mail")):
+        return False
+    if ((row.get("verdict") or {}).get("class") or row["class"]) != "stalled":
+        return False
+    if row.get("reasons") != [NO_SESSION_REASON]:
+        return False
+    git = row.get("git") or {}
+    if row.get("environment"):
+        if git.get("dirty") not in (0, None) or git.get("unpushed") not in (0, None):
+            return False
+    elif git.get("dirty") != 0 or git.get("unpushed") != 0:
+        return False
+    comment = row.get("comment") or ""
+    if NOT_COMPLETED_COMMENT.search(comment):
+        return False
+    return done_report_matches_row(row) or completed_comment(comment)
+
+
+def mark_completed_without_agent(rows: list[dict]) -> list[dict]:
+    return [{**row, "class": "finished", "reasons": [COMPLETED_NO_AGENT_REASON], "completed_without_agent": True}
+            if completed_without_agent(row) else row for row in rows]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     def constrain(rows: list[dict], known_tabs: Collection[tuple[str | None, str]]) -> list[dict]:
@@ -4783,7 +4918,7 @@ def main(argv: list[str] | None = None) -> int:
                     if reasons:
                         row["cleanup_blockers"].extend(reasons)
                         row["closable"] = []
-        return rows
+        return mark_completed_without_agent(rows)
 
     if args.from_file:
         try:
@@ -5098,11 +5233,11 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     caller = close_tabs.Caller.from_environment()
     projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
     refused = False
-    completed_prs = []
+    completed_worktrees = []
     for row in rows:
-        if (row.get("orca_identity") and pr_cleanup.completed_pr(row) and not row.get("main")
-                and not row.get("automation_blocker")):
-            completed_prs.append(row)
+        if (row.get("orca_identity") and not row.get("main") and not row.get("automation_blocker")
+                and (pr_cleanup.completed_pr(row) or pr_cleanup.removable_finished(row))):
+            completed_worktrees.append(row)
             continue
         closable = close_candidates(row)
         shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and closable
@@ -5134,8 +5269,8 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
                 print(f"{name}: {line}")
             else:
                 print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
-    for row in sorted(completed_prs, key=lambda item: (not item.get("done_cards"), not item.get("environment"))):
-        pr_cleanup.cleanup(row, args, host)
+    for row in sorted(completed_worktrees, key=lambda item: (not item.get("done_cards"), not item.get("environment"))):
+        pr_cleanup.cleanup(row, args, host, label=row_identity(row))
     return 1 if refused else 0
 
 
