@@ -33,6 +33,7 @@ import tempfile
 import time
 from typing import TextIO
 
+import customer_reply_draft
 import customer_reply_queue
 import hourly_runtime
 import hourly_state
@@ -81,6 +82,7 @@ REPLY_COMMENT_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2}) .*?(com
 TIME_ELAPSED_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2})(?: [^|]*)? \| ((?:\d+時間)?\d+分)(?: \| (.*))?$")
 STATUS_OWNER_SEGMENT = re.compile(r" \| ([^|]+で自分が担当)(?: \| (.*))?$")
 NON_OWNER_PARTS = ("報告 ", "PR ", "issue ", "答え ", "担当へ未送達", "話題を取れなかった")
+RELATED_PR = re.compile(r"(?:^| \| )PR ([\w.-]+/[\w.-]+#\d+) (merge 済み|クローズ済み|レビュー待ち|下書き|承認済み|修正依頼|open)")
 CUSTOMER_ANSWER_LIMIT = 60
 
 
@@ -420,7 +422,7 @@ def first_owner(tail: str | None) -> str:
     return candidate if candidate and not candidate.startswith(NON_OWNER_PARTS) else "-"
 
 
-def backlog_reply_row(kind: str, key: str, line: str) -> dict[str, str]:
+def backlog_reply_row(kind: str, key: str, line: str) -> dict:
     body = line.removesuffix(" | 担当へ未送達")
     when = ""
     comment_id = ""
@@ -461,6 +463,7 @@ def backlog_reply_row(kind: str, key: str, line: str) -> dict[str, str]:
         "request_at_precision": request_precision,
         "owner": owner,
         "answer": answer,
+        "related_prs": [{"ref": match[1], "state": match[2]} for match in RELATED_PR.finditer(tail)],
     }
 
 
@@ -480,8 +483,9 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
                             emit: Callable[[str], None], *,
                             previous_queue: dict | None = None,
                             decisions_log: Path | None = None,
-                            run_started: datetime | None = None) -> None:
-    rows: dict[str, dict[str, str]] = {}
+                            run_started: datetime | None = None,
+                            prepare_replies: bool = False) -> None:
+    rows: dict[str, dict] = {}
     backlog, tracker = reads["backlog-watch"], reads["tracker-gaps"]
     backlog_ok = backlog["exit_code"] == 0
     if backlog_ok:
@@ -530,8 +534,13 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
         run_started=run_started,
         backlog_ok=backlog_ok,
     )
-    json_output.emit(queue_document, destination)
+    if prepare_replies and backlog_ok:
+        outcome = customer_reply_draft.prepare(queue_document, directory)
+        counts = "・".join(f"{status} {count}" for status, count in outcome["counts"].items()) or "対象なし"
+        emit(f"顧客返信の生成 {counts} | Codex {outcome['codex_calls']} 回 | {directory / 'customer-reply-generation.json'}")
     evaluation = customer_reply_queue.evaluate_document(queue_document, decisions=decisions)
+    queue_document["summary"] = evaluation.summary()
+    json_output.emit(queue_document, destination)
     counts = {kind: sum(1 for item in ordered if candidate_base_kind(item["kind"]) == kind) for kind in CANDIDATE_KINDS}
     breakdown = "・".join(f"{kind} {counts[kind]}" for kind in CANDIDATE_KINDS)
     queue_status = (
@@ -1280,6 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
             run_started = None
         report_customer_replies(
             finished, directory, now, emit, previous_queue=previous_queue, run_started=run_started,
+            prepare_replies=run_started is not None,
         )
         preview_tasks = {"stale-asks", "pr-followups", "backlog-watch"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):

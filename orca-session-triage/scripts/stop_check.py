@@ -1124,8 +1124,12 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
                 required.remove(key)
         missing = required - reported
     reasons: list[str] = []
-    if not queue_evaluation.is_done:
-        reasons.append(customer_reply_queue.format_pending_message(queue_evaluation, path))
+    if not queue_evaluation.backlog_ok or queue_evaluation.report_blockers:
+        report_evaluation = customer_reply_queue.QueueEvaluation(
+            tuple(item for item in queue_evaluation.items if not item.generation_delay_reported),
+            backlog_ok=queue_evaluation.backlog_ok,
+        )
+        reasons.append(customer_reply_queue.format_pending_message(report_evaluation, path))
     if missing:
         reasons.append("最終報告を1つの発言として書き直してください。"
                        f"「顧客への未返信」に必要な全{len(required)}件: {'、'.join(sorted(required))}。"

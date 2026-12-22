@@ -81,6 +81,7 @@ class ItemEvaluation:
     artifact_kind: str | None
     presentation_channel: str | None
     excluded_reason: str | None = None
+    generation_delay_reported: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -118,6 +119,10 @@ class QueueEvaluation:
     @property
     def is_done(self) -> bool:
         return self.backlog_ok and not self.pending
+
+    @property
+    def report_blockers(self) -> tuple[ItemEvaluation, ...]:
+        return tuple(item for item in self.pending if not item.generation_delay_reported)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -238,7 +243,7 @@ def parse_request_at(value: object) -> datetime | None:
     return parsed
 
 
-def _item_request_time(item: Mapping[str, Any]) -> tuple[datetime | None, str]:
+def item_request_time(item: Mapping[str, Any]) -> tuple[datetime | None, str]:
     raw_precision = item.get("request_at_precision")
     precision_hint = raw_precision if isinstance(raw_precision, str) and raw_precision in ("minute", "second") else ""
     parsed, parsed_precision = parse_request_at_with_precision(item.get("request_at"))
@@ -385,6 +390,7 @@ def passed_state_token(read_name: str, document: Mapping[str, Any]) -> str:
             "presentation_ref": presentation.get("ref"),
             "excluded_decision": excluded.get("decision"),
             "excluded_at": excluded.get("decided_at"),
+            "generation_reason": (item.get("generation") or {}).get("reason"),
         })
     raw = json.dumps(
         {"backlog_ok": document.get("backlog_ok") is not False, "items": fingerprint},
@@ -577,7 +583,7 @@ def active_exclusion(
 
 def _row_to_queue_item(row: Mapping[str, Any], now_iso: str) -> dict[str, Any]:
     request = str(row.get("request") or "-")
-    request_at_dt, precision = _item_request_time(row)
+    request_at_dt, precision = item_request_time(row)
     raw_request_at = row.get("request_at")
     request_at = (
         raw_request_at.strip()
@@ -593,6 +599,7 @@ def _row_to_queue_item(row: Mapping[str, Any], now_iso: str) -> dict[str, Any]:
         "request": request,
         "owner": str(row.get("owner") or "-"),
         "answer": str(row.get("answer") or "-"),
+        "related_prs": row.get("related_prs", []),
         "status": "pending",
         "artifact": None,
         "presentation": None,
@@ -630,7 +637,7 @@ def evaluate_item(
     key = str(item["key"])
     kind = str(item.get("kind") or "返信")
     request_id = request_identity(item)
-    request_at, request_precision = _item_request_time(item)
+    request_at, request_precision = item_request_time(item)
     excluded = active_exclusion(
         key,
         request_id=request_id,
@@ -663,6 +670,11 @@ def evaluate_item(
         key_blocks=key_blocks,
     )
     missing = tuple([*artifact_missing, *presentation_missing])
+    generation = item.get("generation") or {}
+    generation_delay_reported = (
+        artifact is None and generation.get("status") in ("failed", "deferred")
+        and key_blocks is not None and _report_contains_text(key_blocks.get(key, ""), generation.get("reason"))
+    )
     return ItemEvaluation(
         key=key,
         kind=kind,
@@ -670,6 +682,7 @@ def evaluate_item(
         missing=missing,
         artifact_kind=artifact_kind,
         presentation_channel=channel,
+        generation_delay_reported=generation_delay_reported,
     )
 
 
@@ -708,6 +721,9 @@ def _carry_previous(
         return
     if isinstance(previous_item.get("first_seen_at"), str) and previous_item["first_seen_at"]:
         current["first_seen_at"] = previous_item["first_seen_at"]
+    for field in ("generation", "last_validated"):
+        if isinstance(previous_item.get(field), dict):
+            current[field] = dict(previous_item[field])
     artifact = previous_item.get("artifact")
     _, missing_artifact = validate_artifact(artifact)
     if isinstance(artifact, dict) and not missing_artifact:
@@ -769,7 +785,7 @@ def build_document(
         item = _row_to_queue_item(row, now_iso)
         if prev := previous_items.get(item["key"]):
             _carry_previous(item, prev, previous_run_dir)
-        request_at, request_precision = _item_request_time(item)
+        request_at, request_precision = item_request_time(item)
         item["excluded"] = active_exclusion(
             item["key"],
             request_id=request_identity(item),
@@ -867,7 +883,7 @@ def _refresh_document(
     for item in document.get("queue", []):
         if not isinstance(item, dict) or not isinstance(item.get("key"), str):
             continue
-        request_at, request_precision = _item_request_time(item)
+        request_at, request_precision = item_request_time(item)
         item["excluded"] = active_exclusion(
             item["key"],
             request_id=request_identity(item),
@@ -938,7 +954,7 @@ def record_artifact(
         }
         target["artifact"] = stored_artifact
         if candidate_presentation is not None:
-            request_at, _ = _item_request_time(target)
+            request_at, _ = item_request_time(target)
             stored_presentation = {
                 **candidate_presentation,
                 "run_dir": candidate_presentation.get("run_dir") or document.get("run_dir") or target_path.parent.name,
@@ -1002,7 +1018,7 @@ def record_presentation(
             if missing_artifact:
                 raise ValueError(f"{key}: 先に成果物を記録してから提示記録を保存してください（不足: {'・'.join(missing_artifact)}）")
             digest = artifact_digest(artifact)
-            request_at, _ = _item_request_time(target)
+            request_at, _ = item_request_time(target)
             stored = {**candidate, "run_dir": run_dir, "artifact_digest": digest}
             _, missing_for_item = validate_presentation(
                 stored,
