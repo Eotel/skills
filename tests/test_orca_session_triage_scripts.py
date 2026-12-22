@@ -14837,11 +14837,13 @@ class InboxReadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
             events = Path(root) / "events.jsonl"
-            sent = datetime(2026, 12, 21, 10, tzinfo=timezone(timedelta(hours=9))).astimezone()
+            sent = datetime(2026, 12, 21, 10, microsecond=500000, tzinfo=timezone(timedelta(hours=9))).astimezone()
             reported = sent + timedelta(seconds=5)
             confirmed = sent + timedelta(seconds=10)
             handle = "term_worker"
             write_jsonl(inbox, [
+                {"id": "older", "kind": "info", "handle": handle, "worktree": "worker",
+                 "ts": sent.replace(microsecond=0).isoformat(), "text": "回答前の経過"},
                 {"id": "first", "kind": "info", "handle": handle, "worktree": "worker",
                  "ts": reported.isoformat(), "text": "最初の返事"},
                 {"id": "second", "kind": "info", "handle": handle, "worktree": "worker",
@@ -14871,6 +14873,7 @@ class InboxReadTests(unittest.TestCase):
 
         self.assertIn("最初の返事", after.getvalue())
         self.assertIn(f"[{sent:%H:%M} のボードの回答への返事]", after.getvalue())
+        self.assertNotIn("回答前の経過", after.getvalue())
         self.assertNotIn("補足", after.getvalue())
         self.assertEqual(repeated.getvalue(), "")
 
@@ -14892,6 +14895,36 @@ class InboxReadTests(unittest.TestCase):
             with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
         self.assertEqual(out.getvalue(), "")
+
+    def test_board_reply_matching_uses_the_same_inbox_snapshot_as_watch(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
+            events = Path(root) / "events.jsonl"
+            sent = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+            handle = "term_worker"
+            inbox.touch()
+            cursor.write_text("0\n")
+            write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle, "ts": sent.isoformat()}])
+            report = {"id": "info", "kind": "info", "handle": handle, "worktree": "worker",
+                      "ts": (sent + timedelta(seconds=1)).isoformat(), "text": "最初の返事"}
+            read = inbox_read.inbox_entries
+
+            def append_before_read(path: Path, **kwargs: int) -> list[dict]:
+                write_jsonl(inbox, [report])
+                return read(path, **kwargs)
+
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                           "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
+                           "ORCA_TERMINAL_HANDLE": "term_lead"}
+            with patch.dict(os.environ, environment):
+                with patch.object(inbox_read, "inbox_entries", side_effect=append_before_read):
+                    with redirect_stdout(io.StringIO()) as first:
+                        self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                with redirect_stdout(io.StringIO()) as second:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+        self.assertEqual(first.getvalue(), "")
+        self.assertIn("最初の返事", second.getvalue())
 
     def test_watch_can_end_at_its_first_notice_without_repeating_a_reminder(self) -> None:
         # A background command has no deadline in a local session and wakes the tab when it ends.

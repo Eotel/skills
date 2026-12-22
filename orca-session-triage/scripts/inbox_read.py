@@ -509,9 +509,10 @@ def print_answer_details(item: dict, answers: Mapping[str, dict]) -> None:
             print("  " + shlex.join(["timeline.py", "--lane", source_of(item), "--since", record["ts"]]))
 
 
-def inbox_entries(inbox: Path) -> list[dict]:
+def inbox_entries(inbox: Path, *, through: int = -1) -> list[dict]:
     """Every complete JSON object line of the inbox, in append order."""
-    data = inbox.read_bytes()
+    with inbox.open("rb") as stream:
+        data = stream.read(through)
     entries = []
     for raw in data[:complete_end(data)].splitlines():
         try:
@@ -1457,7 +1458,7 @@ def board_sends(events: Path, offset: int) -> tuple[int, list[tuple[str, str]]]:
     for send in sends:
         at = asked_at(intents.get(send.get("intent_id"), send)) or asked_at(send)
         if at:
-            waits.append((str(send["to"]), at.replace(microsecond=0).isoformat()))
+            waits.append((str(send["to"]), at.isoformat()))
     return offset, waits
 
 
@@ -1771,7 +1772,7 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                     return
                 data = bytes_after(inbox, position)
                 complete = complete_end(data)
-                entries = inbox_entries(inbox)
+                entries = inbox_entries(inbox, through=position + complete)
                 replies = board_replies(events_path(), board, entries, data[:complete]) if me else {}
                 tagged = new_lines(inbox, position, data[:complete], me, confirmed_through=confirmed_through,
                                    replies=replies)
