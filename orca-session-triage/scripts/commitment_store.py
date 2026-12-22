@@ -115,6 +115,8 @@ def open_cleanup_commitments(state_file: Path) -> list[dict]:
             return []
         board = component.board_path()
     if not board.exists():
+        if configured:
+            raise FileNotFoundError(f"ORCA_BOARD_DB: {board}")
         return []
     with closing(sqlite3.connect(f"{board.as_uri()}?mode=ro", uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row

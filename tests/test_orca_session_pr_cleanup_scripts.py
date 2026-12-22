@@ -1,6 +1,6 @@
 import argparse
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, closing, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -28,7 +28,7 @@ class CompletedPrCleanupTests(unittest.TestCase):
             board = root / "board.sqlite3"
             path = str(root / "lane")
             other = str(root / "other")
-            with sqlite3.connect(board) as db:
+            with closing(sqlite3.connect(board)) as db, db:
                 db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
                 db.executemany("INSERT INTO commitment VALUES (?, ?, ?, ?, ?, ?)", [
                     ("a", "ask", "lane", "fixture-mac", '{"worktree":"lane","repo":"app"}', "asking"),
@@ -70,14 +70,40 @@ class CompletedPrCleanupTests(unittest.TestCase):
                 self.assertNotIn("app/dirty", (root / "cleanup-ask.md").read_text())
             self.assertEqual([call.args[0]["path"] for call in cleanup.call_args_list], [other])
 
+    def test_unavailable_board_blocks_specs_and_prevents_a_misleading_cleanup_report(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = {"path": str(root / "lane"), "class": "finished", "comment": "完了", "git": {"dirty": 1}}
+            source = root / "scan.json"
+            source.write_text(json.dumps([row]))
+            state = root / "state.json"
+            args = ["--from", str(source), "--state-file", str(state), "--inbox", str(root / "inbox"),
+                    "--ask-answers", str(root / "answers"), "--decisions-file", str(root / "decisions"),
+                    "--verdicts", str(root / "verdicts"), "--rm-specs"]
+            for board in (root / "missing.sqlite", root / "bad.sqlite"):
+                if board.name == "bad.sqlite":
+                    board.write_text("invalid SQLite database")
+                with (self.subTest(board=board.name),
+                      patch.dict("os.environ", {"ORCA_BOARD_DB": str(board), "TRIAGE_HOLDS": str(root / "holds.sqlite")}),
+                      redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+                    self.assertEqual(scan_sessions.main(args), 0)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn("ボードの後追い・保留・ask を照合できない", err.getvalue())
+                    with self.assertRaisesRegex(ValueError, "ボードの後追い・保留・ask を照合できない"):
+                        hourly_read.write_cleanup_ask([row], [], root, state_file=state)
+                    self.assertFalse((root / "cleanup-ask.json").exists())
+
     def test_remote_cleanup_checkpoint_rechecks_commitments_added_after_the_request(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             board = root / "board.sqlite3"
+            with closing(sqlite3.connect(board)) as db, db:
+                db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
             row = {"path": "/fixture/lane", "environment": "paired-mac", "orca_identity": "fixture",
                    "class": "finished", "scanned_at": "2026-12-21T00:00:00Z", "agent_ownership_observed": True,
                    "pr": {"number": 1, "state": "MERGED", "repository": "acme/app"}}
             fixture = """
+from contextlib import closing
 import json
 import sqlite3
 import sys
@@ -86,8 +112,7 @@ configuration = json.loads(sys.stdin.readline())
 assert configuration["board_checkpoint"]
 print(json.dumps({"ready": True, "board_checkpoint": True}), flush=True)
 assert json.loads(sys.stdin.readline())["action"] == "remove"
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
+with closing(sqlite3.connect(sys.argv[1])) as db, db:
     db.execute("INSERT INTO commitment VALUES ('late', 'follow_up', '/fixture/lane', 'lead-mac', '{}', 'open')")
 print(json.dumps({"checkpoint": "board"}), flush=True)
 decision = json.loads(sys.stdin.readline())

@@ -3358,6 +3358,10 @@ BOARD_LOOKUP_FAILED = "ボードの後追い・保留・ask を照合できな�
 BOARD_CLEANUP_REASONS = (OPEN_BOARD_ITEM, BOARD_LOOKUP_FAILED)
 
 
+class BoardCleanupUnavailable(ValueError):
+    pass
+
+
 def board_cleanup_blockers(commitments: list[dict], row: dict, tabs: set[str],
                            known_tabs: Collection[tuple[str | None, str]]) -> list[str]:
     names = handoff_names(row)
@@ -3384,7 +3388,7 @@ def board_cleanup_by_row(rows: list[dict], state_file: Path,
     try:
         items = open_cleanup_commitments(state_file)
     except (ImportError, OSError, ValueError, sqlite3.Error) as error:
-        return {row_identity(row): [f"{BOARD_LOOKUP_FAILED}（{error}）"] for row in rows}
+        raise BoardCleanupUnavailable(f"{BOARD_LOOKUP_FAILED}（{error}）") from error
     if not items:
         return {}
     tabs_by_row = {row_identity(row): {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
@@ -3439,7 +3443,10 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
                 if request.get("closed_at") is None]
     tabs_in_scan = {*known_tabs, *((row.get("environment"), term["handle"]) for row in rows
                                    for term in row.get("terminals") or [] if term.get("handle"))}
-    board_protected = board_cleanup_by_row(rows, state_file, tabs_in_scan)
+    try:
+        board_protected = board_cleanup_by_row(rows, state_file, tabs_in_scan)
+    except BoardCleanupUnavailable as error:
+        board_protected = {row_identity(row): [str(error)] for row in rows}
 
     current_holds = active_holds(now)
     holds_by_worktree: dict[tuple[str | None, str], list[dict]] = {}
