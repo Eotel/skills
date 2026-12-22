@@ -78,6 +78,7 @@ import ask_state
 import codex_inputs
 from commitment_store import CommitmentWriteError
 import inbox_read
+import hourly_delivery
 import hourly_runtime
 import hourly_state
 import json_output
@@ -1493,6 +1494,12 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     reports = late_reports(after)
     facts = ["—— 送る直前に道具が足した事実 ——",
              f"走査の開始後に届いた報告: {len(reports)} 件" + ("" if reports else "（なし）"), *reports]
+    if refs := getattr(args, "delivery", []):
+        if read_dir is None:
+            raise ValueError("送達対象には --read-dir でこの回の保存先を指定してください")
+        logs = hourly_delivery.Logs(inbox, args.board_events.expanduser(), inbox_read.answers_path())
+        selected = hourly_delivery.selection(read_dir, refs, logs=logs)
+        facts.append("\n\n".join(map(hourly_delivery.message, selected)))
     lead_now = lead_state(args.claude_projects.expanduser(), args.lead_worktree, args.orca) if args.lead_worktree else None
     if lead_now:
         facts.append(lead_now)
@@ -1660,6 +1667,8 @@ def main(argv: list[str] | None = None) -> int:
     send_command.add_argument("--seen", action="append", default=[], metavar="ID",
                               help="a report or answered ask the body already reflects, by its id or first 8+ "
                                    "characters, taken off the reasons not to send; repeat per id")
+    send_command.add_argument("--delivery", action="append", default=[], metavar="REF",
+                              help="この回の ask または tracker 差分を本文に追加する（項目ごとに指定）")
     send_command.add_argument("--force", action="store_true",
                               help="send past every check: a later scheduled run, another tab's reports, "
                                    "answers to the asks the body names, removal targets' new reports, and the "
