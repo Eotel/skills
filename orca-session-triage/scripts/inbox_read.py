@@ -1404,20 +1404,23 @@ def held_until_signal(me: str, holds: Path) -> dict[str, str]:
             and row["status"] in ("staged", "active")}
 
 
-def sends_to(me: str, handles: set[str], events: Path) -> dict[str, list[datetime]]:
-    """When this tab sent to each of `handles`, from the send records in orca-board's event log."""
-    found: dict[str, list[datetime]] = {handle: [] for handle in handles}
+def sends_to(me: str, handles: set[str], events: Path) -> dict[str, list[tuple[datetime, str]]]:
+    found: dict[str, list[tuple[datetime, str]]] = {handle: [] for handle in handles}
     if not events.exists():
         return found
-    mine = json.dumps(me).encode()
+    board = "三浦さん（ボード）"
+    markers = {json.dumps(sender, ensure_ascii=ascii_only).encode()
+               for sender in (me, board) for ascii_only in (True, False)}
     with events.open("rb") as stream:
         for raw in stream:
-            if mine not in raw:
+            if not any(marker in raw for marker in markers):
                 continue
             item = entry(raw)
-            if (item and item.get("type") == "send" and item.get("from") == me and item.get("to") in found
+            if (item and item.get("type") == "send" and (sender := item.get("from")) in (me, board)
+                    and item.get("to") in found
                     and (sent := asked_at(item))):
-                found[item["to"]].append(sent)
+                reply = "のボードの回答への返事" if sender == board else "の send への返事"
+                found[item["to"]].append((sent, reply))
     return found
 
 
@@ -1430,8 +1433,8 @@ def last_reports(inbox: Path, end: int) -> dict[str, dict]:
 
 def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> list[str | None]:
     """Why this tab waits on each info of `items` (None for the rest): the lane is on hold until this tab's release
-    signal, or the info is the lane's first report since this tab last sent to it. `previous` holds each lane's
-    report before `items`."""
+    signal, or the info is the lane's first report since this tab or the board last sent to it. `previous` holds
+    each lane's report before `items`."""
     held = held_until_signal(me, holds_path())
     sends = sends_to(me, {str(item["handle"]) for item in items if item.get("handle")}, events_path())
     reasons: list[str | None] = []
@@ -1440,12 +1443,13 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
         if handle and item.get("kind") == "info":
             reported, since = asked_at(item), previous.get(handle)
             since_at = asked_at(since) if since else None
-            replied = [sent for sent in sends.get(handle, [])
+            replied = [(sent, source) for sent, source in sends.get(handle, [])
                        if (reported is None or sent <= reported) and (since_at is None or sent > since_at)]
             if handle in held:
                 reason = f"待機 {held[handle]} の解除待ち"
             elif replied:
-                reason = f"{max(replied).astimezone():%H:%M} の send への返事"
+                sent, reply = max(replied, key=itemgetter(0))
+                reason = f"{sent.astimezone():%H:%M} {reply}"
         if handle:
             previous[handle] = item
         reasons.append(reason)

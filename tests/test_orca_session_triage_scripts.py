@@ -14727,6 +14727,31 @@ class InboxReadTests(unittest.TestCase):
             f"2 件: {at(12)} info h term_held id=問い 3 の調べ  問い 3 の調べ  [待機 h1 の解除待ち]"
             f" ｜ {at(14)} info h term_asked id=問い 4 の調べ  問い 4 の調べ  [{sent:%H:%M} の send への返事]"])
 
+    def test_watch_shows_only_the_first_info_after_the_boards_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
+            events = Path(root) / "events.jsonl"
+            sent = datetime(2026, 12, 21, 10, tzinfo=timezone(timedelta(hours=9))).astimezone()
+            handle = "term_worker"
+            reports = [
+                {"id": f"info-{minute}", "kind": "info", "host": "fixture", "worktree": "worker", "handle": handle,
+                 "ts": (sent + timedelta(minutes=minute)).isoformat(), "text": message}
+                for minute, message in [(-1, "着手"), (1, "回答を確認しました"), (2, "調査中です")]
+            ]
+            write_jsonl(inbox, reports)
+            cursor.write_text("0\n")
+            write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle, "ts": sent.isoformat()}])
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                           "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
+                           "ORCA_TERMINAL_HANDLE": "term_lead"}
+            with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertIn("回答を確認しました", out.getvalue())
+        self.assertIn(f"[{sent:%H:%M} のボードの回答への返事]", out.getvalue())
+
     def test_watch_can_end_at_its_first_notice_without_repeating_a_reminder(self) -> None:
         # A background command has no deadline in a local session and wakes the tab when it ends.
         with tempfile.TemporaryDirectory() as root:
