@@ -243,11 +243,19 @@ def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *, l
         return False
 
 
-def verify_completion_basis(row: dict, live_comment: str | None, *, require_basis: bool) -> None:
+def verify_completion_basis(row: dict, live_comment: str | None, *, require_basis: bool,
+                            inbox: Path | None = None, answers_file: Path | None = None) -> bool:
     if scan_sessions.NOT_COMPLETED_COMMENT.search(live_comment or ""):
         raise ValueError("Orca のコメントが未完了を示している")
-    if require_basis and not (scan_sessions.completed_comment(live_comment) or scan_sessions.done_report_matches_row(row)):
+    if inbox is not None:
+        reports = scan_sessions.inbox_reports(inbox, answers_file) if inbox.exists() else {}
+        refreshed = scan_sessions.with_inbox([{k: v for k, v in row.items() if k != "inbox"}], reports)[0]
+        has_done = scan_sessions.done_report_matches_row(refreshed)
+    else:
+        has_done = scan_sessions.done_report_matches_row(row)
+    if require_basis and not (scan_sessions.completed_comment(live_comment) or has_done):
         raise ValueError("作業場の完了報告または完了コメントを再確認できない")
+    return has_done
 
 
 def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, owner: Owner | None = None, *,
@@ -332,8 +340,12 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         handles = {handle for tab in live if isinstance(handle := tab.get("handle"), str) and handle}
         fresh = check_pending()
         require_basis = no_pr_finished and bool(row.get("completed_without_agent"))
+        answers_path = Path(args.ask_answers).expanduser()
+        has_done_report = False
         if no_pr_finished:
-            verify_completion_basis(fresh, live_workspace.get("comment"), require_basis=require_basis)
+            has_done_report = verify_completion_basis(fresh, live_workspace.get("comment"),
+                                                      require_basis=require_basis, inbox=inbox,
+                                                      answers_file=answers_path)
         cards = {card.get("handle") for card in fresh.get("done_cards") or []}
         candidates = set(scan_sessions.close_candidates(fresh)) | cards
         if len(handles) != len(live) or handles - candidates or (done_handle and done_handle not in handles):
@@ -375,7 +387,9 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         current_workspace = workspace()
         current_head = current_workspace.get("head")
         if no_pr_finished:
-            verify_completion_basis(fresh, current_workspace.get("comment"), require_basis=require_basis)
+            has_done_report = verify_completion_basis(fresh, current_workspace.get("comment"),
+                                                      require_basis=require_basis, inbox=inbox,
+                                                      answers_file=answers_path)
         if (head is not None and current_head != head) or host.terminals(environment, path):
             raise ValueError("HEAD が変わったか端末が残っている")
         assert owner is not None
@@ -386,7 +400,7 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
                                           "expected_repo": expected_repo}
             if no_pr_finished:
                 payload["require_completion_basis"] = require_basis
-                payload["has_done_report"] = scan_sessions.done_report_matches_row(fresh)
+                payload["has_done_report"] = has_done_report
             owner(payload)
         except ValueError as error:
             if receipt:
@@ -421,8 +435,13 @@ def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation
     pr = operation.get("pr")
     expected_repo = operation.get("expected_repo")
     checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=False)
+    if checked != operation["head"] or host.terminals(None, path):
+        _NEEDS_ARCHIVE.pop((path, checked), None)
+        raise ValueError("HEAD が変わったか端末が残っている")
     if _NEEDS_ARCHIVE.pop((path, checked), False):
         checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=True)
+        if checked != operation["head"] or host.terminals(None, path):
+            raise ValueError("HEAD が変わったか端末が残っている")
     if checked != operation["head"] or host.terminals(None, path):
         raise ValueError("HEAD が変わったか端末が残っている")
     status = rm_check.git(path, "status", "--porcelain", "-z")

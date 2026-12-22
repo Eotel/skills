@@ -119,7 +119,10 @@ class CompletedPrCleanupTests(unittest.TestCase):
         by_done = {**base, "inbox": {"done": {"at": "2026-12-20T00:00:00Z", "text": "done"}}}
         by_comment = {**base, "comment": "作業完了"}
         incomplete_comment = {**base, "comment": "Backlog返信は未完了"}
+        partial_comment = {**base, "comment": "調査完了。修正はこれから"}
         after_complete_comment = {**base, "comment": "削除完了後に確認"}
+        reused_done = {**base, "git": {"dirty": 0, "unpushed": 0, "head_at": "2026-12-21T00:00:00Z"},
+                       "inbox": {"done": {"at": "2026-12-20T00:00:00Z", "text": "old done"}}}
         other_mac_done = {**base, "inbox": {"done": {"at": "2026-12-20T00:00:00Z", "host": "other-mac", "text": "done"}}}
         remote_done = {**base, "environment": "mbp16", "comment": "完了: 作業済み",
                        "git": {"dirty": None, "unpushed": None}}
@@ -129,17 +132,17 @@ class CompletedPrCleanupTests(unittest.TestCase):
         with_keep = {**by_comment, "comment": "完了だが残す"}
         with_agent = {**by_done, "terminals": [{"handle": "term_a", "agent": "claude"}]}
         rows = scan_sessions.mark_completed_without_agent([
-            by_done, by_comment, incomplete_comment, after_complete_comment, other_mac_done,
-            remote_done, dirty, unpushed, with_ask, with_keep, with_agent,
+            by_done, by_comment, incomplete_comment, partial_comment, after_complete_comment,
+            reused_done, other_mac_done, remote_done, dirty, unpushed, with_ask, with_keep, with_agent,
         ])
         self.assertEqual(
             [row["class"] for row in rows],
             ["finished", "finished", "stalled", "stalled", "stalled",
-             "finished", "stalled", "stalled", "stalled", "stalled", "stalled"],
+             "stalled", "stalled", "finished", "stalled", "stalled", "stalled", "stalled", "stalled"],
         )
         self.assertTrue(pr_cleanup.removable_finished(rows[0]))
         self.assertTrue(pr_cleanup.removable_finished(rows[1]))
-        self.assertTrue(pr_cleanup.removable_finished(rows[5]))
+        self.assertTrue(pr_cleanup.removable_finished(rows[7]))
 
     def test_backlog_follow_up_hold_blocks_worktree_without_tabs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -157,7 +160,7 @@ class CompletedPrCleanupTests(unittest.TestCase):
                     "instruction TEXT, created_at REAL, alert_after REAL, status TEXT, released_at REAL)"
                 )
                 conn.execute(
-                    "INSERT INTO holds VALUES ('h1', 'term_gone', NULL, 'backlog-comment', 'KEY-1', "
+                    "INSERT INTO holds VALUES ('h1', 'term_gone', 'local', 'backlog-comment', 'KEY-1', "
                     "'watch', ?, 'follow-up:backlog:KEY-1:123 reply', 100.0, 200.0, 'active', NULL)",
                     (f"worktree:{wt}",),
                 )
@@ -171,13 +174,29 @@ class CompletedPrCleanupTests(unittest.TestCase):
             self.assertEqual(marked[0]["class"], "blocked")
             self.assertTrue(any("保留中:" in b for b in marked[0]["cleanup_blockers"]))
 
-    def test_live_comment_change_to_incomplete_blocks_preview_and_removal(self) -> None:
-        row = {"path": "/w/app/lane", "repo": "app", "class": "finished", "completed_without_agent": True}
-        with self.assertRaisesRegex(ValueError, "未完了"):
-            pr_cleanup.verify_completion_basis(row, "Backlog返信は未完了", require_basis=True)
-        with self.assertRaisesRegex(ValueError, "再確認できない"):
-            pr_cleanup.verify_completion_basis(row, "作業メモのみ", require_basis=True)
-        pr_cleanup.verify_completion_basis(row, "完了: 対応済み", require_basis=True)
+    def test_live_comment_change_and_live_inbox_reverify_completion_basis(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inbox = root / "inbox.jsonl"
+            local_host = scan_sessions.socket.gethostname()
+            inbox.write_text(
+                json.dumps({"kind": "done", "repo": "app", "worktree": "lane", "host": local_host,
+                            "ts": "2026-12-20T01:00:00Z", "text": "local done"}) + "\n"
+                + json.dumps({"kind": "done", "repo": "app", "worktree": "lane", "host": "mbp16",
+                              "ts": "2026-12-21T01:00:00Z", "text": "remote done"}) + "\n",
+                encoding="utf-8",
+            )
+            row = {"path": "/w/app/lane", "repo": "app", "class": "finished", "completed_without_agent": True,
+                   "inbox": {"done": {"at": "2026-12-20T01:00:00Z", "host": local_host, "text": "local done"}}}
+            # Newer report from another Mac must not shadow local Mac's done report.
+            self.assertTrue(pr_cleanup.verify_completion_basis(row, "", require_basis=True, inbox=inbox))
+            # Emptying inbox removes the saved done basis.
+            inbox.write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "再確認できない"):
+                pr_cleanup.verify_completion_basis(row, "", require_basis=True, inbox=inbox)
+            with self.assertRaisesRegex(ValueError, "未完了"):
+                pr_cleanup.verify_completion_basis(row, "Backlog返信は未完了", require_basis=True)
+            pr_cleanup.verify_completion_basis(row, "完了: 対応済み", require_basis=True, inbox=inbox)
 
     def test_no_pr_finished_worktree_archives_records_and_removes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -267,6 +286,25 @@ class CompletedPrCleanupTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Compose"):
                     pr_cleanup.remove_locked(row, host, "identity:wt", {"pr": None, "head": head})
             self.assertTrue((wt / ".yomiyasu/note.txt").exists())
+            # Case 3: new terminal appearing before archive keeps .yomiyasu untouched
+            result_records_only = {"worktree": str(wt), "ok": False, "blockers": [], "processes": [], "containers": [],
+                                   "review": [".yomiyasu/ (not in main checkout)"],
+                                   "records": [{"path": ".yomiyasu/", "kind": "notes"}],
+                                   "held": [], "reasons": ["work record to move with --archive-scratch: .yomiyasu/ (notes)"],
+                                   "checkout": {"head": head, "unpushed": 0}}
+            seen_cmds: list[list[str]] = []
+
+            def track_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(argv)
+                return subprocess.CompletedProcess(argv, 1, json.dumps(result_records_only, indent=2) + "\n", "")
+
+            with (patch.object(pr_cleanup.subprocess, "run", side_effect=track_run),
+                  patch.object(host, "terminals", return_value=[{"handle": "term_new"}])):
+                with self.assertRaisesRegex(ValueError, "端末が残っている"):
+                    pr_cleanup.remove_locked(row, host, "identity:wt", {"pr": None, "head": head})
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertNotIn("--archive-scratch", seen_cmds[0])
+            self.assertTrue((wt / ".yomiyasu/note.txt").exists())
             # Also verify rm_check.archive_movers / holds_only_records directly refuse containers
             self.assertEqual(rm_check.archive_movers(wt, {**result_container, "uncommitted": []}, (".yomiyasu/",)), [])
             self.assertFalse(rm_check.holds_only_records({**result_container, "uncommitted": []}, (".yomiyasu/",)))
@@ -291,7 +329,7 @@ class CompletedPrCleanupTests(unittest.TestCase):
                 "version": 1, "left": {}, "questions": {}, "handoffs": {},
                 "presented": {
                     "remove:local::/w/app/unanswered": {"text": "作業場 unanswered を削除してよいか"},
-                    "user:db-lane::waiting-db": {"text": "DB の列型をどうするか"},
+                    "user:db-lane::waiting-db": {"text": "DB の旧カラムは削除してよいですか？"},
                 },
             }), encoding="utf-8")
             rows = [
@@ -312,6 +350,7 @@ class CompletedPrCleanupTests(unittest.TestCase):
                 {"path": "/w/app/auto", "repo": "app", "class": "finished", "automation_blocker": "自動実行"},
             ]
             cf_lines = [
+                "/w/app/conditional: WORKTREE KEPT -> removal decision 2026-12-01T00:00:00Z 結果が出るまで残す",
                 "/w/repo1/lane: WORKTREE KEPT -> worktrees of other repositories remain inside: local-deps/a",
                 "/w/repo2/lane: WORKTREE KEPT -> 判断が要るファイル: .env",
                 "auto: WORKTREE KEPT -> 自動実行",
@@ -323,6 +362,7 @@ class CompletedPrCleanupTests(unittest.TestCase):
             self.assertEqual([item["path"] for item in data["indefinite_retain"]], ["/w/app/retained"])
             self.assertEqual([item["path"] for item in data["unanswered_removal"]], ["/w/app/unanswered"])
             kept_by_path = {item["path"]: item["reason"] for item in data["kept_worktrees"]}
+            self.assertNotIn("/w/app/conditional", kept_by_path)
             self.assertIn("local-deps/a", kept_by_path["/w/repo1/lane"])
             self.assertIn(".env", kept_by_path["/w/repo2/lane"])
             self.assertIn("未 commit 2 件", kept_by_path["/w/app/dirty-done"])

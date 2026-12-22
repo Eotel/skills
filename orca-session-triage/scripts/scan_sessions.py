@@ -3003,6 +3003,12 @@ def inbox_reports(path: Path, answers_file: Path | None = None) -> InboxReports:
                 held["ask"]["id"] = item["id"]
                 if answered := ask_answer(item, answers):
                     held["ask"]["answered"] = answered
+        if item["kind"] == "done":
+            host_key = f"done@{(item.get('host') or '').lower().removesuffix('.local')}"
+            prev = held.get(host_key)
+            if prev is None or at >= (parse_time(prev["at"]) or EPOCH):
+                held[host_key] = {"at": item["ts"], "host": item.get("host"),
+                                  "text": (item.get("text") or "")[-JEV_MAX_CHARS:]}
     return reports
 
 
@@ -3028,6 +3034,13 @@ def with_inbox(rows: list[dict], reports: InboxReports) -> list[dict]:
         found = [reports.get((repo, name)) or {} for repo in row_repos(row)]
         inbox = {kind: max(held, key=lambda report: parse_time(report["at"]) or EPOCH)
                  for kind in INBOX_KINDS if (held := [f[kind] for f in found if kind in f])}
+        hosts = row_hosts(row)
+        host_dones = [report for f in found for key, report in f.items()
+                      if key.startswith("done@")
+                      and (host_key in hosts if (host_key := key.removeprefix("done@"))
+                           else not row.get("environment"))]
+        if host_dones:
+            inbox["done"] = max(host_dones, key=lambda report: parse_time(report["at"]) or EPOCH)
         if "info" in inbox and not ((began := last_instruction_at(row))
                                     and (parse_time(inbox["info"]["at"]) or EPOCH) > began):
             del inbox["info"]
@@ -3219,8 +3232,13 @@ def hold_worktree(hold: Mapping) -> str | None:
     return None
 
 
+def _hold_env(hold: Mapping) -> str | None:
+    env = hold.get("environment")
+    return None if not env or env == "local" else str(env)
+
+
 def active_holds(now: datetime) -> dict[tuple[str | None, str], dict]:
-    return {(hold.get("environment") or None, hold["handle"]): hold for hold in active_hold_records(now)}
+    return {(_hold_env(hold), hold["handle"]): hold for hold in active_hold_records(now)}
 
 
 def non_worktree_blocker(directory: Path) -> str | None:
@@ -3316,7 +3334,7 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     holds_by_worktree: dict[tuple[str | None, str], list[dict]] = {}
     for hold in active_hold_records(now):
         if wt := hold_worktree(hold):
-            env = hold.get("environment") or None
+            env = _hold_env(hold)
             holds_by_worktree.setdefault((env, wt), []).append(hold)
             if not env:
                 try:
@@ -4791,12 +4809,17 @@ def recorded_restore_checkouts(decisions_file: Path) -> dict[Path, list[int | st
     return observed
 
 
-NOT_COMPLETED_COMMENT = re.compile(r"未完了|完了(?:前|後|待ち|まで|していな|しな|せず|の連絡待ち)")
-COMPLETED_COMMENT = re.compile(r"(?<![未不])完了(?:済み|済|報告送信済み|報告済み)?(?=$|[\s:：。、・（(）)\]])")
+NOT_COMPLETED_COMMENT = re.compile(
+    r"未完了|これから|未着手|残作業あり|完了(?:前|後|待ち|まで|していな|しな|せず|の連絡待ち)"
+)
+COMPLETED_COMMENT = re.compile(
+    r"^(?:作業)?完了(?:済み|済|報告送信済み|報告済み)?(?=$|[\s:：。、・（(）)\]])"
+    r"|(?:^|[\s。、・])完了報告(?:送信)?済み(?=$|[\s。、・（(])"
+)
 
 
 def completed_comment(comment: str | None) -> bool:
-    """An explicit completion marker in the worktree's Orca comment; excludes 未完了, 完了後, keep notes, and markers."""
+    """An explicit overall-completion marker in the worktree's Orca comment."""
     text = (comment or "").strip()
     if not text or keep_note(text) or text.startswith(("要判断", "判断保留", "待ち")):
         return False
@@ -4816,14 +4839,21 @@ def row_hosts(row: Mapping) -> set[str]:
 
 
 def done_report_matches_row(row: Mapping) -> bool:
-    """Whether the row's inbox `done` report came from this row's own Mac."""
+    """Whether the row's inbox `done` report belongs to this Mac and is not older than the current HEAD commit."""
     done = (row.get("inbox") or {}).get("done")
     if not isinstance(done, dict):
         return False
     host = done.get("host")
-    if not isinstance(host, str) or not host.strip():
-        return not row.get("environment")
-    return host.lower().removesuffix(".local") in row_hosts(row)
+    if isinstance(host, str) and host.strip():
+        if host.lower().removesuffix(".local") not in row_hosts(row):
+            return False
+    elif row.get("environment"):
+        return False
+    done_at = parse_time(done.get("at"))
+    head_at = parse_time((row.get("git") or {}).get("head_at"))
+    if done_at is not None and head_at is not None and head_at > done_at:
+        return False
+    return True
 
 
 def completed_without_agent(row: dict) -> bool:
@@ -5237,14 +5267,8 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
                 print(f"{name}: {line}")
             else:
                 print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
-    name_counts: dict[str, int] = {}
-    for row in completed_worktrees:
-        name = row_name(row)
-        name_counts[name] = name_counts.get(name, 0) + 1
     for row in sorted(completed_worktrees, key=lambda item: (not item.get("done_cards"), not item.get("environment"))):
-        name = row_name(row)
-        label = row_identity(row) if name_counts.get(name, 0) > 1 else name
-        pr_cleanup.cleanup(row, args, host, label=label)
+        pr_cleanup.cleanup(row, args, host, label=row_identity(row))
     return 1 if refused else 0
 
 

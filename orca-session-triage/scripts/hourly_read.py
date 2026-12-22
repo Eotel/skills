@@ -769,7 +769,6 @@ TRANSIENT_KEPT_REASONS = (
 RETAIN_CONDITION = re.compile(
     r"まで|次第|たら|れば|なら|完了後|配備後|確認後|反映後|終了後|待ち|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}"
 )
-REMOVAL_ASK_TEXT = re.compile(r"作業場.{0,20}(?:消|削除|片付|閉じ)|(?:消してよい|削除してよい|片付け|閉じてもよい)")
 
 
 def _row_display_label(row: dict) -> str:
@@ -779,32 +778,19 @@ def _row_display_label(row: dict) -> str:
     return f"{row['environment']}::{qualified}" if row.get("environment") else qualified
 
 
-def _is_removal_presented_key(key: str, presented_map: dict[str, dict]) -> bool:
-    if key.startswith("remove:"):
-        return True
-    entry = presented_map.get(key)
-    if isinstance(entry, dict):
-        return bool(REMOVAL_ASK_TEXT.search(str(entry.get("text") or "")))
-    return False
+def _is_removal_presented_key(key: str) -> bool:
+    return key.startswith("remove:")
 
 
 def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
                       state_file: Path | None = None) -> dict[str, list[dict[str, str]]]:
     """Collect indefinite retain decisions, unanswered removal asks, and kept worktrees for one batched ask."""
-    presented_map: dict[str, dict] = {}
-    if state_file is not None:
-        raw_state = scan_sessions.read_document(state_file)
-        if raw_state:
-            try:
-                loaded = json.loads(raw_state)
-                if isinstance(loaded, dict) and isinstance(loaded.get("presented"), dict):
-                    presented_map = loaded["presented"]
-            except ValueError:
-                pass
+    _ = state_file
     indefinite_retain: list[dict[str, str]] = []
     unanswered_removal: list[dict[str, str]] = []
     kept_worktrees: list[dict[str, str]] = []
     seen_retain: set[str] = set()
+    conditional_retain: set[str] = set()
     seen_unanswered: set[str] = set()
     by_identity: dict[str, dict] = {}
     by_name: dict[str, list[dict]] = {}
@@ -822,9 +808,9 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
         label = _row_display_label(row)
         path = str(row.get("path") or "")
         decision = row.get("removal_decision")
-        if decision and not decision.get("allows_removal") and not decision.get("after"):
+        if decision and not decision.get("allows_removal"):
             answer = str(decision.get("answer") or "")
-            if not RETAIN_CONDITION.search(answer):
+            if not decision.get("after") and not RETAIN_CONDITION.search(answer):
                 seen_retain.add(identity)
                 indefinite_retain.append({
                     "identity": identity,
@@ -834,8 +820,10 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
                     "decided_at": str(decision.get("decided_at") or ""),
                     "answer": truncate_text(answer, 160),
                 })
+            else:
+                conditional_retain.add(identity)
         presented = [b.removeprefix("提示済み・未回答 ") for b in blockers if b.startswith("提示済み・未回答 ")]
-        removal_keys = [key for key in presented if _is_removal_presented_key(key, presented_map)]
+        removal_keys = [key for key in presented if _is_removal_presented_key(key)]
         if removal_keys and shown not in ("working", "in_progress"):
             seen_unanswered.add(identity)
             unanswered_removal.append({
@@ -847,7 +835,6 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
                 "pr": str((row.get("pr") or {}).get("state") or "-"),
             })
     seen_kept: set[str] = set()
-    used_for_name: dict[str, int] = {}
     for line in close_finished_lines:
         if ": WORKTREE KEPT -> " not in line:
             continue
@@ -859,16 +846,12 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
             candidates = by_name.get(token) or []
             if len(candidates) == 1:
                 row = candidates[0]
-            elif len(candidates) > 1:
-                index = used_for_name.get(token, 0)
-                if index < len(candidates):
-                    row = candidates[index]
-                    used_for_name[token] = index + 1
         if row is not None:
             identity = scan_sessions.row_identity(row)
             if row.get("main") or row.get("automation_blocker"):
                 continue
-            if identity in seen_retain or identity in seen_unanswered or identity in seen_kept:
+            if (identity in seen_retain or identity in conditional_retain
+                    or identity in seen_unanswered or identity in seen_kept):
                 continue
             seen_kept.add(identity)
             kept_worktrees.append({
@@ -891,7 +874,8 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
         if row.get("main") or row.get("automation_blocker"):
             continue
         identity = scan_sessions.row_identity(row)
-        if identity in seen_retain or identity in seen_unanswered or identity in seen_kept:
+        if (identity in seen_retain or identity in conditional_retain
+                or identity in seen_unanswered or identity in seen_kept):
             continue
         blockers = row.get("cleanup_blockers") or []
         if "指揮の作業場" in blockers:
