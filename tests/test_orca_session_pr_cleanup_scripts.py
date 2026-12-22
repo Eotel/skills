@@ -1,6 +1,6 @@
 import argparse
 from collections.abc import Callable
-from contextlib import nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, closing, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -27,31 +27,83 @@ class CompletedPrCleanupTests(unittest.TestCase):
             root = Path(directory)
             board = root / "board.sqlite3"
             path = str(root / "lane")
-            with sqlite3.connect(board) as db:
+            other = str(root / "other")
+            with closing(sqlite3.connect(board)) as db, db:
                 db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
-                db.executemany("INSERT INTO commitment VALUES (?, ?, ?, NULL, '{}', ?)", [
-                    ("a", "ask", path, "asking"), ("b", "hold", path, "open"), ("c", "follow_up", path, "open"),
-                    ("d", "follow_up", path, "closed"), ("e", "ask", str(root / "other"), "open")])
+                db.executemany("INSERT INTO commitment VALUES (?, ?, ?, ?, ?, ?)", [
+                    ("a", "ask", "lane", "fixture-mac", '{"worktree":"lane","repo":"app"}', "asking"),
+                    ("b", "hold", None, None, json.dumps({"worktree": path}), "open"),
+                    ("c", "follow_up", "lane", "fixture-mac", '{"worktree":"lane","repo":"app"}', "open"),
+                    ("d", "follow_up", other, None, "{}", "closed"),
+                    ("e", "follow_up", str(root / "dirty"), None, "{}", "open"),
+                ])
             source = root / "scan.json"
-            row = {"path": path, "class": "finished", "orca_identity": "fixture", "agent_ownership_observed": True}
-            source.write_text(json.dumps([row]))
+            row = {"path": path, "repo": "app", "class": "finished", "orca_identity": "fixture",
+                   "agent_ownership_observed": True, "pr": {"number": 1, "state": "MERGED"}}
+            source.write_text(json.dumps([row, {**row, "path": other, "orca_identity": "other"}]))
             args = ["--from", str(source), "--state-file", str(root / "state.json"),
                     "--inbox", str(root / "inbox"), "--ask-answers", str(root / "answers"),
-                    "--decisions-file", str(root / "decisions"), "--verdicts", str(root / "verdicts"),
-                    "--close-finished"]
-            with (patch.dict("os.environ", {"ORCA_BOARD_DB": str(board), "TRIAGE_HOLDS": str(root / "holds.sqlite")}),
-                  patch.object(pr_cleanup, "cleanup_with_previous_keep") as cleanup, redirect_stdout(io.StringIO()) as out):
-                self.assertEqual(scan_sessions.main(args), 0)
-            cleanup.assert_not_called()
-            self.assertIn("ボードで未解決の ask a。ボードで未解決の hold b。ボードで未解決の follow_up c",
-                          out.getvalue())
+                    "--decisions-file", str(root / "decisions"), "--verdicts", str(root / "verdicts")]
+            with (patch.dict("os.environ", {"ORCA_BOARD_DB": str(board), "TRIAGE_HOST": "fixture-mac",
+                                            "TRIAGE_HOLDS": str(root / "holds.sqlite")}),
+                  patch.object(pr_cleanup, "cleanup_with_previous_keep", return_value=None) as cleanup):
+                for options, status in [(["--rm-specs"], 0), (["--rm-specs", "--row", "app/lane"], 1),
+                                        (["--close-finished"], 0)]:
+                    with (self.subTest(options=options), redirect_stdout(io.StringIO()) as out,
+                          redirect_stderr(io.StringIO()) as err):
+                        self.assertEqual(scan_sessions.main([*args, *options]), status)
+                        if options == ["--rm-specs"]:
+                            self.assertEqual(out.getvalue().splitlines(), [f"{other} 1"])
+                        else:
+                            self.assertEqual(out.getvalue(), "")
+                        for item in ("ask a", "hold b", "follow_up c"):
+                            self.assertIn(f"ボードで未解決の {item}", err.getvalue())
+                        self.assertNotIn("ボードで未解決の follow_up d", err.getvalue())
+                saved = [{**row, "cleanup_blockers": [f"提示済み・未回答 remove:{path}"]},
+                         {**row, "path": str(root / "dirty"), "comment": "完了", "git": {"dirty": 1}},
+                         {**row, "path": other, "comment": "完了", "git": {"dirty": 1}}]
+                count, _ = hourly_read.write_cleanup_ask(saved, [], root, state_file=root / "state.json")
+                self.assertEqual(count, 1)
+                result = json.loads((root / "cleanup-ask.json").read_text())
+                self.assertEqual(result["unanswered_removal"], [])
+                self.assertEqual([item["path"] for item in result["kept_worktrees"]], [other])
+                self.assertNotIn("app/dirty", (root / "cleanup-ask.md").read_text())
+            self.assertEqual([call.args[0]["path"] for call in cleanup.call_args_list], [other])
+
+    def test_unavailable_board_blocks_specs_and_prevents_a_misleading_cleanup_report(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = {"path": str(root / "lane"), "class": "finished", "comment": "完了", "git": {"dirty": 1}}
+            source = root / "scan.json"
+            source.write_text(json.dumps([row]))
+            state = root / "state.json"
+            args = ["--from", str(source), "--state-file", str(state), "--inbox", str(root / "inbox"),
+                    "--ask-answers", str(root / "answers"), "--decisions-file", str(root / "decisions"),
+                    "--verdicts", str(root / "verdicts"), "--rm-specs"]
+            for board in (root / "missing.sqlite", root / "bad.sqlite"):
+                if board.name == "bad.sqlite":
+                    board.write_text("invalid SQLite database")
+                with (self.subTest(board=board.name),
+                      patch.dict("os.environ", {"ORCA_BOARD_DB": str(board), "TRIAGE_HOLDS": str(root / "holds.sqlite")}),
+                      redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+                    self.assertEqual(scan_sessions.main(args), 0)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn("ボードの後追い・保留・ask を照合できない", err.getvalue())
+                    with self.assertRaisesRegex(ValueError, "ボードの後追い・保留・ask を照合できない"):
+                        hourly_read.write_cleanup_ask([row], [], root, state_file=state)
+                    self.assertFalse((root / "cleanup-ask.json").exists())
 
     def test_remote_cleanup_checkpoint_rechecks_commitments_added_after_the_request(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             board = root / "board.sqlite3"
-            row = {"path": "/fixture/lane", "environment": "paired-mac", "orca_identity": "fixture"}
+            with closing(sqlite3.connect(board)) as db, db:
+                db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
+            row = {"path": "/fixture/lane", "environment": "paired-mac", "orca_identity": "fixture",
+                   "class": "finished", "scanned_at": "2026-12-21T00:00:00Z", "agent_ownership_observed": True,
+                   "pr": {"number": 1, "state": "MERGED", "repository": "acme/app"}}
             fixture = """
+from contextlib import closing
 import json
 import sqlite3
 import sys
@@ -60,8 +112,7 @@ configuration = json.loads(sys.stdin.readline())
 assert configuration["board_checkpoint"]
 print(json.dumps({"ready": True, "board_checkpoint": True}), flush=True)
 assert json.loads(sys.stdin.readline())["action"] == "remove"
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
+with closing(sqlite3.connect(sys.argv[1])) as db, db:
     db.execute("INSERT INTO commitment VALUES ('late', 'follow_up', '/fixture/lane', 'lead-mac', '{}', 'open')")
 print(json.dumps({"checkpoint": "board"}), flush=True)
 decision = json.loads(sys.stdin.readline())
@@ -70,13 +121,29 @@ if decision["ok"]:
 print(json.dumps(decision), flush=True)
 """
 
-            def authorize() -> None:
-                scan_sessions.check_board_cleanup(row, root / "state.json")
+            def delivery(item: dict, orca: str,
+                         authorize: Callable[[], None]) -> AbstractContextManager[pr_cleanup.Owner]:
+                return pr_cleanup.hold_delivery([sys.executable, "-c", fixture, str(board)], item, None, orca, authorize)
 
-            with patch.dict("os.environ", {"ORCA_BOARD_DB": str(board)}), pr_cleanup.hold_delivery(
-                    [sys.executable, "-c", fixture, str(board)], row, None, "fixture-orca", authorize) as request:
-                with self.assertRaisesRegex(ValueError, "ボードで未解決の follow_up late"):
-                    request({"action": "remove"})
+            args = argparse.Namespace(state_file=root / "state.json", inbox=root / "inbox",
+                                      decisions_file=root / "decisions", ask_answers=root / "answers",
+                                      claude_projects=root / "projects", from_file=None,
+                                      cleanup_preview=False, close_finished=True)
+            host = close_tabs.OrcaTabs("fixture-orca")
+            head = "a" * 40
+            workspace = {"path": row["path"], "identity": {"key": row["orca_identity"]}, "head": head}
+            with (patch.dict("os.environ", {"ORCA_BOARD_DB": str(board), "TRIAGE_HOLDS": str(root / "holds.sqlite")}),
+                  patch.object(pr_cleanup, "delivery_lock", side_effect=delivery),
+                  patch.object(pr_cleanup.merged_pr_head, "gh_json", return_value={"state": "MERGED", "headRefOid": head}),
+                  patch.object(close_tabs, "moved_after_scan", return_value=[]),
+                  patch.object(host, "run", return_value={"worktree": workspace}),
+                  patch.object(host, "terminals", return_value=[]), patch.object(host, "agent_changes", return_value=[]),
+                  redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+                pr_cleanup.cleanup(row, args, host, label=scan_sessions.row_identity(row))
+                self.assertIn("ボードで未解決の follow_up late", err.getvalue())
+                count, _ = hourly_read.write_cleanup_ask([row], out.getvalue().splitlines(), root,
+                                                         state_file=args.state_file)
+                self.assertEqual(count, 0)
 
     def test_archive_retains_original_if_the_deadline_passes_before_removal(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
