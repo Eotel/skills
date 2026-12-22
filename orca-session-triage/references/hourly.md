@@ -798,7 +798,7 @@ once and allow notifications; a request from a terminal tab is refused.
 
 `customer-reply-generation.json` に入力のダイジェスト、検査結果、失敗・繰越の理由を記録する。入力が同じ検査済み成果物は再利用する。Codex の起動は 1 回の定時につき最大 2 件、1 件 45 秒まで。返信案は課題キー、依頼 ID、日時、入力にある添付の事実、敬称と所属、日本語の検査を通過したものだけキューに記録する。資料が依頼に対応するか、その内容を相手に共有してよいかは承認時に確認する。
 
-「顧客への未返信」にはキューの成果物と `human_check` を掲載する。`failed` または `deferred` の課題は、その課題の欄に `reason` を記載する。未処理のまま次回も対象になり、Stop hook は理由を照合してからその回の報告を許可する。投稿は `backlog-post` の既存の個別承認を使う。報告必須の課題は `--require-report` と `--prepare-report` で確認を作成する。
+「顧客への未返信」にはキューの成果物と `human_check` を掲載する。`failed` または `deferred` の課題は、その課題の欄に `reason` を記載する。前回の成果物はキューに保持される。自動生成した成果物は最新の入力に対する生成・検査を終えるまで未処理とし、Stop hook は理由を照合してその回の報告を許可する。生成記録ファイルを保存できない場合は、キューの各項目の `generation` を参照する。投稿は `backlog-post` の既存の個別承認を使う。報告必須の課題は `--require-report` と `--prepare-report` で確認を作成する。
 
 提示後に `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py` で提示記録を保存する。担当者が確認済みの成果物を記録する手順も同じコマンドを使う。
 - 回答案の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --draft-file <FILE>`（または `--draft`）

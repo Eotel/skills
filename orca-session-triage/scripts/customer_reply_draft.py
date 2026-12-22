@@ -216,7 +216,6 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
             generate: Generator = run_codex, check: DraftCheck = check_draft) -> dict[str, Any]:
     items = [item for item in queue.queue_items_from_document(document) if item["status"] != "excluded"]
     inputs = directory / "customer-reply-inputs"
-    inputs.mkdir(mode=0o700, parents=True, exist_ok=True)
     deadline = time.monotonic() + READ_BUDGET
     prepared: dict[str, tuple[dict[str, Any], Path, str]] = {}
     outcomes: dict[str, dict[str, Any]] = {}
@@ -230,6 +229,11 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
                                  "read_at": previous.get("read_at", ""), "reason": ""}
         if time.monotonic() >= deadline:
             state.update(status="deferred", reason="この回の Backlog 取得時間の上限に達しました。")
+            continue
+        try:
+            inputs.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError:
+            state["reason"] = "顧客依頼の固定入力を保存できませんでした。"
             continue
         try:
             state["read_at"] = stamp
@@ -250,11 +254,15 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
         key = item["key"]
         state = outcomes[key]
         cached = item.get("last_validated") or {}
-        artifact = None
+        artifact = item.get("artifact")
+        manual_draft = (isinstance(artifact, dict) and artifact.get("kind") == "reply_draft"
+                        and artifact.get("recorded_by") != queue.GENERATED_DRAFT_AUTHOR)
         try:
             if key in prepared:
                 data, input_path, digest = prepared[key]
-                if digest == cached.get("input_digest") and cached.get("artifact"):
+                if manual_draft and (not data["evidence"] or not data["recipient"] or digest == cached.get("input_digest")):
+                    state["status"] = "retained"
+                elif digest == cached.get("input_digest") and cached.get("artifact"):
                     artifact = dict(cached["artifact"])
                     state["status"] = "reused"
                 elif not data["evidence"] or not data["recipient"]:
@@ -274,10 +282,11 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
             state["reason"] = "Codex の生成または返信案の検査がタイムアウトしました。"
         except (OSError, ValueError, KeyError, TypeError) as error:
             state["reason"] = str(error) if type(error) is ValueError else "返信案の生成または検査に失敗しました。"
-        if artifact is not None:
+        if state["status"] in ("generated", "reused", "waiting") and artifact is not None:
             digest = queue.artifact_digest(artifact)
             assert digest is not None
-            artifact.update(digest=digest, recorded_at=artifact.get("recorded_at", stamp))
+            artifact.update(digest=digest, recorded_at=artifact.get("recorded_at", stamp),
+                            recorded_by=queue.GENERATED_DRAFT_AUTHOR)
             item["last_validated"] = {"input_digest": state["input_digest"], "artifact": artifact}
             state["artifact_digest"] = digest
             if artifact["kind"] == "reply_draft":
@@ -287,5 +296,8 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
               "codex_timeout_seconds": CODEX_TIMEOUT, "codex_calls": attempts,
               "counts": dict(Counter(state["status"] for state in outcomes.values())),
               "items": [outcomes[item["key"]] for item in items]}
-    json_output.emit(result, directory / "customer-reply-generation.json")
+    try:
+        json_output.emit(result, directory / "customer-reply-generation.json")
+    except OSError:
+        result["record_error"] = "生成記録を保存できませんでした。顧客依頼キューの generation を参照してください。"
     return result

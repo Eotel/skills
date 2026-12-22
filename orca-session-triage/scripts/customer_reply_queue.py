@@ -70,6 +70,7 @@ PLACEHOLDER_TEXT = frozenset((
 ))
 INVALID_NEXT_OWNERS = PLACEHOLDER_TEXT | frozenset(("担当なし", "担当者なし", "未割り当て"))
 MAX_PREVIOUS_PRESENTATIONS = 10
+GENERATED_DRAFT_AUTHOR = "customer-reply-draft"
 
 
 @dataclass(frozen=True)
@@ -669,17 +670,20 @@ def evaluate_item(
         artifact=artifact if not artifact_missing else None,
         key_blocks=key_blocks,
     )
-    missing = tuple([*artifact_missing, *presentation_missing])
     generation = item.get("generation") or {}
+    generation_delayed = generation.get("status") in ("failed", "deferred")
+    missing = [*artifact_missing, *presentation_missing]
+    if generation_delayed and isinstance(artifact, dict) and artifact.get("recorded_by") == GENERATED_DRAFT_AUTHOR:
+        missing.append("最新の入力に対する生成・検査")
     generation_delay_reported = (
-        artifact is None and generation.get("status") in ("failed", "deferred")
+        generation_delayed
         and key_blocks is not None and _report_contains_text(key_blocks.get(key, ""), generation.get("reason"))
     )
     return ItemEvaluation(
         key=key,
         kind=kind,
         status="processed" if not missing else "pending",
-        missing=missing,
+        missing=tuple(missing),
         artifact_kind=artifact_kind,
         presentation_channel=channel,
         generation_delay_reported=generation_delay_reported,

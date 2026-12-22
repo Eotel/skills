@@ -98,6 +98,54 @@ class CustomerReplyDraftTests(unittest.TestCase):
             self.assertEqual(report["items"][2]["status"], "deferred")
             self.assertIsNone(document["queue"][2]["artifact"])
 
+    def test_keeps_manually_recorded_drafts_when_no_draft_is_generated(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            previous = queue(directory / "previous")
+            path = directory / "customer-reply-candidates.json"
+            path.write_text(json.dumps(previous), encoding="utf-8")
+            draft_artifact = {"kind": "reply_draft", "draft": "確認した手順を添付しました。"}
+            customer_reply_queue.record_artifact(path, "DEMO-1", draft_artifact, now=NOW)
+            previous = customer_reply_queue.record_artifact(path, "DEMO-2", draft_artifact, now=NOW)
+            current = queue(directory / "current", previous)
+            customer_reply_draft.prepare(
+                current, directory / "current",
+                lambda item, _: snapshot(item["key"], result=item["key"] == "DEMO-2"),
+                Mock(side_effect=TimeoutError), Mock(),
+            )
+            for item in current["queue"][:2]:
+                self.assertEqual(item["artifact"]["draft"], draft_artifact["draft"])
+                self.assertIsNone(item["presentation"])
+            self.assertEqual(current["queue"][1]["generation"]["status"], "failed")
+
+    def test_generation_storage_errors_allow_the_hourly_report(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            backlog = directory / "backlog.stdout"
+            backlog.write_text("返信 DEMO-1 資料 | 2026/01/01 09:00 名前 comment-12「資料」 | 5分 | 担当 A\n",
+                               encoding="utf-8")
+            (directory / "customer-reply-inputs").touch()
+            (directory / "customer-reply-generation.json").mkdir()
+            reads = {"backlog-watch": {"exit_code": 0, "stdout": str(backlog)}, "tracker-gaps": {"exit_code": 1}}
+            emit = Mock()
+            hourly_read.report_customer_replies(reads, directory, NOW, emit, prepare_replies=True)
+            report = json.loads((directory / "customer-reply-candidates.json").read_text())
+            self.assertIn("固定入力を保存できません", report["queue"][0]["generation"]["reason"])
+            self.assertTrue(any("生成記録を保存できません" in call.args[0] for call in emit.call_args_list))
+
+    def test_retained_automatic_draft_stays_pending_until_fresh_input_is_checked(self) -> None:
+        item = {"key": "DEMO-1", "kind": "返信", "request_at": REQUEST_AT,
+                "artifact": {"kind": "reply_draft", "draft": "資料を添付しました。",
+                             "recorded_by": customer_reply_queue.GENERATED_DRAFT_AUTHOR},
+                "generation": {"status": "failed", "reason": "Backlog の取得がタイムアウトしました。"}}
+        item["presentation"] = {"channel": "report", "presented_at": NOW.isoformat(),
+                                "artifact_digest": customer_reply_queue.artifact_digest(item["artifact"])}
+        blocks = {"DEMO-1": item["artifact"]["draft"]}
+        result = customer_reply_queue.evaluate_item(item, key_blocks=blocks, run_started=NOW)
+        self.assertEqual(result.status, "pending")
+        self.assertIn("最新の入力に対する生成・検査", result.missing)
+        self.assertFalse(result.generation_delay_reported)
+
     def test_hourly_read_requires_each_failed_reason_in_the_correct_report_block(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)

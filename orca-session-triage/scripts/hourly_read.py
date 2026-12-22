@@ -538,6 +538,8 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
         outcome = customer_reply_draft.prepare(queue_document, directory)
         counts = "・".join(f"{status} {count}" for status, count in outcome["counts"].items()) or "対象なし"
         emit(f"顧客返信の生成 {counts} | Codex {outcome['codex_calls']} 回 | {directory / 'customer-reply-generation.json'}")
+        if outcome.get("record_error"):
+            emit(outcome["record_error"])
     evaluation = customer_reply_queue.evaluate_document(queue_document, decisions=decisions)
     queue_document["summary"] = evaluation.summary()
     json_output.emit(queue_document, destination)
