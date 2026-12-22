@@ -10,14 +10,14 @@ holding WORD. Every read marks an ask, or one of its questions, the answer recor
 scheduled run of the workspace due after this one that began, or that the precheck skipped because this run
 was still working: the later run owns the cursor and the handoff. `initialize` starts a new cursor at the
 current end only after the lead has handled all existing inbox entries.
-`watch` is the lead's watch: it prints every new ask, board answer and done, and each info the lead's tab
+`watch` is the lead's watch: it prints each new ask, board answer, hold release and done, and each info the lead's tab
 ($ORCA_TERMINAL_HANDLE) waits on: from a lane on hold until its release signal (send's hold
 records), or a lane's first report since the tab sent to it (send's records in orca-board's
 event log). It names each ask left unanswered for 15 minutes, once, gathers the lines of 30
 seconds into one line, and advances its own cursor once that line is out. `--exit-on-event`
 ends it there, for a background command started again each time it ends. `--hold-seconds`
-keeps the lines other than a new ask or board answer (done, a waited info, reminders, 伺い中) up to that long
-before the line goes out; a new ask or board answer uses the short interval. It is 600 with `--exit-on-event`,
+keeps done, waited info, reminders and 伺い中 up to that long. A new ask, board answer or hold release
+uses the short interval. It is 600 with `--exit-on-event`,
 whose line wakes the tab, and 0 otherwise. One watch reads a cursor at a time.
 
 Being read and being answered differ. `answered` records an ask (or one of its
@@ -1542,11 +1542,11 @@ def new_lines(inbox: Path, start: int, data: bytes, me: str | None, *,
     for item, reason, end in zip(items, reasons, ends):
         if reply := replies.pop(item.get("id"), None):
             reason = reply[1]
-        answer = item.get("kind") == "info" and item.get("step") == "board-answer"
-        shared = item.get("kind") in WATCHED_KINDS or answer
+        immediate_info = item.get("kind") == "info" and item.get("step") in {"board-answer", "hold-release"}
+        shared = item.get("kind") in WATCHED_KINDS or immediate_info
         if (shared and end > confirmed_through) or (reason and not shared):
             line = summary_line(item) + (f"  [{reason}]" if reason else "")
-            lines.append((line, item.get("kind") == "ask" or answer))
+            lines.append((line, item.get("kind") == "ask" or immediate_info))
     lines.extend((f"{summary_line(report)}  [{reason}]", False) for report, reason in replies.values())
     return lines
 
