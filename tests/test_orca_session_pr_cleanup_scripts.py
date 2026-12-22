@@ -1,4 +1,5 @@
 import argparse
+from collections.abc import Callable
 from contextlib import nullcontext, redirect_stdout
 import io
 import json
@@ -20,6 +21,76 @@ import scan_sessions
 
 
 class CompletedPrCleanupTests(unittest.TestCase):
+    def test_close_finished_reuses_only_unchanged_git_holds(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            repo, checkout = root / "repo", root / "lane"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.test", "commit", "-qm", "initial", "--allow-empty"],
+                           check=True)
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "--quiet", "--detach", str(checkout)],
+                           check=True)
+            (checkout / "original.txt").write_text("save\n")
+            source = root / "scan.json"
+            row = {"path": str(checkout), "class": "finished", "orca_identity": "wt:fixture", "agent_ownership_observed": True,
+                   "pr": {"number": 1, "state": "MERGED"}, "closable": [], "terminals": []}
+            source.write_text(json.dumps([row]))
+            state = root / "state.json"
+            argv = ["--from", str(source), "--state-file", str(state), "--inbox", str(root / "inbox"),
+                    "--ask-answers", str(root / "answers"), "--decisions-file", str(root / "decisions"),
+                    "--verdicts", str(root / "verdicts"), "--close-finished"]
+
+            def check(item: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *,
+                      label: str, remember_keep: Callable[[str], None]) -> bool:
+                result = subprocess.run(["git", "-C", item["path"], "status", "--porcelain", "-uall"],
+                                        check=True, capture_output=True, text=True)
+                self.assertEqual(len(result.stdout.splitlines()), 1)
+                remember_keep("1 uncommitted changes")
+                return True
+
+            with (patch.dict("os.environ", {"TRIAGE_HOLDS": str(root / "holds.sqlite")}),
+                  patch.object(pr_cleanup, "cleanup", side_effect=check) as cleanup, redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(scan_sessions.main(argv), 0)
+                self.assertEqual(scan_sessions.main(argv), 0)
+                cleanup.assert_called_once()
+                self.assertIn("前回と同じ・再検査省略", output.getvalue())
+                (checkout / "original.txt").rename(checkout / "replacement.txt")
+                self.assertEqual(scan_sessions.main(argv), 0)
+                self.assertEqual(cleanup.call_count, 2)
+                row["pr"]["state"] = "CLOSED"
+                source.write_text(json.dumps([row]))
+                self.assertEqual(scan_sessions.main(argv), 0)
+                self.assertEqual(cleanup.call_count, 3)
+            kept = json.loads((root / "state.json.close-finished.json").read_text())["kept"][str(checkout)]
+            self.assertEqual(kept["reason"], "1 uncommitted changes")
+            self.assertEqual(kept["snapshot"]["pr"]["state"], "CLOSED")
+            self.assertIn("? replacement.txt", kept["snapshot"]["status"])
+
+    def test_close_finished_checks_deferred_rows_before_retrying_a_timed_out_row(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [{"path": str(root / name), "class": "finished", "orca_identity": name}
+                    for name in ("slow", "next", "last")]
+            source = root / "scan.json"
+            source.write_text(json.dumps(rows))
+            args = argparse.Namespace(from_file=str(source), orca="fixture-orca", state_file=root / "state.json",
+                                      claude_projects=root / "projects", inbox=root / "inbox", cleanup_budget=0.6)
+            checked: list[str] = []
+
+            def check(row: dict, *args: object, **kwargs: object) -> bool:
+                checked.append(Path(row["path"]).name)
+                if checked[-1] == "slow":
+                    subprocess.run([sys.executable, "-c", "import time; time.sleep(5)"], check=True)
+                return True
+
+            with patch.object(pr_cleanup, "cleanup", side_effect=check), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(scan_sessions.close_finished(rows, args), 0)
+                self.assertEqual(checked, ["slow"])
+                self.assertIn("未検査 2 件・中断 1 件（次の回へ）", out.getvalue())
+                self.assertEqual(scan_sessions.close_finished(rows, args), 0)
+                self.assertEqual(checked, ["slow", "next", "last", "slow"])
+
     def test_paired_unsure_checkout_is_removed_only_after_git_and_tabs_clear(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -72,7 +143,10 @@ class CompletedPrCleanupTests(unittest.TestCase):
                       patch.object(close_tabs, "close_one", return_value=(not close_reason,
                                    f"term_lane: KEPT -> {close_reason}" if close_reason else "term_lane: CLOSED")) as close,
                       redirect_stdout(io.StringIO()) as out):
-                    self.assertEqual(pr_cleanup.cleanup(cleanup_row, args, host), close_reason != lookup_failed)
+                    recorded: list[str] = []
+                    self.assertEqual(pr_cleanup.cleanup(cleanup_row, args, host, remember_keep=recorded.append),
+                                     close_reason != lookup_failed)
+                    self.assertEqual(recorded, [blocker] if blocker == "1 uncommitted changes" else [])
                 if blocker or close_reason or reopened:
                     self.assertIn("WORKTREE KEPT", out.getvalue())
                     self.assertEqual(close.call_count, int(bool(close_reason or reopened)))

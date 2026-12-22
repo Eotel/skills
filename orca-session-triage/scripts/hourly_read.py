@@ -44,7 +44,7 @@ from bash_timeout import LOAD_LIMIT
 from rm_check import TOPIC_FIXER_JSON, legacy_topic_worktree, topic_check_outputs, topic_fixer_record
 
 RECORD_KEYS = ("name", "command", "exit_code", "stdout", "stderr", "result", "error", "retry", "compared_to", "changes",
-               "read_at", "next_offset", "gh_warning")
+               "read_at", "next_offset", "gh_warning", "started_at", "finished_at", "elapsed_seconds")
 DEFAULT_READS = Path("~/.cache/orca-session-triage/reads")
 SAVED_RESULTS = {
     "stale-asks": "list / id・state・since・question",
@@ -55,7 +55,7 @@ SAVED_RESULTS = {
     "cleanup-ask": "dict / indefinite_retain・unanswered_removal・kept_worktrees",
 }
 LOAD_TIMEOUT_FACTOR = 2.5
-CLOSE_FINISHED_TIMEOUT_FACTOR = 3
+CLOSE_FINISHED_WATCHDOG = 1800
 SUMMARY_BYTES = 20_000
 PREVIEW_ROWS = 10
 PREVIEW_WIDTH = 200
@@ -109,6 +109,8 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
     stdout, stderr = directory / (stem + ".stdout"), directory / (stem + ".stderr")
     result = {**dict.fromkeys(RECORD_KEYS), "name": task.name, "command": task.command, "exit_code": 0,
               "stdout": str(stdout), "stderr": str(stderr)}
+    started = time.monotonic()
+    result["started_at"] = time.time()
     with stdout.open("w", encoding="utf-8") as output, stderr.open("w", encoding="utf-8") as errors:
         try:
             env = {**os.environ, "TOPIC_CHECK_FIXER_JSON": "1"} if task.name == "topic-check" else None
@@ -120,7 +122,6 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
         except OSError as error:
             result.update(exit_code=127, error=str(error))
             errors.write(str(error) + "\n")
-    result["read_at"] = time.time()
     if result["exit_code"] == 0 and task.json_result:
         try:
             source = task.result_file or stdout
@@ -132,6 +133,8 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
             result.update(exit_code=1, error=f"JSON result: {error}")
             with stderr.open("a", encoding="utf-8") as errors:
                 errors.write(str(result["error"]) + "\n")
+    result["read_at"] = result["finished_at"] = time.time()
+    result["elapsed_seconds"] = round(time.monotonic() - started, 3)
     return result
 
 
@@ -162,7 +165,9 @@ def retry_read(task: ReadTask, directory: Path, timeout: float, first: dict, rea
     result = read_task(task, directory, timeout, retry=True)
     result["retry"] = {"timeout": timeout, "reason": reason, "exit_code": result["exit_code"],
                        "first_exit_code": first["exit_code"], "first_stdout": first["stdout"],
-                       "first_stderr": first["stderr"], "first_error": first["error"]}
+                       "first_stderr": first["stderr"], "first_error": first["error"],
+                       "first_started_at": first["started_at"], "first_finished_at": first["finished_at"],
+                       "first_elapsed_seconds": first["elapsed_seconds"]}
     return result
 
 
@@ -650,7 +655,8 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
     if name == "close-finished" and result.get("stdout"):
         lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
         worktrees = [line for line in lines if ": WORKTREE " in line]
-        tabs = [line for line in lines if ": WORKTREE " not in line]
+        progress = [line for line in lines if line.startswith("close-finished: ")]
+        tabs = [line for line in lines if line not in progress and ": WORKTREE " not in line]
         closed = [line for line in tabs if line.endswith(": CLOSED")]
         removed = [line for line in worktrees if ": WORKTREE REMOVED " in line]
         kept = sum(": WORKTREE KEPT -> " in line for line in worktrees)
@@ -658,8 +664,11 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
         emit(f"{name}: 個別に確認したタブ 閉じた {len(closed)} | 残した {len(tabs) - len(closed)}")
         if worktrees:
             emit(f"{name}: 作業場 削除 {len(removed)} | 保持 {kept} | 削除未確認 {unconfirmed}")
+        for line in progress:
+            emit(line)
         done = {*closed, *removed}
-        print_preview(name, [*closed, *removed, *(line for line in lines if line not in done)], Path(result["stdout"]), emit)
+        print_preview(name, [*closed, *removed, *(line for line in [*tabs, *worktrees] if line not in done)],
+                      Path(result["stdout"]), emit)
     if result["exit_code"] != 0 or name not in ("open-asks", "stale-asks", "pr-followups"):
         return
     path = Path(result["result"])
@@ -735,6 +744,8 @@ def print_completion(result: dict, emit: Callable[[str], None] = print, gh_warni
     if warning := result.get("gh_warning"):
         details.append(warning)
     outcome = f"exit {result['exit_code']}" if result["exit_code"] is not None else "skip"
+    if result.get("elapsed_seconds") is not None:
+        details.append(f"{result['elapsed_seconds']:g}s")
     emit(" | ".join([f"{result['name']}: {outcome}", *details]))
 
 
@@ -1011,15 +1022,11 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
         ReadTask("stale-asks", [*command, "stale-asks", *common, "--out", str(stale_file)], True, stale_file),
         ReadTask("requests-needing-owner", [*command, "requests-needing-owner", *common], True),
         ReadTask("pr-followups", [str(Path(__file__)), "--scan-prs", str(source)], True),
-        ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")), *common,
-                                  "--state-file", str(args.state_file.expanduser()), "--close-finished"]),
     ]
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         finished = {}
         for future in as_completed(
-                pool.submit(read_with_retry, task, directory,
-                            timeout * CLOSE_FINISHED_TIMEOUT_FACTOR if task.name == "close-finished" else timeout,
-                            loaded)
+                pool.submit(read_with_retry, task, directory, timeout, loaded)
                 for task in tasks):
             result = future.result()
             print_completion(result, emit, gh_warning)
@@ -1029,13 +1036,39 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
         stale_source = Path(finished["stale-asks"]["result"])
         stale_rows = json.loads(stale_source.read_text(encoding="utf-8"))
         emit(hourly_state.waiting_list(stale_rows, directory / "waiting-list.md"))
-    if finished["close-finished"].get("stdout"):
-        cf_lines = Path(finished["close-finished"]["stdout"]).read_text(encoding="utf-8").splitlines()
-        scan_rows = scan_sessions.saved_rows(str(source))
-        _, ask_summary = write_cleanup_ask(scan_rows, cf_lines, directory,
-                                           state_file=args.state_file.expanduser())
-        emit(ask_summary)
     return [finished[task.name] for task in tasks]
+
+
+def run_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> int:
+    task = ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")),
+                    "--from", str(source), "--orca", args.orca, "--state-file",
+                    str(args.state_file.expanduser()), "--close-finished"])
+    result = read_task(task, directory, CLOSE_FINISHED_WATCHDOG)
+    try:
+        print_completion(result)
+        print_read(result, datetime.now(timezone.utc))
+        lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
+        _, summary = write_cleanup_ask(scan_sessions.saved_rows(str(source)), lines, directory,
+                                       state_file=args.state_file.expanduser())
+        print(summary)
+    except (OSError, ValueError) as error:
+        result.update(exit_code=1, error=str(error))
+        print(f"cleanup-ask: {error}", file=sys.stderr)
+    finally:
+        json_output.emit(result, directory / "cleanup-result.json")
+    return result["exit_code"]
+
+
+def start_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> None:
+    command = [sys.executable, str(Path(__file__).resolve()), "--cleanup-from", str(source), str(directory),
+               "--state-file", str(args.state_file.expanduser()), "--orca", args.orca]
+    try:
+        with (directory / "cleanup-summary.log").open("w", encoding="utf-8") as output:
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    except OSError as error:
+        json_output.emit({**dict.fromkeys(RECORD_KEYS), "name": "close-finished", "command": command,
+                          "exit_code": 127, "error": str(error)}, directory / "cleanup-result.json")
 
 
 def print_scan_recovery(args: argparse.Namespace, root: Path, scan: dict, emit: Callable[[str], None]) -> None:
@@ -1054,7 +1087,7 @@ def print_scan_recovery(args: argparse.Namespace, root: Path, scan: dict, emit: 
     command = [str(Path(__file__).resolve()), "--resume-scan", str(path), "--orca", args.orca,
                "--state-file", str(args.state_file.expanduser()), "--output-root", str(root),
                "--timeout", str(args.timeout)]
-    emit("scan: 保存済み scan から後続 4 命令を実行: " + shlex.join(command))
+    emit("scan: 保存済み scan から後続の読み取りと片付けを実行: " + shlex.join(command))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1074,14 +1107,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bin-dir", type=Path, default=Path("~/.local/share/eotel-harness/current/bin"),
                         help="installed backlog-watch, asana99_status.py, topic and project-status commands")
     parser.add_argument("--timeout", type=float, default=600,
-                        help="seconds per command (default: %(default)s); close-finished has three times this budget")
+                        help="seconds per read command (default: %(default)s)")
     parser.add_argument("--force", action="store_true",
                         help="run reads even when a later scheduled run already began")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scan-prs", type=Path, metavar="SCAN_JSON",
                       help="read stale or unowned PRs referenced by assigned open issues, using these scanned worktrees")
     mode.add_argument("--resume-scan", type=Path, metavar="SCAN_JSON",
-                      help="run the four scan followups from a complete saved scan")
+                      help="run the scan followups from a complete saved scan")
+    mode.add_argument("--cleanup-from", type=Path, nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.action == "show":
         directory = (args.dir or args.output_root / "current").expanduser()
@@ -1093,9 +1127,12 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
             print(f"hourly read show: {args.name}: {error}", file=sys.stderr)
             return 1
-    if args.timeout <= 0 or not (args.scan_prs or args.resume_scan or args.workspace):
+    if args.timeout <= 0 or not (args.scan_prs or args.resume_scan or args.workspace or args.cleanup_from):
         parser.error("--workspace (or ORCA_WORKTREE_ID) and a positive --timeout are required")
     try:
+        if args.cleanup_from:
+            source, directory = args.cleanup_from
+            return run_cleanup(args, source, directory)
         if args.scan_prs:
             json_output.emit(pr_followups(scan_sessions.saved_rows(str(args.scan_prs.expanduser())),
                                           datetime.now(timezone.utc)))
@@ -1150,7 +1187,9 @@ def main(argv: list[str] | None = None) -> int:
             for result in results:
                 print_read(result, now, emit)
             print(saved_commands(directory))
-            print(footer)
+            print(f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）")
+            print(footer, flush=True)
+            start_cleanup(args, source, directory)
             return int(any(result["exit_code"] != 0 for result in results))
         inbox = read_inbox(directory, timeout, emit)
         tasks = tasks_for(args, directory)
@@ -1177,9 +1216,11 @@ def main(argv: list[str] | None = None) -> int:
         retry_network(tasks, finished, directory, timeout, backlog_before, reachable, emit, gh_warning)
         results = [gh_user, inbox, *(finished[task.name] for task in tasks)]
         scan = finished["scan"]
-        dependent = ("stale-asks", "requests-needing-owner", "pr-followups", "close-finished")
+        dependent = ("stale-asks", "requests-needing-owner", "pr-followups")
+        cleanup_source = None
         if scan["exit_code"] == 0:
-            results.extend(after_scan(args, directory, Path(scan["result"]), timeout, loaded, reachable, emit, gh_warning))
+            cleanup_source = Path(scan["result"])
+            results.extend(after_scan(args, directory, cleanup_source, timeout, loaded, reachable, emit, gh_warning))
         else:
             for name in dependent:
                 skipped = {**dict.fromkeys(RECORD_KEYS), "name": name, "error": "skipped: scan failed"}
@@ -1201,7 +1242,7 @@ def main(argv: list[str] | None = None) -> int:
         report_customer_replies(
             finished, directory, now, emit, previous_queue=previous_queue, run_started=run_started,
         )
-        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch", "close-finished"}
+        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
             print_read(result, now, emit)
         if scan["exit_code"] == 0:
@@ -1215,7 +1256,11 @@ def main(argv: list[str] | None = None) -> int:
         if omitted:
             print(f"標準出力の上限により {omitted} 行省略。詳細は results の JSON を参照してください。")
         print(saved_commands(directory))
-        print(footer)
+        if cleanup_source is not None:
+            print(f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）")
+        print(footer, flush=True)
+        if cleanup_source is not None:
+            start_cleanup(args, cleanup_source, directory)
         return int(any(result["exit_code"] != 0 for result in results))
     except (OSError, ValueError) as error:
         print(f"hourly read: {error}", file=sys.stderr)

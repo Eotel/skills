@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import cache, partial
@@ -25,10 +25,12 @@ import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -1042,21 +1044,38 @@ def disconnected_terminal(term: dict) -> bool:
 
 
 RUN_LOOKUP_FAILED = "端末が担当する Run を照合できない"
+RUN_COORDINATOR = "Run の状態で管理するコーディネーター端末"
+
+
+def run_coordinators(orca: str, environment: str | None) -> set[str] | str:
+    try:
+        handles = set()
+        run_ids = set()
+        for run in orca_runs(orca, environment=environment, full=True):
+            run_id = run["id"]
+            if not isinstance(run_id, str) or not run_id or run_id in run_ids:
+                raise ValueError("Run の識別子を照合できません")
+            run_ids.add(run_id)
+            handle = run["coordinator_handle"]
+            if handle is None:
+                continue
+            if not isinstance(handle, str) or not handle:
+                raise ValueError("coordinator_handle の形式が不明です")
+            handles.add(handle)
+        return handles
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
+        detail = getattr(error, "stderr", None) or getattr(error, "output", None) or str(error)
+        return f"{RUN_LOOKUP_FAILED}（{' '.join(str(detail).split())[:400]}）"
 
 
 def coordinator_close_blocker(orca: str, environment: str | None, handle: str) -> str | None:
-    where = ("--environment", environment) if environment else ()
-    try:
-        run = hourly_runtime.orca_result(orca, "orchestration", "run-current", "--from", handle, "--full",
-                                         *where, timeout=ORCA_TIMEOUT)["run"]
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
-        detail = getattr(error, "stderr", None) or getattr(error, "output", None) or str(error)
-        return f"{RUN_LOOKUP_FAILED}（{' '.join(str(detail).split())[:400]}）"
-    if run is None:
-        return None
-    if isinstance(run, dict) and isinstance(run.get("id"), str) and run["id"]:
-        return "Run の状態で管理するコーディネーター端末"
-    return f"{RUN_LOOKUP_FAILED}（run の形式が不明です）"
+    return coordinator_blocker_from(run_coordinators(orca, environment), handle)
+
+
+def coordinator_blocker_from(coordinators: set[str] | str, handle: str) -> str | None:
+    if isinstance(coordinators, str):
+        return coordinators
+    return RUN_COORDINATOR if handle in coordinators else None
 
 
 def service_coordinator(term: dict) -> bool:
@@ -4006,24 +4025,36 @@ def read_screens(orca: str, terms: list[dict]) -> Screens:
 
     if not terms:
         return {}
+    if len(terms) == 1:
+        term = terms[0]
+        screen = read(term)
+        return {(term.get("_environment"), term["handle"]): screen} if screen is not None else {}
     with ThreadPoolExecutor(max_workers=min(8, len(terms))) as pool:
         read_back = list(pool.map(read, terms))
     return {(term.get("_environment"), term["handle"]): screen
             for term, screen in zip(terms, read_back) if isinstance(screen, dict)}
 
 
-def orca_runs(orca: str) -> list[dict]:
+def orca_runs(orca: str, *, environment: str | None = None, full: bool = False) -> list[dict]:
     """Every orchestration Run; run-list returns at most 100 a page."""
     runs, cursor, seen = [], None, set()
+    args = ["orchestration", "run-list", "--limit", "100"]
+    if environment:
+        args.extend(["--environment", environment])
+    if full:
+        args.append("--full")
     while True:
-        argv = [orca, "orchestration", "run-list", "--limit", "100", *(["--cursor", cursor] if cursor else []), "--json"]
-        out = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=ORCA_TIMEOUT).stdout
-        page = json.loads(out)["result"]
-        runs.extend(page["runs"])
-        seen.add(cursor)
-        cursor = page.get("nextCursor")
-        if not cursor or cursor in seen:
+        page = hourly_runtime.orca_result(orca, *args, *(["--cursor", cursor] if cursor else []), timeout=ORCA_TIMEOUT)
+        records = page["runs"]
+        if not isinstance(records, list) or any(not isinstance(run, dict) for run in records):
+            raise ValueError("Run 一覧の形式が不明です")
+        runs.extend(records)
+        cursor = page["nextCursor"] if full else page.get("nextCursor")
+        if cursor is None:
             return runs
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError("Run 一覧のページを照合できません")
+        seen.add(cursor)
 
 
 def read_mail(args: argparse.Namespace) -> dict[str, list[dict]]:
@@ -4142,6 +4173,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                             "an undelivered handoff's destination, and a row the topic check holds keep their tabs. "
                             "Automation workspaces stay and only verified finished scheduled tabs can close there. "
                             "Exits 1 only when Orca refused to close a tab")
+    parser.add_argument("--cleanup-budget", type=float, default=600,
+                        help="seconds to admit worktrees in --close-finished (default: %(default)s)")
     views.add_argument("--wake", action="store_true",
                        help="with --from, print one line per row an API failure or interruption stopped: name | its agent's tab | "
                             "what it needs (通信断: wake it, 利用上限: wait until it resets, ログイン切れ: a person "
@@ -4181,6 +4214,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--wake needs --from")
     if args.close_finished and (not args.from_file or args.row or args.only):
         parser.error("--close-finished needs --from without --row or --only")
+    if not math.isfinite(args.cleanup_budget) or args.cleanup_budget <= 0:
+        parser.error("--cleanup-budget must be a finite positive number")
     if args.cleanup_pr and (not (args.from_file or args.only) or args.row or args.ps_json or args.terminals_json):
         parser.error("--cleanup-pr needs --from or --only and live Orca state")
     if (args.cleanup_preview or args.done_handle) and not args.cleanup_pr:
@@ -5224,6 +5259,24 @@ def kept_tab_reason(row: dict, handle: str) -> str:
     return "シェル（プロンプトで止まっていないか、出力から --shell-idle-minutes 経っていない）"
 
 
+class CleanupDeadline(Exception):
+    pass
+
+
+@contextmanager
+def cleanup_deadline(seconds: float) -> Generator[None, None, None]:
+    def expired(_signum: int, _frame: object) -> None:
+        raise CleanupDeadline()
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     import close_tabs  # It imports this module.
     import pr_cleanup
@@ -5232,7 +5285,7 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     host = close_tabs.OrcaTabs(args.orca)
     caller = close_tabs.Caller.from_environment()
     projects, inbox = Path(args.claude_projects).expanduser(), Path(args.inbox).expanduser()
-    refused = False
+    tab_rows = []
     completed_worktrees = []
     for row in rows:
         if (row.get("orca_identity") and not row.get("main") and not row.get("automation_blocker")
@@ -5243,7 +5296,12 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
         shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and closable
         if ((row.get("verdict") or {}).get("class") or row["class"]) != "finished" and not shell_checkout:
             continue
+        tab_rows.append(row)
+
+    def close_row_tabs(row: dict) -> bool:
+        refused = False
         name = row_name(row)
+        closable = close_candidates(row)
         tabs = [handle for handle in dict.fromkeys(
             [*closable, *(tab.get("handle") for tab in row.get("terminals") or []),
              *(card.get("handle") for card in row.get("done_cards") or [])]) if handle]
@@ -5269,9 +5327,57 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
                 print(f"{name}: {line}")
             else:
                 print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
-    for row in sorted(completed_worktrees, key=lambda item: (not item.get("done_cards"), not item.get("environment"))):
-        pr_cleanup.cleanup(row, args, host, label=row_identity(row))
-    return 1 if refused else 0
+        return refused
+
+    completed_worktrees.sort(key=lambda item: (not item.get("done_cards"), not item.get("environment")))
+    worktrees = {row_identity(row) for row in completed_worktrees}
+    candidates = {row_identity(row): row for row in [*tab_rows, *completed_worktrees]}
+    if not candidates:
+        return 0
+    state_path = args.state_file.expanduser().with_name(args.state_file.name + ".close-finished.json")
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"close-finished: 別の片付けが実行中（未検査 {len(candidates)} 件）")
+            return 0
+        state = read_json_file(state_path)
+        state = state if isinstance(state, dict) else {}
+        previous_queue = state.get("deferred")
+        deferred = [item for item in (previous_queue if isinstance(previous_queue, list) else [])
+                    if isinstance(item, str) and item in candidates]
+        ordered = list(dict.fromkeys([*deferred, *candidates]))
+        previous_keeps = state.get("kept")
+        kept = {key: entry for key, entry in (previous_keeps if isinstance(previous_keeps, dict) else {}).items()
+                if key in worktrees and isinstance(entry, dict)}
+        deadline = time.monotonic() + args.cleanup_budget
+        refused = False
+        for index, key in enumerate(ordered):
+            later = ordered[index + 1:]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                write_json_atomically(state_path, {"deferred": ordered[index:], "kept": kept})
+                print(f"close-finished: 未検査 {len(later) + 1} 件（次の回へ）")
+                break
+            row = candidates[key]
+            previous = kept.pop(key, {})
+            write_json_atomically(state_path, {"deferred": [*later, key], "kept": kept})
+            try:
+                with cleanup_deadline(max(0.001, deadline - time.monotonic())):
+                    if key in worktrees:
+                        result = pr_cleanup.cleanup_with_previous_keep(
+                            row, args, host, key, previous, deadline)
+                        if result:
+                            kept[key] = result
+                    else:
+                        refused = close_row_tabs(row) or refused
+            except CleanupDeadline:
+                print(f"{key}: WORKTREE UNCONFIRMED -> 片付けの時間上限で中断")
+                print(f"close-finished: 未検査 {len(later)} 件・中断 1 件（次の回へ）")
+                break
+            write_json_atomically(state_path, {"deferred": later, "kept": kept})
+    return int(refused)
 
 
 def print_rows(args: argparse.Namespace, rows: list[dict], verdicts: dict) -> int:

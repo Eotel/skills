@@ -159,6 +159,10 @@ CHECKOUT_ABSENT: Literal["absent"] = "absent"
 REASON_PATHS = 10
 
 
+def uncommitted_blocker(reason: str) -> bool:
+    return re.fullmatch(r"\d+ uncommitted changes", reason) is not None
+
+
 def git(cwd: str | Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
 
@@ -2206,7 +2210,7 @@ def archive_movers(worktree: Path, result: dict, movable: tuple[str, ...], *,
     `besides_nested` also lets nested worktrees ready to detach stay, for --detach-nested to remove."""
     # A review entry is "<path> (<where>)", and <where> holds no " (".
     paths = [*result["uncommitted"], *(entry.rpartition(" (")[0] for entry in result["review"])]
-    others = [blocker for blocker in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", blocker)
+    others = [blocker for blocker in result["blockers"] if not uncommitted_blocker(blocker)
               and not (besides_nested and blocker.startswith(NESTED_READY))]
     if others or result.get("containers") or not (paths or explicit):
         return []
@@ -2235,7 +2239,7 @@ def archive_movers(worktree: Path, result: dict, movable: tuple[str, ...], *,
 def holds_only_records(result: dict, movable: tuple[str, ...]) -> bool:
     """Whether only paths to review, changes inside the paths that may move, and nested worktrees ready to detach
     keep the worktree, so copying its records to main is a step toward removing it."""
-    others = [blocker for blocker in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", blocker)
+    others = [blocker for blocker in result["blockers"] if not uncommitted_blocker(blocker)
               and not blocker.startswith(NESTED_READY)]
     return (not others and not result.get("containers")
             and all(any(within(rel, named) for named in movable) for rel in result["uncommitted"]))
@@ -2264,7 +2268,7 @@ def reasons(result: dict) -> list[str]:
     decide. Empty when nothing keeps it."""
     uncommitted = result.get("uncommitted") or []
     listed = ", ".join(uncommitted[:REASON_PATHS]) + (", …" if len(uncommitted) > REASON_PATHS else "")
-    return [*("%s: %s" % (blocker, listed) if uncommitted and re.fullmatch(r"\d+ uncommitted changes", blocker)
+    return [*("%s: %s" % (blocker, listed) if uncommitted and uncommitted_blocker(blocker)
               else blocker for blocker in result["blockers"]),
             *("work record to move with --archive-scratch: %s (%s)" % (item["path"], item["kind"])
               for item in result.get("records") or []),
@@ -3169,7 +3173,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
             options = " and ".join(name for name, given in (("--archive-scratch", args.archive_scratch),
                                                             ("--archive-path", bool(named))) if given)
             obstacles = archive_obstacles(Path(worktree), result, movable_now(result))
-            other_blockers = [item for item in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", item)]
+            other_blockers = [item for item in result["blockers"] if not uncommitted_blocker(item)]
             note = "%s moved nothing: the worktree is kept for other blockers or paths to review" % options
             if obstacles:
                 note += "; paths outside archive scope: " + ", ".join(obstacles)
