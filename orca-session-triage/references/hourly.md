@@ -303,14 +303,17 @@ If Claude Code moves the command to the background, wait for its final
 `results:` line before consuming the read.
 
 After publishing that line, the reader starts `close-finished` in a separate
-process using the same scan. Its `cleanup-result.json` records the command, exit
-code, and timing. See `cleanup-summary.log` for the summary and
+process using the same scan. The `close-finished` record in `results.json` links
+to `cleanup-result.json` for the final exit code and timing. See
+`cleanup-summary.log` for the summary and
 `close-finished.stdout` for individual outcomes and the deferred count. The
 cleanup process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
 and the available cleanup outcomes.
-Use the newest completed cleanup when batching remaining items for Miura-san
-and include the recommended choice first. See `cleanup.md` for the checks
-performed before closing tabs or removing worktrees.
+`hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
+`--dir` it uses that run and exits 3 if its result is pending. Group the
+remaining requests into one ask for Miura-san and include the recommended
+choice first. See `cleanup.md` for the checks performed before closing tabs or
+removing worktrees.
 
 For an individual read, `inbox_read.py open-asks --out FILE`,
 `handoff.py lead-state --out FILE`, and `hourly_state.py stale-asks --from

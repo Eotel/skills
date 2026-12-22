@@ -70,7 +70,8 @@ def cleanup_with_previous_keep(row: dict, args: argparse.Namespace, host: close_
         if snapshot is not None and remaining > 0 and checkout_snapshot(row, remaining) == snapshot:
             result.update(snapshot=snapshot, reason=reason, checked_at=time.time())
 
-    cleanup(row, args, host, label=label, remember_keep=remember_keep)
+    deadline_at = time.time() + max(0, deadline - time.monotonic())
+    cleanup(row, args, host, label=label, remember_keep=remember_keep, deadline_at=deadline_at)
     return result
 
 
@@ -230,11 +231,12 @@ def run_check(row: dict, *options: str) -> dict:
 
 
 def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo: str | None, *,
-                   archive_scratch: bool = False) -> str:
+                   archive_scratch: bool = False, deadline_at: float | None = None) -> str:
     pr_head = pr["headRefOid"] if pr is not None else ""
     pr_args = ("--base" if pr["state"] == "CLOSED" else "--pr-head", pr_head) if pr is not None else ()
     options = ["--since", row["scanned_at"], "--check-paused-holds",
-               *(["--archive-scratch"] if archive_scratch else []), *pr_args]
+               *(["--archive-scratch"] if archive_scratch else []), *pr_args,
+               *(["--cleanup-deadline", str(deadline_at)] if deadline_at is not None else [])]
     result = run_check(row, *options)
     blockers = result.get("blockers")
     processes = result.get("processes")
@@ -277,7 +279,7 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
 
 
 def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *, label: str | None = None,
-            remember_keep: Callable[[str], None] | None = None) -> bool:
+            remember_keep: Callable[[str], None] | None = None, deadline_at: float | None = None) -> bool:
     """Check the worktree and return whether its done report can be acknowledged."""
     display = label or scan_sessions.row_name(row)
     try:
@@ -287,7 +289,8 @@ def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *, l
             print(f"{display}: WORKTREE KEPT -> {reason}", flush=True)
             return True
         with delivery_lock(row, host.orca) as owner:
-            return cleanup_locked(row, args, host, owner, label=display, remember_keep=remember_keep)
+            return cleanup_locked(row, args, host, owner, label=display, remember_keep=remember_keep,
+                                  deadline_at=deadline_at)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"{display}: WORKTREE KEPT -> {error}", flush=True)
         return False
@@ -309,7 +312,8 @@ def verify_completion_basis(row: dict, live_comment: str | None, *, require_basi
 
 
 def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, owner: Owner | None = None, *,
-                   label: str | None = None, remember_keep: Callable[[str], None] | None = None) -> bool:
+                   label: str | None = None, remember_keep: Callable[[str], None] | None = None,
+                   deadline_at: float | None = None) -> bool:
     name = label or scan_sessions.row_name(row)
     environment, path = row.get("environment"), row["path"]
     inbox, projects = Path(args.inbox).expanduser(), Path(args.claude_projects).expanduser()
@@ -317,10 +321,12 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
     done_handle = getattr(args, "done_handle", None)
     preview = getattr(args, "cleanup_preview", False)
     receipt = getattr(args, "done_cleanup_receipt", None)
+    deadline = {"deadline_at": deadline_at} if deadline_at is not None else {}
 
     def close(handle: str) -> None:
         assert owner is not None
-        owner({"action": "close", "handle": handle})
+        rm_check.require_cleanup_time(deadline_at)
+        owner({"action": "close", "handle": handle, **deadline})
 
     def check_pending() -> dict:
         fresh, = scan_sessions.with_cleanup_constraints(
@@ -446,8 +452,9 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         if receipt:
             scan_sessions.write_json_atomically(receipt, {"path": path, "environment": environment})
         try:
+            rm_check.require_cleanup_time(deadline_at)
             payload: dict[str, object] = {"action": "remove", "pr": pr, "head": current_head,
-                                          "expected_repo": expected_repo}
+                                          "expected_repo": expected_repo, **deadline}
             if no_pr_finished:
                 payload["require_completion_basis"] = require_basis
                 payload["has_done_report"] = has_done_report
@@ -487,12 +494,15 @@ def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation
     path = row["path"]
     pr = operation.get("pr")
     expected_repo = operation.get("expected_repo")
+    deadline_at = operation.get("deadline_at")
+    rm_check.require_cleanup_time(deadline_at)
     checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=False)
     if checked != operation["head"] or host.terminals(None, path):
         _NEEDS_ARCHIVE.pop((path, checked), None)
         raise ValueError("HEAD が変わったか端末が残っている")
     if _NEEDS_ARCHIVE.pop((path, checked), False):
-        checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=True)
+        rm_check.require_cleanup_time(deadline_at)
+        checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=True, deadline_at=deadline_at)
         if checked != operation["head"] or host.terminals(None, path):
             raise ValueError("HEAD が変わったか端末が残っている")
     if checked != operation["head"] or host.terminals(None, path):
@@ -504,6 +514,7 @@ def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation
         raise ValueError("削除直前に Git の変更を検出した")
     if rm_check.git(path, "rev-parse", "HEAD").stdout.strip() != checked:
         raise ValueError("削除直前に HEAD が変わった")
+    rm_check.require_cleanup_time(deadline_at)
     try:
         host.run(None, "worktree", "rm", "--worktree", selector)
     except (RuntimeError, subprocess.TimeoutExpired):
@@ -546,6 +557,8 @@ def serve() -> None:
                 if action == "ping":
                     print(json.dumps({"ok": True}), flush=True)
                     continue
+                deadline_at = operation.get("deadline_at")
+                rm_check.require_cleanup_time(deadline_at)
                 if _has_paused_hold(record, path):
                     raise ValueError("Codex の外部イベント待ちの再開情報があります")
                 current = host.run(None, "worktree", "show", "--worktree", selector)["worktree"]
@@ -558,6 +571,11 @@ def serve() -> None:
                         raise ValueError("端末が走査時と一致しない")
                     if blocker := scan_sessions.coordinator_close_blocker(host.orca, None, operation["handle"]):
                         raise ValueError(blocker)
+                    if (None, operation["handle"]) in scan_sessions.active_holds(datetime.now(timezone.utc)):
+                        raise ValueError("保留中のタブ")
+                    if _has_paused_hold(record, path):
+                        raise ValueError("Codex の外部イベント待ちの再開情報があります")
+                    rm_check.require_cleanup_time(deadline_at)
                     host.close(None, operation["handle"])
                 elif action == "remove":
                     if "require_completion_basis" in operation:

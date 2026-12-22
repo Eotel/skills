@@ -42,7 +42,7 @@ class CompletedPrCleanupTests(unittest.TestCase):
                     "--verdicts", str(root / "verdicts"), "--close-finished"]
 
             def check(item: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *,
-                      label: str, remember_keep: Callable[[str], None]) -> bool:
+                      label: str, remember_keep: Callable[[str], None], deadline_at: float) -> bool:
                 result = subprocess.run(["git", "-C", item["path"], "status", "--porcelain", "-uall"],
                                         check=True, capture_output=True, text=True)
                 self.assertEqual(len(result.stdout.splitlines()), 1)
@@ -66,6 +66,23 @@ class CompletedPrCleanupTests(unittest.TestCase):
             self.assertEqual(kept["reason"], "1 uncommitted changes")
             self.assertEqual(kept["snapshot"]["pr"]["state"], "CLOSED")
             self.assertIn("? replacement.txt", kept["snapshot"]["status"])
+
+    def test_remove_lock_rechecks_the_deadline_after_reading_the_checkout(self) -> None:
+        host = close_tabs.OrcaTabs("fixture-orca")
+        row = {"path": "/fixture"}
+        head = "a" * 40
+
+        def git(path: str, operation: str, *options: str) -> subprocess.CompletedProcess[str]:
+            output = head if operation == "rev-parse" else ""
+            return subprocess.CompletedProcess(["git", operation], 0, output, "")
+
+        with (patch.object(pr_cleanup.rm_check.time, "time", side_effect=[10.0, 12.0]),
+              patch.object(pr_cleanup, "check_checkout", return_value=head),
+              patch.object(pr_cleanup.rm_check, "git", side_effect=git),
+              patch.object(host, "terminals", return_value=[]), patch.object(host, "run") as run):
+            with self.assertRaisesRegex(TimeoutError, "片付けの時間上限"):
+                pr_cleanup.remove_locked(row, host, "identity:fixture", {"head": head, "deadline_at": 11.0})
+        run.assert_not_called()
 
     def test_close_finished_checks_deferred_rows_before_retrying_a_timed_out_row(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

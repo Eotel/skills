@@ -163,6 +163,11 @@ def uncommitted_blocker(reason: str) -> bool:
     return re.fullmatch(r"\d+ uncommitted changes", reason) is not None
 
 
+def require_cleanup_time(deadline_at: float | None) -> None:
+    if deadline_at is not None and time.time() >= deadline_at:
+        raise TimeoutError("片付けの時間上限に達した")
+
+
 def git(cwd: str | Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
 
@@ -2576,6 +2581,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
     parser.add_argument("--main", help="main checkout to compare ignored files with (default: first `git worktree list` entry)")
     parser.add_argument("--base", help="ref that merged work must be in (default: the --pr base branch, else the remote branch the worktree started from, else origin/HEAD; without a PR, use the branch's upstream if only it holds HEAD)")
     parser.add_argument("--check-paused-holds", action="store_true", help="also check for a suspended Orca Task")
+    parser.add_argument("--cleanup-deadline", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--pr", help="PR number or upstream OWNER/REPO#NUMBER; a MERGED or OPEN PR whose head is HEAD clears the unmerged-commit "
                                                "check. Without it, a MERGED PR of the checked-out branch whose head is "
                                                "HEAD (asked of gh when HEAD is not in the base) counts the same")
@@ -3059,6 +3065,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                 recheck = partial(recheck, decided=tuple(decided))
                 result = recheck(restore=restore)
             else:
+                require_cleanup_time(args.cleanup_deadline)
                 copied = copy_to_main(Path(worktree), Path(main), result["review"])
                 if copied:
                     result = recheck()
@@ -3163,9 +3170,11 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                         path = PurePosixPath(name)
                         with suppress(OSError, ValueError):
                             recorded_paths[str(path)] = named_archive_path(root, path)
-                    archived = [archive(source, archive_target(args.archive_dir, root, source, day), root,
-                                        restore_approval=args.restore_approval, recorded_paths=recorded_paths)
-                                for source in moves]
+                    for source in moves:
+                        require_cleanup_time(args.cleanup_deadline)
+                        archived.append(archive(source, archive_target(args.archive_dir, root, source, day), root,
+                                                restore_approval=args.restore_approval,
+                                                recorded_paths=recorded_paths))
         if any(item["verified"] for item in archived):
             kept = {key: result[key] for key in ("detached",) if key in result}
             result = {**recheck(), **kept}

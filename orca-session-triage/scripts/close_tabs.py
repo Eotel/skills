@@ -370,13 +370,13 @@ def close_one(rows: Sequence[dict], handle: str, host: TabHost, projects: Path, 
                 return False, f"{handle}: KEPT -> 未送信の入力"
             if agent and (agent == "codex" or unattended) and empty is None:
                 return False, f"{handle}: KEPT -> 入力欄を確認できない"
-        if (row.get("environment"), handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
+        if isinstance(host, OrcaTabs) and not preview:
+            if blocker := scan_sessions.coordinator_close_blocker(host.orca, environment, handle):
+                return False, f"{handle}: KEPT -> {blocker}"
+        if (environment, handle) in scan_sessions.active_holds(datetime.now(timezone.utc)):
             return False, f"{handle}: KEPT -> 保留中のタブ"
         if preview:
             return True, f"{handle}: READY"
-        if isinstance(host, OrcaTabs):
-            if blocker := scan_sessions.coordinator_close_blocker(host.orca, environment, handle):
-                return False, f"{handle}: KEPT -> {blocker}"
         if close:
             close(handle)
         else:

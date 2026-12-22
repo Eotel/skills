@@ -816,6 +816,8 @@ TRANSIENT_KEPT_REASONS = (
     "直近のアクティビティ",
     "実行中のタブがある",
     "作業中・待機中・未解決の入力がある",
+    "片付けの時間上限に達した",
+    scan_sessions.RUN_LOOKUP_FAILED,
 )
 RETAIN_CONDITION = re.compile(
     r"まで|次第|たら|れば|なら|完了後|配備後|確認後|反映後|終了後|待ち|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}"
@@ -1039,11 +1041,20 @@ def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout:
     return [finished[task.name] for task in tasks]
 
 
-def run_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> int:
-    task = ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")),
+def cleanup_task(args: argparse.Namespace, source: Path) -> ReadTask:
+    return ReadTask("close-finished", [str(Path(__file__).with_name("scan_sessions.py")),
                     "--from", str(source), "--orca", args.orca, "--state-file",
                     str(args.state_file.expanduser()), "--close-finished"])
-    result = read_task(task, directory, CLOSE_FINISHED_WATCHDOG)
+
+
+def cleanup_reference(args: argparse.Namespace, source: Path, directory: Path) -> dict:
+    task = cleanup_task(args, source)
+    return {**dict.fromkeys(RECORD_KEYS), "name": task.name, "command": task.command,
+            "result": str(directory / "cleanup-result.json")}
+
+
+def run_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> int:
+    result = read_task(cleanup_task(args, source), directory, CLOSE_FINISHED_WATCHDOG)
     try:
         print_completion(result)
         print_read(result, datetime.now(timezone.utc))
@@ -1118,9 +1129,28 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--cleanup-from", type=Path, nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.action == "show":
-        directory = (args.dir or args.output_root / "current").expanduser()
+        root = args.output_root.expanduser().resolve()
+        directory = (args.dir or root / "current").expanduser()
+        saved = directory / f"{args.name}.json"
+        if args.name == "cleanup-ask" and args.dir is None:
+            latest = max((path for path in root.glob("*/cleanup-ask.json") if not path.parent.is_symlink()),
+                         default=None)
+            if latest is not None and latest.resolve() != saved.resolve():
+                saved = latest
+                print(f"cleanup-ask: {saved}", file=sys.stderr)
+        if args.name == "cleanup-ask" and not saved.is_file():
+            cleanup_result = directory / "cleanup-result.json"
+            results = scan_sessions.read_json_file(directory / "results.json")
+            if isinstance(results, list) and any(
+                    isinstance(item, dict) and item.get("name") == "close-finished"
+                    and item.get("result") == str(directory.resolve() / cleanup_result.name) for item in results):
+                if not cleanup_result.is_file():
+                    print(f"cleanup-ask: 片付けの結果待ち | {cleanup_result}", file=sys.stderr)
+                    return 3
+                print(f"cleanup-ask: 片付けの結果を確認してください | {cleanup_result}", file=sys.stderr)
+                return 1
         try:
-            for key, section, state, at, text in saved_lines(args.name, directory / f"{args.name}.json"):
+            for key, section, state, at, text in saved_lines(args.name, saved):
                 if args.state in (None, section, state) and (args.key is None or args.key == key):
                     print(f"{key} | {state} | {scan_sessions.jst_timestamp(at) or '-'} | {' '.join(text.split())[:160]}")
             return 0
@@ -1183,7 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
             scan_sessions.saved_rows(str(source))
             results = [gh_user, *after_scan(args, directory, source, timeout, loaded, {}, emit, gh_warning)]
             compare_reads(results, history)
-            json_output.emit(results, results_path)
+            json_output.emit([*results, cleanup_reference(args, source, directory)], results_path)
             for result in results:
                 print_read(result, now, emit)
             print(saved_commands(directory))
@@ -1216,7 +1246,7 @@ def main(argv: list[str] | None = None) -> int:
         retry_network(tasks, finished, directory, timeout, backlog_before, reachable, emit, gh_warning)
         results = [gh_user, inbox, *(finished[task.name] for task in tasks)]
         scan = finished["scan"]
-        dependent = ("stale-asks", "requests-needing-owner", "pr-followups")
+        dependent = ("stale-asks", "requests-needing-owner", "pr-followups", "close-finished")
         cleanup_source = None
         if scan["exit_code"] == 0:
             cleanup_source = Path(scan["result"])
@@ -1229,7 +1259,8 @@ def main(argv: list[str] | None = None) -> int:
             if scan["exit_code"] == 124 or (scan["retry"] or {}).get("first_exit_code") == 124:
                 print_scan_recovery(args, root, scan, emit)
         compare_reads(results, history)
-        json_output.emit(results, results_path)
+        cleanup = [cleanup_reference(args, cleanup_source, directory)] if cleanup_source is not None else []
+        json_output.emit([*results, *cleanup], results_path)
         previous_queue = customer_reply_queue.latest_previous_document(root, exclude=directory)
         run_started: datetime | None = None
         try:

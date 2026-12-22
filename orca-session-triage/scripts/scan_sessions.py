@@ -1047,6 +1047,11 @@ RUN_LOOKUP_FAILED = "端末が担当する Run を照合できない"
 RUN_COORDINATOR = "Run の状態で管理するコーディネーター端末"
 
 
+def run_lookup_error(error: Exception) -> str:
+    detail = getattr(error, "stderr", None) or getattr(error, "output", None) or str(error)
+    return f"{RUN_LOOKUP_FAILED}（{' '.join(str(detail).split())[:400]}）"
+
+
 def run_coordinators(orca: str, environment: str | None) -> set[str] | str:
     try:
         handles = set()
@@ -1064,12 +1069,24 @@ def run_coordinators(orca: str, environment: str | None) -> set[str] | str:
             handles.add(handle)
         return handles
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
-        detail = getattr(error, "stderr", None) or getattr(error, "output", None) or str(error)
-        return f"{RUN_LOOKUP_FAILED}（{' '.join(str(detail).split())[:400]}）"
+        return run_lookup_error(error)
 
 
 def coordinator_close_blocker(orca: str, environment: str | None, handle: str) -> str | None:
-    return coordinator_blocker_from(run_coordinators(orca, environment), handle)
+    where = ("--environment", environment) if environment else ()
+    env = os.environ.copy()
+    env.pop("ORCA_TERMINAL_HANDLE", None)
+    env.pop("ORCA_PANE_KEY", None)
+    try:
+        run = hourly_runtime.orca_result(orca, "orchestration", "run-current", "--from", handle, "--full",
+                                         *where, timeout=ORCA_TIMEOUT, env=env)["run"]
+        if run is None:
+            return None
+        if isinstance(run, dict) and isinstance(run.get("id"), str) and run["id"]:
+            return RUN_COORDINATOR
+        raise ValueError("run の形式が不明です")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        return run_lookup_error(error)
 
 
 def coordinator_blocker_from(coordinators: set[str] | str, handle: str) -> str | None:

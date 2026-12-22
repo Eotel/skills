@@ -3223,6 +3223,8 @@ class ScanCommandTests(unittest.TestCase):
                 result = {"worktrees": [{"path": row["path"], "agents": [agent]}]}
             elif argv[1:3] == ["orchestration", "run-list"]:
                 result = {"runs": [], "nextCursor": None}
+            elif argv[1:3] == ["orchestration", "run-current"]:
+                result = {"run": None}
             elif argv[1:3] == ["terminal", "read"]:
                 result = {"terminal": screen}
             else:
@@ -3429,6 +3431,8 @@ class ScanCommandTests(unittest.TestCase):
                     runs.append({"id": "run_service", "coordinator_handle": "term_coordinator"})
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {
                     "runs": runs, "nextCursor": None}}), "")
+            if argv[1:3] == ["orchestration", "run-current"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"run": None}}), "")
             handle = argv[argv.index("--terminal") + 1]
             if argv[1:3] == ["terminal", "read"]:
                 screen = {"terminal": {"source": "screen", "tail": screens[handle]}}
@@ -5301,6 +5305,8 @@ class CloseTabsRowCommandTests(unittest.TestCase):
                     result = {"worktrees": [{"path": "/w/moved", "agents": [{"stateStartedAt": stamp}]}]}
                 elif argv[1:3] == ["orchestration", "run-list"]:
                     result = {"runs": [], "nextCursor": None}
+                elif argv[1:3] == ["orchestration", "run-current"]:
+                    result = {"run": None}
                 else:
                     self.assertEqual(argv[1:3], ["terminal", "close"])
                     closed.append((environment, argv[argv.index("--terminal") + 1]))
@@ -12411,6 +12417,28 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_cleanup_ask_selects_latest_completed_result_while_current_is_pending(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root).resolve()
+            before, current = (parent / name for name in ("20261222T000000Z-before", "20261222T010000Z-current"))
+            before.mkdir()
+            current.mkdir()
+            (parent / "current").symlink_to(current)
+            (current / "results.json").write_text(json.dumps([
+                {"name": "close-finished", "result": str(current / "cleanup-result.json"), "exit_code": None}
+            ]))
+            argv = ["--output-root", root, "show", "cleanup-ask"]
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(hourly.main([*argv, "--dir", str(current)]), 3)
+            self.assertIn("片付けの結果待ち", error.getvalue())
+            (before / "cleanup-ask.json").write_text(json.dumps({"kept_worktrees": [
+                {"decision_key": "remove:/w/keep", "reason": "keep this"}]}))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as origin:
+                self.assertEqual(hourly.main(argv), 0)
+            self.assertIn("keep this", out.getvalue())
+            self.assertIn(str(before / "cleanup-ask.json"), origin.getvalue())
+
     def test_waiting_list_separates_work_after_an_answer_and_user_comments(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             report = Path(root) / "waiting-list.md"
@@ -13084,10 +13112,11 @@ class HourlyReadTests(unittest.TestCase):
                 "gh-api-user": 0, "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
                 "pending": 0, "handoff-last": 0, "scan": 0, "backlog-watch": 124,
                 "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "stale-asks": 0,
-                "requests-needing-owner": 0, "pr-followups": 0})
+                "requests-needing-owner": 0, "pr-followups": 0, "close-finished": None})
             warning = "gh の API ユーザーが another-account"
             self.assertEqual(out.getvalue().splitlines()[0], warning)
             by_name = {row["name"]: row for row in result}
+            self.assertEqual(by_name["close-finished"]["result"], str(run_dir / "cleanup-result.json"))
             for name in ("gh-api-user", "scan", "asana99-status", "pr-followups"):
                 self.assertEqual(by_name[name]["gh_warning"], warning)
             self.assertIsNone(by_name["inbox"]["gh_warning"])
@@ -13160,7 +13189,7 @@ class HourlyReadTests(unittest.TestCase):
                              {("name", "command", "exit_code", "stdout", "stderr", "result", "error",
                                "retry", "compared_to", "changes", "read_at", "next_offset", "gh_warning",
                                "started_at", "finished_at", "elapsed_seconds")})
-            self.assertEqual({item["error"] for item in result[-3:]}, {"skipped: scan failed"})
+            self.assertEqual({item["error"] for item in result[-4:]}, {"skipped: scan failed"})
 
 
 class HourlyTabCleanupTests(unittest.TestCase):
