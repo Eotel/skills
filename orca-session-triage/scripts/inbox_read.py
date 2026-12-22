@@ -1404,24 +1404,91 @@ def held_until_signal(me: str, holds: Path) -> dict[str, str]:
             and row["status"] in ("staged", "active")}
 
 
-def sends_to(me: str, handles: set[str], events: Path) -> dict[str, list[tuple[datetime, str]]]:
-    found: dict[str, list[tuple[datetime, str]]] = {handle: [] for handle in handles}
+def sends_to(me: str, handles: set[str], events: Path) -> dict[str, list[datetime]]:
+    found: dict[str, list[datetime]] = {handle: [] for handle in handles}
     if not events.exists():
         return found
-    board = "三浦さん（ボード）"
-    markers = {json.dumps(sender, ensure_ascii=ascii_only).encode()
-               for sender in (me, board) for ascii_only in (True, False)}
+    mine = json.dumps(me).encode()
     with events.open("rb") as stream:
         for raw in stream:
-            if not any(marker in raw for marker in markers):
+            if mine not in raw:
                 continue
             item = entry(raw)
-            if (item and item.get("type") == "send" and (sender := item.get("from")) in (me, board)
-                    and item.get("to") in found
+            if (item and item.get("type") == "send" and item.get("from") == me and item.get("to") in found
                     and (sent := asked_at(item))):
-                reply = "のボードの回答への返事" if sender == board else "の send への返事"
-                found[item["to"]].append((sent, reply))
+                found[item["to"]].append(sent)
     return found
+
+
+BOARD_SENDER = "三浦さん（ボード）"
+BOARD_SENDER_MARKERS = tuple(json.dumps(BOARD_SENDER, ensure_ascii=ascii_only).encode()
+                             for ascii_only in (False, True))
+
+
+def board_sends(events: Path, offset: int) -> tuple[int, list[tuple[str, str]]]:
+    sends = []
+    try:
+        with events.open("rb") as stream:
+            if offset > stream.seek(0, os.SEEK_END):
+                offset = 0
+            stream.seek(offset)
+            for raw in stream:
+                if not raw.endswith(b"\n"):
+                    break
+                offset += len(raw)
+                if (any(marker in raw for marker in BOARD_SENDER_MARKERS) and (item := entry(raw))
+                        and item.get("type") == "send" and item.get("from") == BOARD_SENDER
+                        and item.get("to") and not str(item.get("text") or "").startswith(f"{BOARD_SENDER}からの指示 [")):
+                    sends.append(item)
+    except FileNotFoundError:
+        return offset, []
+    ids = {item["intent_id"] for item in sends if item.get("intent_id")}
+    intents = {}
+    if ids:
+        journal = events.with_name(events.name + ".delivery")
+        try:
+            with journal.open("rb") as stream:
+                for raw in stream:
+                    if (item := entry(raw)) and item.get("type") == "send-intent" and item.get("id") in ids:
+                        intents[item["id"]] = item
+        except FileNotFoundError:
+            pass
+    waits = []
+    for send in sends:
+        at = asked_at(intents.get(send.get("intent_id"), send)) or asked_at(send)
+        if at:
+            waits.append((str(send["to"]), at.replace(microsecond=0).isoformat()))
+    return offset, waits
+
+
+def board_replies(events: Path, state: dict, reports: list[dict], new_data: bytes) -> dict[str, tuple[dict, str]]:
+    initial = "offset" not in state
+    offset, new_waits = board_sends(events, state.get("offset", 0))
+    pending: dict[str, list[datetime]] = {}
+    for handle, ts in [*state.get("pending", []), *new_waits]:
+        pending.setdefault(handle, []).append(datetime.fromisoformat(ts))
+    notified = set(state.get("notified", []))
+    replies = {}
+    if pending:
+        fresh = {item.get("id") for raw in new_data.splitlines() if (item := entry(raw))} if initial else set()
+        for report in reports:
+            handle = str(report.get("handle") or "")
+            if (handle not in pending or report.get("kind") != "info" or not (identifier := report.get("id"))
+                    or report.get("step") in ("board-answer", "board-answer-recorded")
+                    or not (reported := asked_at(report))):
+                continue
+            sent = max((at for at in pending[handle] if at <= reported), default=None)
+            if sent is None:
+                continue
+            remaining = [at for at in pending.pop(handle) if at > reported]
+            if remaining:
+                pending[handle] = remaining
+            if identifier not in notified and (not initial or identifier in fresh):
+                replies[identifier] = (report, f"{sent.astimezone():%H:%M} のボードの回答への返事")
+            notified.add(identifier)
+    state.update(offset=offset, pending=[[handle, at.isoformat()] for handle, times in pending.items() for at in times],
+                 notified=sorted(notified))
+    return replies
 
 
 def last_reports(inbox: Path, end: int) -> dict[str, dict]:
@@ -1433,8 +1500,8 @@ def last_reports(inbox: Path, end: int) -> dict[str, dict]:
 
 def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> list[str | None]:
     """Why this tab waits on each info of `items` (None for the rest): the lane is on hold until this tab's release
-    signal, or the info is the lane's first report since this tab or the board last sent to it. `previous` holds
-    each lane's report before `items`."""
+    signal, or the info is the lane's first report since this tab last sent to it. `previous` holds each lane's
+    report before `items`."""
     held = held_until_signal(me, holds_path())
     sends = sends_to(me, {str(item["handle"]) for item in items if item.get("handle")}, events_path())
     reasons: list[str | None] = []
@@ -1443,13 +1510,12 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
         if handle and item.get("kind") == "info":
             reported, since = asked_at(item), previous.get(handle)
             since_at = asked_at(since) if since else None
-            replied = [(sent, source) for sent, source in sends.get(handle, [])
+            replied = [sent for sent in sends.get(handle, [])
                        if (reported is None or sent <= reported) and (since_at is None or sent > since_at)]
             if handle in held:
                 reason = f"待機 {held[handle]} の解除待ち"
             elif replied:
-                sent, reply = max(replied, key=itemgetter(0))
-                reason = f"{sent.astimezone():%H:%M} {reply}"
+                reason = f"{max(replied).astimezone():%H:%M} の send への返事"
         if handle:
             previous[handle] = item
         reasons.append(reason)
@@ -1457,7 +1523,8 @@ def waited_reasons(items: list[dict], previous: dict[str, dict], me: str) -> lis
 
 
 def new_lines(inbox: Path, start: int, data: bytes, me: str | None, *,
-              confirmed_through: int = 0) -> list[tuple[str, bool]]:
+              confirmed_through: int = 0,
+              replies: dict[str, tuple[dict, str]] | None = None) -> list[tuple[str, bool]]:
     """A summary line per new ask, board answer and done, and per info this tab waits on (`waited_reasons`) with its reason,
     each with whether it needs the short batching interval."""
     items, ends = [], []
@@ -1469,13 +1536,17 @@ def new_lines(inbox: Path, start: int, data: bytes, me: str | None, *,
             ends.append(end)
     waits_on = me and any(item.get("kind") == "info" for item in items)
     reasons = waited_reasons(items, last_reports(inbox, start), me) if waits_on else [None] * len(items)
+    replies = dict(replies or {})
     lines = []
     for item, reason, end in zip(items, reasons, ends):
+        if reply := replies.pop(item.get("id"), None):
+            reason = reply[1]
         answer = item.get("kind") == "info" and item.get("step") == "board-answer"
         shared = item.get("kind") in WATCHED_KINDS or answer
         if (shared and end > confirmed_through) or (reason and not shared):
             line = summary_line(item) + (f"  [{reason}]" if reason else "")
             lines.append((line, item.get("kind") == "ask" or answer))
+    lines.extend((f"{summary_line(report)}  [{reason}]", False) for report, reason in replies.values())
     return lines
 
 
@@ -1686,6 +1757,12 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                 print("watch: ORCA_TERMINAL_HANDLE が無いため、待っている info を選べない（ask・ボード回答・done のみ通知）",
                       file=sys.stderr)
             position = saved = int(cursor.read_text().strip())
+            board_checkpoint = cursor.with_name(cursor.name + ".board-replies.json")
+            try:
+                board = json.loads(board_checkpoint.read_text(encoding="utf-8")) if me else {}
+            except FileNotFoundError:
+                board = {}
+            saved_board = board.copy()
             batch: list[str] = []
             urgent = False
             batch_started = 0.0
@@ -1694,14 +1771,16 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                     return
                 data = bytes_after(inbox, position)
                 complete = complete_end(data)
-                tagged = new_lines(inbox, position, data[:complete], me,
-                                   confirmed_through=confirmed_through) if complete else []
+                entries = inbox_entries(inbox)
+                replies = board_replies(events_path(), board, entries, data[:complete]) if me else {}
+                tagged = new_lines(inbox, position, data[:complete], me, confirmed_through=confirmed_through,
+                                   replies=replies)
                 lines = [line for line, _ in tagged]
                 urgent = urgent or any(immediate for _, immediate in tagged)
                 position += complete
                 now = datetime.now().astimezone()
                 claims = read_claims(claims_path())
-                asks = open_asks(inbox_entries(inbox), answered_ids(answers))
+                asks = open_asks(entries, answered_ids(answers))
                 for ask in asks:
                     claim = ask_claim(ask, claims)
                     if claim:
@@ -1727,6 +1806,9 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                     if batch or position != saved:
                         save(cursor, position)
                         saved = position
+                    if board != saved_board:
+                        save_watch_checkpoint(board_checkpoint, board)
+                        saved_board = board.copy()
                     if options.once or batch and options.exit_on_event:
                         return
                     batch = []

@@ -14738,7 +14738,9 @@ class InboxReadTests(unittest.TestCase):
                  "ts": (sent + timedelta(minutes=minute)).isoformat(), "text": message}
                 for minute, message in [(-1, "着手"), (1, "回答を確認しました"), (2, "調査中です")]
             ]
-            write_jsonl(inbox, reports)
+            question = {**reports[0], "kind": "ask", "id": "follow-up", "ts": sent.isoformat(),
+                        "text": "追加の質問"}
+            write_jsonl(inbox, [reports[0], question, *reports[1:]])
             cursor.write_text("0\n")
             write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle, "ts": sent.isoformat()}])
             environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
@@ -14746,11 +14748,73 @@ class InboxReadTests(unittest.TestCase):
                            "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
                            "ORCA_TERMINAL_HANDLE": "term_lead"}
             with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                self.assertEqual(inbox_read.main(["watch", "--once", "--remind-after", "9999999"]), 0)
 
-        self.assertEqual(len(out.getvalue().splitlines()), 1)
-        self.assertIn("回答を確認しました", out.getvalue())
-        self.assertIn(f"[{sent:%H:%M} のボードの回答への返事]", out.getvalue())
+        lines = out.getvalue().strip().removeprefix("2 件: ").split(" ｜ ")
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("追加の質問", lines[0])
+        self.assertIn("回答を確認しました", lines[1])
+        self.assertTrue(lines[1].endswith(f"[{sent:%H:%M} のボードの回答への返事]"), lines)
+
+    def test_watch_recovers_a_board_reply_that_arrived_before_send_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
+            events = Path(root) / "events.jsonl"
+            sent = datetime(2026, 12, 21, 10, tzinfo=timezone(timedelta(hours=9))).astimezone()
+            reported = sent + timedelta(seconds=5)
+            confirmed = sent + timedelta(seconds=10)
+            handle = "term_worker"
+            write_jsonl(inbox, [
+                {"id": "first", "kind": "info", "handle": handle, "worktree": "worker",
+                 "ts": reported.isoformat(), "text": "最初の返事"},
+                {"id": "second", "kind": "info", "handle": handle, "worktree": "worker",
+                 "ts": (confirmed + timedelta(seconds=5)).isoformat(), "text": "補足"},
+            ])
+            cursor.write_text("0\n")
+            events.touch()
+            write_jsonl(events.with_name(events.name + ".delivery"), [
+                {"type": "send-intent", "id": "intent-1", "ts": sent.isoformat()},
+            ])
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                           "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
+                           "ORCA_TERMINAL_HANDLE": "term_lead"}
+            with patch.dict(os.environ, environment):
+                with redirect_stdout(io.StringIO()) as before:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                self.assertEqual(before.getvalue(), "")
+                self.assertEqual(int(cursor.read_text()), inbox.stat().st_size)
+
+                write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle,
+                                     "ts": confirmed.isoformat(), "intent_id": "intent-1"}])
+                with redirect_stdout(io.StringIO()) as after:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+                with redirect_stdout(io.StringIO()) as repeated:
+                    self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+
+        self.assertIn("最初の返事", after.getvalue())
+        self.assertIn(f"[{sent:%H:%M} のボードの回答への返事]", after.getvalue())
+        self.assertNotIn("補足", after.getvalue())
+        self.assertEqual(repeated.getvalue(), "")
+
+    def test_watch_does_not_treat_a_direct_board_instruction_as_an_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            inbox, cursor = Path(root) / "inbox.jsonl", Path(root) / "watch.offset"
+            events = Path(root) / "events.jsonl"
+            sent = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+            handle = "term_worker"
+            write_jsonl(inbox, [{"id": "info", "kind": "info", "handle": handle, "worktree": "worker",
+                                 "ts": (sent + timedelta(minutes=1)).isoformat(), "text": "指示を確認しました"}])
+            cursor.write_text("0\n")
+            write_jsonl(events, [{"type": "send", "from": "三浦さん（ボード）", "to": handle,
+                                 "ts": sent.isoformat(), "text": "三浦さん（ボード）からの指示 [message-id]\n\nログを確認してください"}])
+            environment = {"TRIAGE_INBOX": str(inbox), "TRIAGE_READ_OFFSET": str(cursor),
+                           "TRIAGE_ASK_ANSWERS": str(Path(root) / "answers.jsonl"),
+                           "TRIAGE_HOLDS": str(Path(root) / "holds.sqlite"), "ORCA_BOARD_EVENTS": str(events),
+                           "ORCA_TERMINAL_HANDLE": "term_lead"}
+            with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(inbox_read.main(["watch", "--once"]), 0)
+        self.assertEqual(out.getvalue(), "")
 
     def test_watch_can_end_at_its_first_notice_without_repeating_a_reminder(self) -> None:
         # A background command has no deadline in a local session and wakes the tab when it ends.
