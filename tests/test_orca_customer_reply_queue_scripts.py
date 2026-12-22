@@ -118,11 +118,51 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
         on_board = {"channel": "board_ask", "ref": "6f1ed65b", "presented_at": presented_at}
         _, missing = customer_reply_queue.validate_presentation(on_board, artifact=artifact)
         self.assertEqual(missing, [])
-        other_owner = dict(artifact, next_owner="溝上様（SVM-381）")
+        other_owner = dict(artifact, next_owner="先方の担当者（DEMO-1）")
         _, missing = customer_reply_queue.validate_presentation(
             report_only, artifact=other_owner, require_report_verification=False,
         )
         self.assertEqual(missing, [])
+
+    def test_cli_rejects_non_ask_channels_without_overwriting_a_saved_ask(self) -> None:
+        now = datetime(2026, 12, 22, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue_path = root / "customer-reply-candidates.json"
+            document = customer_reply_queue.build_document(
+                pane="p1",
+                rows=[{"key": "DEMO-1", "kind": "返信"}],
+                now=now,
+                run_dir="20261222T000000Z-cli",
+                run_started=now,
+            )
+            queue_path.write_text(json.dumps(document), encoding="utf-8")
+            common = ["--file", str(queue_path), "--key", "DEMO-1", "--decisions", str(root / "decisions.jsonl")]
+            waiting = ["--waiting-reason", "判断待ち", "--interim-report", "確認中です。", "--next-owner"]
+
+            for owner in ("三浦さん（可否の判断）", "三浦", "三浦様", "miura", "Miura さん"):
+                for allowed in ("ask_user_question", "board_ask"):
+                    with self.subTest(owner=owner, allowed=allowed), redirect_stdout(io.StringIO()):
+                        code = customer_reply_queue.main([
+                            "record", *common, *waiting, owner, "--present-channel", allowed, "--present-ref", "ask-1",
+                        ])
+                        self.assertEqual(code, 0)
+                        self.assertEqual(json.loads(queue_path.read_bytes())["queue"][0]["status"], "processed")
+                before = queue_path.read_bytes()
+                for channel in ("report", "backlog_prepare_report"):
+                    for command in (
+                        ["present", *common, "--channel", channel, "--ref", "report-1"],
+                        ["record", *common, *waiting, owner, "--present-channel", channel, "--present-ref", "report-1"],
+                    ):
+                        with (
+                            self.subTest(owner=owner, channel=channel, command=command[0]),
+                            redirect_stdout(io.StringIO()),
+                            redirect_stderr(io.StringIO()) as err,
+                        ):
+                            code = customer_reply_queue.main(command)
+                            self.assertEqual(code, 1)
+                            self.assertIn("ボードの ask か AskUserQuestion", err.getvalue())
+                            self.assertEqual(queue_path.read_bytes(), before)
 
     def test_listing_0937_unreplied_keys_without_artifacts_is_rejected_and_passes_when_complete(self) -> None:
         started = datetime(2026, 12, 22, 0, 2, 0, tzinfo=timezone.utc)
