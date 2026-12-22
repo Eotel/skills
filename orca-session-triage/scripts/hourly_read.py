@@ -33,6 +33,7 @@ import tempfile
 import time
 from typing import TextIO
 
+import customer_reply_queue
 import hourly_runtime
 import hourly_state
 import inbox_read
@@ -49,7 +50,7 @@ SAVED_RESULTS = {
     "stale-asks": "list / id・state・since・question",
     "pending": "dict / 区分ごとの id・state・since・question",
     "asana99-status": "list / url・github.state・task",
-    "customer-reply-candidates": "dict / keys・rows",
+    "customer-reply-candidates": "dict / keys・rows・queue・summary",
     "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
     "cleanup-ask": "dict / indefinite_retain・unanswered_removal・kept_worktrees",
 }
@@ -76,7 +77,7 @@ BACKLOG_KEY = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
 CURRENT_DEADLINE = re.compile(r"^期限(?:超過|は今日|間近) (\d{4}-\d{2}-\d{2})\b")
 CANDIDATE_KINDS = ("返信", "期限", "担当確認", "担当なし")
 ANSWER_SEGMENT = re.compile(r" \| 答え (\d{4}/\d{2}/\d{2} \d{2}:\d{2} .*)$")
-REPLY_COMMENT_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2}) .*?comment-\d+「.*」 \| ((?:\d+時間)?\d+分)(?: \| (.*))?$")
+REPLY_COMMENT_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2}) .*?(comment-\d+)「.*」 \| ((?:\d+時間)?\d+分)(?: \| (.*))?$")
 TIME_ELAPSED_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2})(?: [^|]*)? \| ((?:\d+時間)?\d+分)(?: \| (.*))?$")
 STATUS_OWNER_SEGMENT = re.compile(r" \| ([^|]+で自分が担当)(?: \| (.*))?$")
 NON_OWNER_PARTS = ("報告 ", "PR ", "issue ", "答え ", "担当へ未送達", "話題を取れなかった")
@@ -417,10 +418,13 @@ def first_owner(tail: str | None) -> str:
 def backlog_reply_row(kind: str, key: str, line: str) -> dict[str, str]:
     body = line.removesuffix(" | 担当へ未送達")
     when = ""
+    comment_id = ""
     elapsed = ""
     status_note = ""
     tail = ""
-    if match := (REPLY_COMMENT_SEGMENT.search(body) or TIME_ELAPSED_SEGMENT.search(body)):
+    if match := REPLY_COMMENT_SEGMENT.search(body):
+        when, comment_id, elapsed, tail = match[1], match[2], match[3], match[4] or ""
+    elif match := TIME_ELAPSED_SEGMENT.search(body):
         when, elapsed, tail = match[1], match[2], match[3] or ""
     elif status_match := STATUS_OWNER_SEGMENT.search(body):
         status_note, tail = status_match[1], status_match[2] or ""
@@ -440,7 +444,19 @@ def backlog_reply_row(kind: str, key: str, line: str) -> dict[str, str]:
         request = status_note
     else:
         request = "-"
-    return {"key": key, "kind": kind, "request": request, "owner": owner, "answer": answer}
+    parsed_at, request_precision = customer_reply_queue.parse_request_at_with_precision(when)
+    request_at = parsed_at.isoformat() if parsed_at is not None else ""
+    request_id = comment_id or (f"at:{request_at}" if request_at else "")
+    return {
+        "key": key,
+        "kind": kind,
+        "request": request,
+        "request_id": request_id,
+        "request_at": request_at,
+        "request_at_precision": request_precision,
+        "owner": owner,
+        "answer": answer,
+    }
 
 
 def is_unowned_open_backlog_gap(row: object) -> bool:
@@ -456,10 +472,14 @@ def is_unowned_open_backlog_gap(row: object) -> bool:
 
 
 def report_customer_replies(reads: dict[str, dict], directory: Path, now: datetime,
-                            emit: Callable[[str], None]) -> None:
+                            emit: Callable[[str], None], *,
+                            previous_queue: dict | None = None,
+                            decisions_log: Path | None = None,
+                            run_started: datetime | None = None) -> None:
     rows: dict[str, dict[str, str]] = {}
     backlog, tracker = reads["backlog-watch"], reads["tracker-gaps"]
-    if backlog["exit_code"] == 0:
+    backlog_ok = backlog["exit_code"] == 0
+    if backlog_ok:
         for line in Path(backlog["stdout"]).read_text(encoding="utf-8").splitlines():
             if (match := REPLY_ROW.match(line)) and match[2] not in rows:
                 rows[match[2]] = backlog_reply_row(match[1], match[2], line)
@@ -494,11 +514,31 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
                          "owner": "担当なし", "answer": "-"}
     ordered = sorted(rows.values(), key=lambda item: (CANDIDATE_KINDS.index(candidate_base_kind(item["kind"])), item["key"]))
     destination = directory / "customer-reply-candidates.json"
-    json_output.emit({"pane": os.environ.get("ORCA_PANE_KEY"), "keys": sorted(rows), "rows": ordered}, destination)
+    decisions = customer_reply_queue.load_decisions(decisions_log)
+    queue_document = customer_reply_queue.build_document(
+        pane=os.environ.get("ORCA_PANE_KEY"),
+        rows=ordered,
+        now=now,
+        run_dir=directory.name,
+        previous=previous_queue,
+        decisions=decisions,
+        run_started=run_started,
+        backlog_ok=backlog_ok,
+    )
+    json_output.emit(queue_document, destination)
+    evaluation = customer_reply_queue.evaluate_document(queue_document, decisions=decisions)
     counts = {kind: sum(1 for item in ordered if candidate_base_kind(item["kind"]) == kind) for kind in CANDIDATE_KINDS}
     breakdown = "・".join(f"{kind} {counts[kind]}" for kind in CANDIDATE_KINDS)
+    queue_status = (
+        f"顧客依頼キュー 未処理 {len(evaluation.pending)} 件"
+        f"（処理済み {len(evaluation.processed)}・除外 {len(evaluation.excluded)}）"
+        if evaluation.backlog_ok
+        else "顧客依頼キュー 未確認（backlog-watch 失敗）"
+    )
     emit(f"最終報告の『顧客への未返信』に書く課題キー 全 {len(ordered)} 件（{breakdown}）。"
-         f"担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する | {destination}")
+         f"担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する"
+         f" | {queue_status}"
+         f" | {destination}")
     for item in ordered:
         emit(f"  {item['key']} | {item['kind']} | {item['request']} | {item['owner']} | {item['answer']}")
 
@@ -1149,7 +1189,18 @@ def main(argv: list[str] | None = None) -> int:
                 print_scan_recovery(args, root, scan, emit)
         compare_reads(results, history)
         json_output.emit(results, results_path)
-        report_customer_replies(finished, directory, now, emit)
+        previous_queue = customer_reply_queue.latest_previous_document(root, exclude=directory)
+        run_started: datetime | None = None
+        try:
+            own = hourly_runtime.own_run(args.orca) or {}
+            started_ms = own.get("startedAt") or own.get("scheduledFor")
+            if isinstance(started_ms, (int, float)):
+                run_started = datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            run_started = None
+        report_customer_replies(
+            finished, directory, now, emit, previous_queue=previous_queue, run_started=run_started,
+        )
         preview_tasks = {"stale-asks", "pr-followups", "backlog-watch", "close-finished"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
             print_read(result, now, emit)
@@ -1157,6 +1208,10 @@ def main(argv: list[str] | None = None) -> int:
             queue_path = directory / "review-queue.json"
             queue = json.loads(queue_path.read_text(encoding="utf-8"))
             emit(f"review queue: {queue_path}（{len(queue['rows'])} 行）／分類: orca-row-classify {directory}")
+        customer_queue_path = directory / "customer-reply-candidates.json"
+        if customer_queue_path.is_file():
+            queue_script = Path(__file__).with_name("customer_reply_queue.py").resolve()
+            emit("customer reply queue: " + shlex.join([str(queue_script), "check", "--file", str(customer_queue_path)]))
         if omitted:
             print(f"標準出力の上限により {omitted} 行省略。詳細は results の JSON を参照してください。")
         print(saved_commands(directory))
