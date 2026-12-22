@@ -6,12 +6,12 @@
 
 ## Context
 
-[Give only non-obvious facts and point to applicable repository documentation.]
+[Give non-obvious facts, known files or symbols, and applicable repository documentation.]
 
 ## Done when
 
 - [Observable behavior or artifact]
-- [Verification capable of detecting failure in the changed behavior]
+- [A check capable of detecting failure, with its command, working directory, and prerequisites when known]
 
 ## Boundaries
 
