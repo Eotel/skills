@@ -452,6 +452,12 @@ def validate_report_content(key: str, artifact: object, key_blocks: Mapping[str,
     return []
 
 
+def _waits_on_miura(artifact: object) -> bool:
+    if not isinstance(artifact, dict) or artifact.get("kind") != "waiting":
+        return False
+    return "三浦さん" in str(artifact.get("next_owner") or "")
+
+
 def validate_presentation(
     presentation: object,
     *,
@@ -473,6 +479,8 @@ def validate_presentation(
         return channel, ["三浦さんへの提示記録"]
     if channel in CHANNELS_REQUIRING_REF and not is_substantive_text(presentation.get("ref")):
         return channel, ["三浦さんへの提示記録（参照 ID）"]
+    if channel == "report" and _waits_on_miura(artifact):
+        return channel, ["三浦さんの判断待ちはボードの ask か AskUserQuestion で提示（報告本文だけでは不可）"]
     if request_at is not None and presented_at < request_at:
         return channel, ["最新依頼に対する三浦さんへの提示記録"]
     if run_started is not None and presented_at.timestamp() + 1 < run_started.timestamp():

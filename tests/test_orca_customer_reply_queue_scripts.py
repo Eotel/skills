@@ -107,6 +107,23 @@ def write_0937_exclusions(path: Path) -> None:
 
 
 class CustomerReplyQueueRegressionTests(unittest.TestCase):
+    def test_waiting_on_miura_needs_board_ask_not_report_only(self) -> None:
+        presented_at = datetime.now(timezone.utc).isoformat()
+        artifact = {"kind": "waiting", "reason": "判断待ち", "next_owner": "三浦さん（可否の判断）", "interim_report": "整理して返信します"}
+        report_only = {"channel": "report", "presented_at": presented_at}
+        _, missing = customer_reply_queue.validate_presentation(
+            report_only, artifact=artifact, require_report_verification=False,
+        )
+        self.assertTrue(any("ask" in item for item in missing), missing)
+        on_board = {"channel": "board_ask", "ref": "6f1ed65b", "presented_at": presented_at}
+        _, missing = customer_reply_queue.validate_presentation(on_board, artifact=artifact)
+        self.assertEqual(missing, [])
+        other_owner = dict(artifact, next_owner="溝上様（SVM-381）")
+        _, missing = customer_reply_queue.validate_presentation(
+            report_only, artifact=other_owner, require_report_verification=False,
+        )
+        self.assertEqual(missing, [])
+
     def test_listing_0937_unreplied_keys_without_artifacts_is_rejected_and_passes_when_complete(self) -> None:
         started = datetime(2026, 12, 22, 0, 2, 0, tzinfo=timezone.utc)
         recorded_at = datetime(2026, 12, 22, 0, 48, 0, tzinfo=timezone.utc)

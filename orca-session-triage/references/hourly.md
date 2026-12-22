@@ -268,6 +268,18 @@ has none or a shorter one, so a tool that runs past the default 120 seconds
 stays in the foreground and its output is read in place. Do not add the timeout
 by hand.
 
+## Decisions for the user reach the board as asks
+
+The board lists only `ask` entries; an `info` never appears there. A customer
+reply or an unanswered item that waits on 三浦さん goes out as
+`triage-notify --kind ask --waits-on 三浦さん --questions …`, reusing the ID of
+an existing ask or decision key, and its ID is recorded with
+`customer_reply_queue.py present --channel board_ask --ref <ask id>`. For a
+`waiting` customer item whose `next_owner` names 三浦さん, the Stop hook
+refuses a `report` presentation. Put the list itself in the run's report and
+the decision in the ask. A record that is not a question (a login-expired
+notice, for example) is never an item in the presented records.
+
 ## In the run
 
 At the start, run
