@@ -345,6 +345,22 @@ class EvidenceDateTests(unittest.TestCase):
             next_page = retro_evidence.evidence_page(path, "claude", first["next"], human=True)
             self.assertEqual([row["line"] for row in next_page["rows"]], [4, 6])
 
+    def test_claude_shows_a_mid_turn_input_with_an_image_once(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            said = "[Image #1]\n公開を取り下げてください"
+            queued = {"type": "queue-operation", "operation": "enqueue", "content": said}
+            image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+            rows = [queued, {**queued, "operation": "remove", "reason": "absorbed_mid_turn"},
+                    {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                                                            "prompt": [{"type": "text", "text": said}, image]}},
+                    queued, {"type": "user", "message": {"content": said}}]
+            path.write_text("".join(json.dumps({**row, "timestamp": f"2026-12-02T00:0{i}:00Z"}) + "\n"
+                                    for i, row in enumerate(rows)))
+            page = retro_evidence.evidence_page(path, "claude", human=True)
+            self.assertEqual([(row["line"], row["excerpt"]) for row in page["rows"]], [
+                (3, "[Image #1] 公開を取り下げてください [画像 1 件]"), (5, "[Image #1] 公開を取り下げてください")])
+
     def test_date_keeps_only_records_written_on_that_jst_date(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.jsonl"
