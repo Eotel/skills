@@ -146,6 +146,34 @@ class CustomerReplyDraftTests(unittest.TestCase):
         self.assertIn("最新の入力に対する生成・検査", result.missing)
         self.assertFalse(result.generation_delay_reported)
 
+    def test_changed_automatic_draft_is_hidden_on_timeout_and_can_be_reused_if_input_returns(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def prepare_run(name: str, count: int, generate: Mock, previous: dict | None = None) -> dict:
+                def read(item: dict, _deadline: float) -> dict:
+                    return {**snapshot(item["key"], result=True), "evidence": [f"この課題に資料を{count}件添付しました。"]}
+
+                document = queue(root / name, previous)
+                document["queue"] = document["queue"][:1]
+                customer_reply_draft.prepare(document, root / name, read, generate, Mock())
+                return document
+
+            generated = Mock(side_effect=lambda data, *_: draft(data))
+            first = prepare_run("first", 1, generated)
+            failed = Mock(side_effect=TimeoutError)
+            second = prepare_run("second", 2, failed, first)
+            self.assertIsNone(second["queue"][0]["artifact"])
+            self.assertEqual(second["queue"][0]["generation"]["status"], "failed")
+            with patch.object(customer_reply_draft, "MAX_CODEX_CALLS", 0):
+                deferred = prepare_run("deferred", 2, failed, first)
+            self.assertIsNone(deferred["queue"][0]["artifact"])
+            self.assertEqual(deferred["queue"][0]["generation"]["status"], "deferred")
+            restored = prepare_run("third", 1, failed, second)
+            self.assertEqual(restored["queue"][0]["generation"]["status"], "reused")
+            self.assertIn("1件", restored["queue"][0]["artifact"]["draft"])
+            self.assertEqual(failed.call_count, 1)
+
     def test_hourly_read_requires_each_failed_reason_in_the_correct_report_block(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)

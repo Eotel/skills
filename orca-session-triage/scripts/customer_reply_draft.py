@@ -291,6 +291,8 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
             state["artifact_digest"] = digest
             if artifact["kind"] == "reply_draft":
                 state["human_check"] = HUMAN_CHECK
+        elif isinstance(artifact, dict) and artifact.get("recorded_by") == queue.GENERATED_DRAFT_AUTHOR:
+            artifact = None
         item.update(generation=state, artifact=artifact, status="pending")
     result = {"model": MODEL, "effort": EFFORT, "codex_limit": MAX_CODEX_CALLS,
               "codex_timeout_seconds": CODEX_TIMEOUT, "codex_calls": attempts,
