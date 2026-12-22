@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from email.message import Message
 from types import ModuleType
@@ -3221,6 +3222,10 @@ class ScanCommandTests(unittest.TestCase):
         def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if argv[1:3] == ["worktree", "ps"]:
                 result = {"worktrees": [{"path": row["path"], "agents": [agent]}]}
+            elif argv[1:3] == ["orchestration", "run-list"]:
+                result = {"runs": [], "nextCursor": None}
+            elif argv[1:3] == ["orchestration", "run-current"]:
+                result = {"run": None}
             elif argv[1:3] == ["terminal", "read"]:
                 result = {"terminal": screen}
             else:
@@ -3420,12 +3425,15 @@ class ScanCommandTests(unittest.TestCase):
         def orca(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if argv[1:3] == ["worktree", "ps"]:
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"worktrees": []}}), "")
-            if argv[1:3] == ["orchestration", "run-current"]:
-                handle = argv[argv.index("--from") + 1]
-                if handle in {"term_coordinator", "term_remote_shell"}:
+            if argv[1:3] == ["orchestration", "run-list"]:
+                runs = []
+                if "--environment" in argv:
                     self.assertEqual(argv[argv.index("--environment") + 1], "macbook-pro-16")
-                run = {"id": "run_service", "objective": "Harness service lanes"} if handle == "term_coordinator" else None
-                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"run": run}}), "")
+                    runs.append({"id": "run_service", "coordinator_handle": "term_coordinator"})
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {
+                    "runs": runs, "nextCursor": None}}), "")
+            if argv[1:3] == ["orchestration", "run-current"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"run": None}}), "")
             handle = argv[argv.index("--terminal") + 1]
             if argv[1:3] == ["terminal", "read"]:
                 screen = {"terminal": {"source": "screen", "tail": screens[handle]}}
@@ -3436,6 +3444,7 @@ class ScanCommandTests(unittest.TestCase):
 
         with patch.object(close_tabs.subprocess, "run", side_effect=orca), redirect_stdout(io.StringIO()) as out:
             code = scan.main(["--from", str(saved), "--close-finished", "--decisions-file", str(decisions),
+                              "--state-file", str(self.dir / "state.json"),
                               "--claude-projects", str(self.dir / "projects")])
 
         self.assertEqual((code, closed), (0, ["term_shell", "term_remote_shell"]))
@@ -5295,6 +5304,10 @@ class CloseTabsRowCommandTests(unittest.TestCase):
                 if argv[1:3] == ["worktree", "ps"]:
                     stamp = scan.parse_time("2026-10-27T01:01:00Z").timestamp() * 1000
                     result = {"worktrees": [{"path": "/w/moved", "agents": [{"stateStartedAt": stamp}]}]}
+                elif argv[1:3] == ["orchestration", "run-list"]:
+                    result = {"runs": [], "nextCursor": None}
+                elif argv[1:3] == ["orchestration", "run-current"]:
+                    result = {"run": None}
                 else:
                     self.assertEqual(argv[1:3], ["terminal", "close"])
                     closed.append((environment, argv[argv.index("--terminal") + 1]))
@@ -12405,6 +12418,49 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_cleanup_lock_contention_does_not_publish_a_completed_cleanup_ask(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source, state = work / "scan.json", work / "state.json"
+            source.write_text(json.dumps([
+                {"path": str(work / "lane"), "orca_identity": "fixture", "class": "finished"}
+            ]))
+            args = Namespace(state_file=state, orca="fixture-orca")
+            board = work / "board.sqlite3"
+            with closing(sqlite3.connect(board)) as db, db:
+                db.execute("CREATE TABLE commitment (id TEXT, kind TEXT, lane TEXT, host TEXT, data TEXT, state TEXT)")
+                db.execute("INSERT INTO commitment VALUES ('a', 'hold', ?, NULL, '{}', 'open')", (str(work / "lane"),))
+            with ((work / "state.json.close-finished.lock").open("w") as lock, redirect_stdout(io.StringIO()),
+                  patch.dict(os.environ, {"ORCA_BOARD_DB": str(board)})):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(hourly.run_cleanup(args, source, work), 0)
+            result = json.loads((work / "cleanup-result.json").read_text())
+            self.assertEqual(result["status"], "skipped")
+            self.assertFalse((work / "cleanup-ask.json").exists())
+
+    def test_cleanup_ask_selects_latest_completed_result_while_current_is_pending(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root).resolve()
+            before, current = (parent / name for name in ("20261222T000000Z-before", "20261222T010000Z-current"))
+            before.mkdir()
+            current.mkdir()
+            (parent / "current").symlink_to(current)
+            (current / "results.json").write_text(json.dumps([
+                {"name": "close-finished", "result": str(current / "cleanup-result.json"), "exit_code": None}
+            ]))
+            argv = ["--output-root", root, "show", "cleanup-ask"]
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(hourly.main([*argv, "--dir", str(current)]), 3)
+            self.assertIn("片付けの結果待ち", error.getvalue())
+            (before / "cleanup-ask.json").write_text(json.dumps({"kept_worktrees": [
+                {"decision_key": "remove:/w/keep", "reason": "keep this"}]}))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as origin:
+                self.assertEqual(hourly.main(argv), 0)
+            self.assertIn("keep this", out.getvalue())
+            self.assertIn(str(before / "cleanup-ask.json"), origin.getvalue())
+
     def test_waiting_list_separates_work_after_an_answer_and_user_comments(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             report = Path(root) / "waiting-list.md"
@@ -12723,7 +12779,8 @@ class HourlyReadTests(unittest.TestCase):
                     stdout.write("[]")
                 return subprocess.CompletedProcess(args, 0)
 
-            with patch.object(hourly, "run_command", side_effect=run), redirect_stdout(io.StringIO()) as out, \
+            with patch.object(hourly, "run_command", side_effect=run), patch.object(hourly, "start_cleanup"), \
+                    redirect_stdout(io.StringIO()) as out, \
                     redirect_stderr(io.StringIO()) as err:
                 code = hourly.main(["--workspace", "/w/hourly", "--output-root", root])
             self.assertEqual(code, 0, out.getvalue() + err.getvalue())
@@ -12987,6 +13044,7 @@ class HourlyReadTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0)
 
             with (patch.object(hourly, "run_command", side_effect=run), patch("socket.create_connection"),
+                  patch.object(hourly, "start_cleanup"),
                   patch.object(os, "getloadavg", return_value=(301, 0, 0)),
                   patch.dict(os.environ, {"TRIAGE_LEAD_DECISIONS": str(decisions)}), redirect_stdout(io.StringIO()) as out):
                 hourly.main(["--workspace", "/w/triage", "--output-root", root, "--timeout", "40"])
@@ -13055,6 +13113,8 @@ class HourlyReadTests(unittest.TestCase):
                     stdout.seek(0)
                     stdout.write('{"needs_owner":[],"closed_issues":[]}\n')
                 if "--close-finished" in args:
+                    for name in ("results.json", "waiting-list.md", "customer-reply-candidates.json"):
+                        self.assertTrue((directory / "current" / name).is_file(), name)
                     stdout.seek(0)
                     stdout.write("merged: term_a: KEPT -> 未送信の入力\nmerged: term_b: CLOSED\n"
                                  "deleted: WORKTREE REMOVED (in_orca=false, on_disk=false)\n"
@@ -13063,20 +13123,22 @@ class HourlyReadTests(unittest.TestCase):
                     Path(args[args.index("--review-out") + 1]).write_text(json.dumps({"rows": [{"path": "/w/a"}]}))
                 return subprocess.CompletedProcess(args, 0)
             with (patch.object(hourly, "run_command", side_effect=run), patch.object(os, "getloadavg", return_value=(1, 0, 0)),
+                  patch.object(hourly, "start_cleanup") as launch,
                   redirect_stdout(io.StringIO()) as out):
                 code = hourly.main(["--workspace", "/w/triage", "--output-root", root])
             self.assertEqual(code, 1)
             run_dir = (directory / "current").resolve()
             result = json.loads((run_dir / "results.json").read_text())
-            self.assertEqual(len(seen), 17)
+            self.assertEqual(len(seen), 16)
             self.assertEqual({item["name"]: item["exit_code"] for item in result}, {
                 "gh-api-user": 0, "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
                 "pending": 0, "handoff-last": 0, "scan": 0, "backlog-watch": 124,
                 "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "stale-asks": 0,
-                "requests-needing-owner": 0, "pr-followups": 0, "close-finished": 0})
+                "requests-needing-owner": 0, "pr-followups": 0, "close-finished": None})
             warning = "gh の API ユーザーが another-account"
             self.assertEqual(out.getvalue().splitlines()[0], warning)
             by_name = {row["name"]: row for row in result}
+            self.assertEqual(by_name["close-finished"]["result"], str(run_dir / "cleanup-result.json"))
             for name in ("gh-api-user", "scan", "asana99-status", "pr-followups"):
                 self.assertEqual(by_name[name]["gh_warning"], warning)
             self.assertIsNone(by_name["inbox"]["gh_warning"])
@@ -13088,15 +13150,26 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(json.loads((run_dir / "tracker-gaps.json").read_text()), {"gaps": [], "new": [], "gone": []})
             self.assertIn("topic unavailable", (run_dir / "topic-check.stderr").read_text())
             self.assertIn("topic-check: exit 7", out.getvalue())
+            self.assertFalse((run_dir / "cleanup-result.json").exists())
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[1:], (run_dir / "scan.json", run_dir))
+            with patch.object(hourly, "run_command", side_effect=run), redirect_stdout(io.StringIO()) as summary:
+                self.assertEqual(hourly.run_cleanup(*launch.call_args.args), 0)
+            cleanup_result = json.loads((run_dir / "cleanup-result.json").read_text())
+            self.assertEqual(cleanup_result["exit_code"], 0)
+            self.assertGreaterEqual(cleanup_result["started_at"], by_name["pr-followups"]["finished_at"])
+            self.assertGreaterEqual(cleanup_result["finished_at"], cleanup_result["started_at"])
+            self.assertTrue((run_dir / "cleanup-ask.json").is_file())
             self.assertIn("close-finished: 個別に確認したタブ 閉じた 1 | 残した 1\n"
-                          "close-finished: 作業場 削除 1 | 保持 0 | 削除未確認 1\n", out.getvalue())
-            self.assertIn("merged: term_b: CLOSED\n", out.getvalue())
+                          "close-finished: 作業場 削除 1 | 保持 0 | 削除未確認 1\n", summary.getvalue())
+            self.assertIn("merged: term_b: CLOSED\n", summary.getvalue())
             self.assertIn(str(run_dir), out.getvalue())
             self.assertIn(f"review queue: {run_dir.resolve() / 'review-queue.json'}（1 行）／分類: orca-row-classify {run_dir.resolve()}",
                           out.getvalue())
             self.assertEqual(out.getvalue().splitlines()[-1],
                              f"results: {run_dir.resolve() / 'results.json'}（命令ごとの記録の配列。各記録の鍵: "
-                             "name・command・exit_code・stdout・stderr・result・error・retry・compared_to・changes・read_at・next_offset・gh_warning）")
+                             "name・command・exit_code・stdout・stderr・result・error・retry・compared_to・changes・"
+                             "read_at・next_offset・gh_warning・started_at・finished_at・elapsed_seconds）")
 
     def test_a_skipped_stale_asks_record_has_every_key_of_a_run_record(self) -> None:
         hourly = load_script("hourly_read")
@@ -13118,22 +13191,26 @@ class HourlyReadTests(unittest.TestCase):
             prior.parent.mkdir()
             prior.write_text("[]")
             with (patch.object(hourly, "run_command", side_effect=run) as read,
+                  patch.object(hourly, "start_cleanup") as launch,
                   patch("socket.create_connection"), redirect_stdout(io.StringIO()) as report):
                 self.assertEqual(hourly.main(["--workspace", "/w/triage", "--output-root", root]), 1)
                 self.assertEqual(sum("--review-out" in call.args[0] for call in read.call_args_list), 2)
-                recovery = next(line.split("4 命令を実行: ", 1)[1] for line in report.getvalue().splitlines()
-                                if "後続 4 命令を実行:" in line)
+                recovery = next(line.split("実行: ", 1)[1] for line in report.getvalue().splitlines()
+                                if "後続の読み取りと片付けを実行:" in line)
                 args = shlex.split(recovery)[1:]
                 self.assertEqual(args[:2], ["--resume-scan", str(prior)])
                 read.reset_mock()
                 self.assertEqual(hourly.main(args), 0)
-                self.assertEqual(read.call_count, 5)
-                self.assertEqual(sum(str(prior) in call.args[0] for call in read.call_args_list), 4)
+                self.assertEqual(read.call_count, 4)
+                self.assertEqual(sum(str(prior) in call.args[0] for call in read.call_args_list), 3)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[1], prior)
             run_dir = Path(root) / "current"
             result = json.loads((run_dir / "results.json").read_text())
             self.assertEqual({tuple(item) for item in result},
                              {("name", "command", "exit_code", "stdout", "stderr", "result", "error",
-                               "retry", "compared_to", "changes", "read_at", "next_offset", "gh_warning")})
+                               "retry", "compared_to", "changes", "read_at", "next_offset", "gh_warning",
+                               "started_at", "finished_at", "elapsed_seconds")})
             self.assertEqual({item["error"] for item in result[-4:]}, {"skipped: scan failed"})
 
 

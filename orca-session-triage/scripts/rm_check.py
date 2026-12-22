@@ -159,6 +159,15 @@ CHECKOUT_ABSENT: Literal["absent"] = "absent"
 REASON_PATHS = 10
 
 
+def uncommitted_blocker(reason: str) -> bool:
+    return re.fullmatch(r"\d+ uncommitted changes", reason) is not None
+
+
+def require_cleanup_time(deadline_at: float | None) -> None:
+    if deadline_at is not None and time.time() >= deadline_at:
+        raise TimeoutError("片付けの時間上限に達した")
+
+
 def git(cwd: str | Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
 
@@ -2206,7 +2215,7 @@ def archive_movers(worktree: Path, result: dict, movable: tuple[str, ...], *,
     `besides_nested` also lets nested worktrees ready to detach stay, for --detach-nested to remove."""
     # A review entry is "<path> (<where>)", and <where> holds no " (".
     paths = [*result["uncommitted"], *(entry.rpartition(" (")[0] for entry in result["review"])]
-    others = [blocker for blocker in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", blocker)
+    others = [blocker for blocker in result["blockers"] if not uncommitted_blocker(blocker)
               and not (besides_nested and blocker.startswith(NESTED_READY))]
     if others or result.get("containers") or not (paths or explicit):
         return []
@@ -2235,7 +2244,7 @@ def archive_movers(worktree: Path, result: dict, movable: tuple[str, ...], *,
 def holds_only_records(result: dict, movable: tuple[str, ...]) -> bool:
     """Whether only paths to review, changes inside the paths that may move, and nested worktrees ready to detach
     keep the worktree, so copying its records to main is a step toward removing it."""
-    others = [blocker for blocker in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", blocker)
+    others = [blocker for blocker in result["blockers"] if not uncommitted_blocker(blocker)
               and not blocker.startswith(NESTED_READY)]
     return (not others and not result.get("containers")
             and all(any(within(rel, named) for named in movable) for rel in result["uncommitted"]))
@@ -2264,7 +2273,7 @@ def reasons(result: dict) -> list[str]:
     decide. Empty when nothing keeps it."""
     uncommitted = result.get("uncommitted") or []
     listed = ", ".join(uncommitted[:REASON_PATHS]) + (", …" if len(uncommitted) > REASON_PATHS else "")
-    return [*("%s: %s" % (blocker, listed) if uncommitted and re.fullmatch(r"\d+ uncommitted changes", blocker)
+    return [*("%s: %s" % (blocker, listed) if uncommitted and uncommitted_blocker(blocker)
               else blocker for blocker in result["blockers"]),
             *("work record to move with --archive-scratch: %s (%s)" % (item["path"], item["kind"])
               for item in result.get("records") or []),
@@ -2320,7 +2329,7 @@ def remove_path(path: Path) -> None:
 
 
 def archive(source: Path, target: Path, worktree: Path, *, restore_approval: str | None = None,
-            recorded_paths: dict[str, Path] | None = None) -> dict:
+            recorded_paths: dict[str, Path] | None = None, deadline_at: float | None = None) -> dict:
     """Copy `source` to `target`, compare every file, record the move in the archive's manifest, then delete
     `source`. A copy that fails or differs is deleted and `source` stays, so nothing is lost on the way."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2342,9 +2351,20 @@ def archive(source: Path, target: Path, worktree: Path, *, restore_approval: str
         entry["restore_approval"] = restore_approval
         entry["recorded_paths"] = {name: str(path.relative_to(source)) for name, path in (recorded_paths or {}).items()
                                    if path.is_relative_to(source)}
+    try:
+        require_cleanup_time(deadline_at)
+    except TimeoutError as error:
+        remove_path(target)
+        return {**moved, "verified": False, "error": str(error)}
     with (target.parent / ARCHIVE_MANIFEST).open("a", encoding="utf-8") as manifest:
         manifest.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    remove_path(source)
+        manifest.flush()
+        try:
+            require_cleanup_time(deadline_at)
+        except TimeoutError as error:
+            manifest.write(json.dumps({**entry, "source_retained": True}, ensure_ascii=False) + "\n")
+            return {**moved, "verified": False, "error": str(error)}
+        remove_path(source)
     return moved
 
 
@@ -2572,6 +2592,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
     parser.add_argument("--main", help="main checkout to compare ignored files with (default: first `git worktree list` entry)")
     parser.add_argument("--base", help="ref that merged work must be in (default: the --pr base branch, else the remote branch the worktree started from, else origin/HEAD; without a PR, use the branch's upstream if only it holds HEAD)")
     parser.add_argument("--check-paused-holds", action="store_true", help="also check for a suspended Orca Task")
+    parser.add_argument("--cleanup-deadline", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--pr", help="PR number or upstream OWNER/REPO#NUMBER; a MERGED or OPEN PR whose head is HEAD clears the unmerged-commit "
                                                "check. Without it, a MERGED PR of the checked-out branch whose head is "
                                                "HEAD (asked of gh when HEAD is not in the base) counts the same")
@@ -3055,6 +3076,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                 recheck = partial(recheck, decided=tuple(decided))
                 result = recheck(restore=restore)
             else:
+                require_cleanup_time(args.cleanup_deadline)
                 copied = copy_to_main(Path(worktree), Path(main), result["review"])
                 if copied:
                     result = recheck()
@@ -3159,9 +3181,11 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                         path = PurePosixPath(name)
                         with suppress(OSError, ValueError):
                             recorded_paths[str(path)] = named_archive_path(root, path)
-                    archived = [archive(source, archive_target(args.archive_dir, root, source, day), root,
-                                        restore_approval=args.restore_approval, recorded_paths=recorded_paths)
-                                for source in moves]
+                    for source in moves:
+                        require_cleanup_time(args.cleanup_deadline)
+                        archived.append(archive(source, archive_target(args.archive_dir, root, source, day), root,
+                                                restore_approval=args.restore_approval,
+                                                recorded_paths=recorded_paths, deadline_at=args.cleanup_deadline))
         if any(item["verified"] for item in archived):
             kept = {key: result[key] for key in ("detached",) if key in result}
             result = {**recheck(), **kept}
@@ -3169,7 +3193,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
             options = " and ".join(name for name, given in (("--archive-scratch", args.archive_scratch),
                                                             ("--archive-path", bool(named))) if given)
             obstacles = archive_obstacles(Path(worktree), result, movable_now(result))
-            other_blockers = [item for item in result["blockers"] if not re.fullmatch(r"\d+ uncommitted changes", item)]
+            other_blockers = [item for item in result["blockers"] if not uncommitted_blocker(item)]
             note = "%s moved nothing: the worktree is kept for other blockers or paths to review" % options
             if obstacles:
                 note += "; paths outside archive scope: " + ", ".join(obstacles)
