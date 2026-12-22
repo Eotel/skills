@@ -794,9 +794,13 @@ once and allow notifications; a request from a terminal tab is refused.
 
 顧客の最新依頼ごとに、依頼に対応する Backlog の返信コメントを確認する。
 未返信の依頼は毎時の冒頭で「この課題にどう回答するか」として提示する。
-事実を確認できたら回答案を、確認待ちなら理由、次の担当、途中報告案を提示し、
-`~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py` で
-`customer-reply-candidates.json` のキューに成果物と三浦さんへの提示記録を保存する。
+`hourly_read.py` は定時の回で課題キー、コメント ID と日時を Backlog と照合し、依頼、履歴、担当、関連 PR の状態、宛先の所属を `customer-reply-inputs/` に保存する。資料を求める依頼には、同じ課題に依頼後に担当者または開発側が添付した資料を確認してから Codex で返信案を生成する。それ以外は確認待ちの理由、次の担当、途中報告案をキューに記録する。
+
+`customer-reply-generation.json` に入力のダイジェスト、検査結果、失敗・繰越の理由を記録する。入力が同じ検査済み成果物は再利用する。Codex の起動は 1 回の定時につき最大 2 件、1 件 45 秒まで。返信案は課題キー、依頼 ID、日時、入力にある添付の事実、敬称と所属、日本語の検査を通過したものだけキューに記録する。資料が依頼に対応するか、その内容を相手に共有してよいかは承認時に確認する。
+
+「顧客への未返信」にはキューの成果物と `human_check` を掲載する。`failed` または `deferred` の課題は、その課題の欄に `reason` を記載する。前回の成果物はキューに保持される。自動生成した成果物は最新の入力に対する生成・検査を終えるまで未処理とし、Stop hook は理由を照合してその回の報告を許可する。生成記録ファイルを保存できない場合は、キューの各項目の `generation` を参照する。投稿は `backlog-post` の既存の個別承認を使う。報告必須の課題は `--require-report` と `--prepare-report` で確認を作成する。
+
+提示後に `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py` で提示記録を保存する。担当者が確認済みの成果物を記録する手順も同じコマンドを使う。
 - 回答案の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --draft-file <FILE>`（または `--draft`）
 - 確認待ちの記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --waiting-reason <理由> --next-owner <次の担当> --interim-report-file <FILE>`（または `--interim-report`）
 - 提示記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py present --file <PATH> --key <KEY> --channel ask_user_question|report|board_ask|backlog_prepare_report [--ref <ID>]`（`record` に `--present-channel` を添えて同時に記録することもできる。成果物を後から差し替えた場合は再提示が必須で、`--channel report` は最終報告本文に回答案または確認待ち 3 項目の記載があることを照合する）
@@ -807,9 +811,7 @@ once and allow notifications; a request from a terminal tab is refused.
 毎回掲載する。既読、担当設定、下書き、指揮への引き継ぎ、将来の期限、
 依存タスクや本番確認の待機中も掲載する。新たな顧客依頼は別途判定する。
 
-Stop hook は同じ定時の回の `customer-reply-candidates.json` を `customer_reply_queue.py` と
-同じ規則で判定し、課題キーの列挙だけで成果物または三浦さんへの提示記録が欠ける `返信` 依頼が
-残っていれば「未処理 N 件」として終了を止める。最終報告にない課題キーもあわせて表示する。
+Stop hook は同じ定時の回の `customer-reply-candidates.json` を照合する。成果物の提示記録、生成を繰り越す理由、課題キーのうち、最終報告に必要な記載が欠けていれば終了を止める。
 運用担当者が除外を決めた場合は、決定キー `customer-reply-exclude:backlog:課題キー::comment-<ID>`
 （コメント ID 不明時は `customer-reply-exclude:backlog:課題キー`）に `除外: 理由` を記録する。
 キー単独の除外は最新依頼の時刻より後（分精度の依頼時刻は次の分以降、依頼時刻が不明な場合は当該回の開始以降）に記録した判断に適用する。
