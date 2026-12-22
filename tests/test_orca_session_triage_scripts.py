@@ -15454,14 +15454,14 @@ class StopCheckTests(unittest.TestCase):
             for report in ("DEMO-1・2", "DEMO-1〜3", "DEMO-1、2を確認しました。", "DEMO-1、2 は返信済みです。",
                            "**DEMO-1・2** は返信済み", "`DEMO-1〜3` は返信済み", "DEMO-1、2（返信待ち）",
                            "| DEMO-1・2 | 対応中 |", "DEMO-1、2〜3", "DEMO-1・2 → 返信待ち",
-                           "DEMO-1・2 ※確認待ち"):
+                           "DEMO-1・2 ※確認待ち", "DEMO-1 / 2", "DEMO-1／2 は返信待ち"):
                 with self.subTest(report=report):
                     self.assertIsNone(stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca))
             for report in ("DEMO-1・20", "DEMO-1、2件の取込を確認中", "DEMO-1、2 件を確認中", "DEMO-1、2月末",
                            "DEMO-1、2:30 に確認", "DEMO-1、2/15 に確認", "DEMO-1〜3時",
                            "DEMO-1、2週間後に再確認", "DEMO-1、2営業日以内に返信", "DEMO-1、2行を取り込み済み",
                            "DEMO-1、2〜3営業日で回答", "DEMO-1、2~3 日後", "DEMO-1、2～3営業日で回答",
-                           "DEMO-1、2-3営業日で回答", "DEMO-1、2％の差異を確認"):
+                           "DEMO-1、2-3営業日で回答", "DEMO-1、2％の差異を確認", "DEMO-1 / 2 件を確認中"):
                 with self.subTest(report=report):
                     reason = stopcheck.customer_reply_reason({**hook, "last_assistant_message": report}, orca)
                     self.assertIn("DEMO-2", reason or "")
@@ -15542,7 +15542,8 @@ class StopCheckTests(unittest.TestCase):
             # Keys mentioned only in another section (e.g. GitHub) do not pass or record customer-reply-passed.
             for label, other_section in (
                 ("markdown", "## GitHub\n- DEMO-1・DEMO-2 の PR を確認\n\n## 顧客への未返信\nなし"),
-                ("mixed-bold", "## 顧客への未返信\nなし\n\n**GitHub**\n- DEMO-1・DEMO-2"),
+                ("same-level", "## 顧客への未返信\nなし\n\n## GitHub\n- DEMO-1・DEMO-2"),
+                ("bold", "**顧客への未返信**\nなし\n\n**GitHub**\n- DEMO-1・DEMO-2"),
             ):
                 with self.subTest(section=label):
                     blocked_other = stopcheck.decide({"session_id": f"sd-{label}", "cwd": "/w/triage",
@@ -15550,10 +15551,17 @@ class StopCheckTests(unittest.TestCase):
                     self.assertEqual(blocked_other["decision"], "block")
                     self.assertIn("DEMO-1", blocked_other["reason"])
                     self.assertFalse((self.root / f"sd-{label}" / "customer-reply-passed").exists())
+            same_level = stopcheck.decide({"session_id": "sd-range", "cwd": "/w/triage", "last_assistant_message":
+                                           "## 顧客への未返信\nなし\n\n## GitHub\n- DEMO-1・DEMO-2"}, self.root, orca=orca)
+            self.assertIn("照合した範囲: 「## 顧客への未返信」から 3 行（「## GitHub」の行で終了）", same_level["reason"])
             # Mixed Markdown title + bold customer-reply section and bold category subheadings pass.
             for label, report_ok in (
                 ("mixed", "# 定時報告\n\n**顧客への未返信**\n- DEMO-1・DEMO-2\n\n**GitHub**\n- 異常なし"),
                 ("bold-sub", "**顧客への未返信**\n\n**返信**\n- DEMO-1\n\n**担当確認**\n- DEMO-2\n\n**GitHub**\n- 異常なし"),
+                ("bold-groups", "## 顧客への未返信\n- DEMO-1\n\n**回答案が要るもの**\n- DEMO-2\n\n## GitHub\n- 異常なし"),
+                ("lettered-groups", "## 顧客への未返信\n**すでに除外の決定があるもの**\n- DEMO-1\n"
+                                    "**C. 追跡から外れているもの**\n- DEMO-2"),
+                ("no-section", "## 14:40 定時の最終報告\n- DEMO-1\n- DEMO-2"),
             ):
                 with self.subTest(section=label):
                     self.assertIsNone(stopcheck.decide({"session_id": f"sf-{label}", "cwd": "/w/triage",
