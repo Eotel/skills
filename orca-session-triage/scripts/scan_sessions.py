@@ -1081,11 +1081,7 @@ def coordinator_close_blocker(orca: str, environment: str | None, handle: str) -
         if blocker := coordinator_blocker_from(coordinators, handle):
             return blocker
         try:
-            page = hourly_runtime.orca_result(orca, "terminal", "list", "--limit", "10000", *where,
-                                              timeout=ORCA_TIMEOUT)
-            if page.get("truncated") is not False or not isinstance(page.get("terminals"), list):
-                raise ValueError("環境の端末一覧を確認できない")
-            terminals = {tab["handle"]: tab for tab in page["terminals"]}
+            terminals = {tab["handle"]: tab for tab in hourly_runtime.terminal_list(orca, *where, timeout=ORCA_TIMEOUT)}
             live = {name for name, tab in terminals.items() if tab.get("connected") is True}
             target = terminals.get(handle, {})
             exited = (target.get("verdict") == "exited" and target.get("connected") is False
@@ -4034,7 +4030,7 @@ def collect_worktrees_and_terminals(orca: str, ps_json: str | None = None, termi
     """
     local = hourly_runtime.worktree_page(orca, json_file=ps_json, timeout=ORCA_TIMEOUT)
     worktrees = list(local["worktrees"])
-    terminals = orca_result(orca, ["terminal", "list"], "terminals", terminals_json)
+    terminals = hourly_runtime.terminal_list(orca, json_file=terminals_json, timeout=ORCA_TIMEOUT)
     if ps_json:
         return worktrees, terminals
     selectors = local.get("hostScope", {}).get("omittedHostSelectors") or []
@@ -4065,15 +4061,15 @@ def collect_worktrees_and_terminals(orca: str, ps_json: str | None = None, termi
             print(f"cannot scan Orca environment {environment}: {error}; {detail}; local rows remain available",
                   file=sys.stderr)
             continue
-        worktrees.extend({**worktree, "_environment": environment} for worktree in remote["worktrees"])
         try:
-            remote_terms = orca_result(orca, ["terminal", "list", "--environment", environment],
-                                       "terminals", None, remote_timeout)
+            remote_terms = hourly_runtime.terminal_list(orca, "--environment", environment,
+                                                       timeout=remote_timeout or ORCA_TIMEOUT)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
             detail = endpoint_diagnostic(environment, environments)
             print(f"cannot read terminals in Orca environment {environment}: {error}; {detail}",
                   file=sys.stderr)
-            remote_terms = []
+            continue
+        worktrees.extend({**worktree, "_environment": environment} for worktree in remote["worktrees"])
         terminals.extend({**term, "_environment": environment} for term in remote_terms)
     return worktrees, terminals
 
@@ -4196,7 +4192,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"),
                         help="Orca CLI executable (default: $ORCA_CLI_COMMAND or orca)")
     parser.add_argument("--ps-json", help="read `orca worktree ps --json` output from this file")
-    parser.add_argument("--terminals-json", help="read `orca terminal list --json` output from this file")
+    parser.add_argument("--terminals-json", help="read `orca terminal list --limit 10000 --json` output from this file")
     parser.add_argument("--inbox-json", help="read `orca orchestration inbox --json` output from this file; "
                                              "with --ps-json and without it, worker mail is not checked")
     parser.add_argument("--runs-json", help="read `orca orchestration run-list --json` output from this file")
@@ -4864,9 +4860,8 @@ def read_live_row(args: argparse.Namespace, path: str, environment: str | None, 
     if not worktrees or (inactive_main_only and not all(item.get("isMainWorktree") and not item.get("agents")
                                                        for item in worktrees)):
         raise ValueError(f"no {'inactive main checkout' if inactive_main_only else 'worktree'} at {path}")
-    terminals = [{**tab, "_environment": environment}
-                 for tab in orca_result(args.orca, ["terminal", "list", "--worktree", f"path:{path}", *where],
-                                        "terminals", None)]
+    terminals = [{**tab, "_environment": environment} for tab in hourly_runtime.terminal_list(
+        args.orca, "--worktree", f"path:{path}", *where, timeout=ORCA_TIMEOUT)]
     screens = {} if inactive_main_only else read_screens(args.orca, [tab for tab in terminals if tab.get("handle")])
     since = time.time() - args.since_hours * 3600 if args.since_hours else None
     codex = {} if environment else read_codex(expand_roots(args.codex_sessions or DEFAULT_CODEX_SESSIONS),

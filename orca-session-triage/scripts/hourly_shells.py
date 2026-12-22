@@ -75,8 +75,8 @@ def stop_reason(orca: str, session: str | None) -> str | None:
 
 def precheck_reason(orca: str, workspace: str, panes: dict[str, str | None]) -> str | None:
     try:
-        terminals = hourly_runtime.orca_result(orca, "terminal", "list", "--worktree", f"path:{Path(workspace)}")
-        jobs = [job for term in terminals["terminals"] if (pane := hourly_runtime.pane_key(term)) in panes
+        terminals = hourly_runtime.terminal_list(orca, "--worktree", f"path:{Path(workspace)}")
+        jobs = [job for term in terminals if (pane := hourly_runtime.pane_key(term)) in panes
                 and term.get("handle") for job in blockers(term["handle"], panes[pane])]
         return describe(jobs)
     except (OSError, ValueError, LookupError, TypeError, subprocess.SubprocessError):

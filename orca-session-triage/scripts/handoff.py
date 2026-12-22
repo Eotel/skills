@@ -751,7 +751,7 @@ def lead_details(projects: Path, worktree: str, orca: str, handoffs: Path, *,
     newest handoff kept in `handoffs`, and rendered tab tails."""
     role = triage_roles.role_for("lead", worktree)
     provider, row = triage_providers.lead_source(orca, worktree, role.agent_id if role else None)
-    terminals = scan_sessions.orca_payload(orca, ["terminal", "list"])["terminals"]
+    terminals = hourly_runtime.terminal_list(orca, timeout=scan_sessions.ORCA_TIMEOUT)
     tabs = []
     screens: scan_sessions.Screens = {}
     for term in terminals:
@@ -1159,10 +1159,9 @@ def resolve_lane_presence(owner: str, read_dir: Path | None, orca: str) -> LaneP
     )
     extra = ["--environment", environment] if environment else []
     try:
-        raw_worktrees = scan_sessions.orca_payload(orca, ["worktree", "ps", *extra]).get("worktrees") or []
-        worktrees = [{"environment": environment, **row} for row in raw_worktrees if isinstance(row, dict)]
-        terminals = [term for term in (scan_sessions.orca_payload(orca, ["terminal", "list", *extra]).get("terminals") or [])
-                     if isinstance(term, dict)]
+        raw_worktrees = hourly_runtime.worktree_page(orca, environment=environment, timeout=scan_sessions.ORCA_TIMEOUT)
+        worktrees = [{"environment": environment, **row} for row in raw_worktrees["worktrees"]]
+        terminals = hourly_runtime.terminal_list(orca, *extra, timeout=scan_sessions.ORCA_TIMEOUT)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         if scan_entry is not None:
             env, path, has_tab, handles, wt_id, wt_ids = scan_entry

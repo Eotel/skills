@@ -43,6 +43,7 @@ import sys
 from typing import BinaryIO, Literal, Protocol
 
 import inbox_read
+import hourly_runtime
 from commitment_store import hold_rows, read_lines
 
 JST = timezone(timedelta(hours=9))
@@ -154,10 +155,8 @@ class OrcaHost:
 
     def tab_workspaces(self) -> dict[str, str]:
         try:
-            done = subprocess.run([self.orca, "terminal", "list", "--json"], capture_output=True, text=True, timeout=30)
-            payload = json.loads(done.stdout)
-            terminals = payload.get("result", payload)["terminals"]
-        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
+            terminals = hourly_runtime.terminal_list(self.orca)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
             print(f"timeline: Orca の端末の一覧を読めないため、記録にある名前だけを使います: {error}", file=sys.stderr)
             return {}
         return {str(terminal["handle"]): self.workspace_name(Path(terminal["worktreePath"]))

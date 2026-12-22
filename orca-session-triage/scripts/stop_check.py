@@ -305,7 +305,11 @@ def workspace_repo_matches(location: Path, environment: str, repo: str, orca: st
             origin = subprocess.check_output(["git", "-C", str(location), "remote", "get-url", "origin"],
                                              text=True, stderr=subprocess.DEVNULL, timeout=2).strip()
             return origin.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1].removesuffix(".git") == repo
-        worktrees = orca_result(orca, "worktree", "list", "--environment", environment, "--repo", f"name:{repo}")["worktrees"]
+        page = orca_result(orca, "worktree", "list", "--environment", environment, "--repo", f"name:{repo}",
+                           "--limit", str(hourly_runtime.WORKTREE_LIMIT))
+        worktrees = page["worktrees"]
+        if page.get("truncated") or page.get("totalCount", len(worktrees)) != len(worktrees):
+            return False
         return any(item.get("path") == str(location) for item in worktrees)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return False

@@ -140,8 +140,7 @@ def direct_prompts(asks: dict[str, dict[str, Any]], orca: str, *,
     except (OSError, RuntimeError, orca_agent_status.AgentStatusError):
         return {}
     try:
-        terminals = scan_sessions.orca_result(orca, ["terminal", "list", "--environment", "local", "--limit", "10000"],
-                                              "terminals", None, timeout=5)
+        terminals = hourly_runtime.terminal_list(orca, "--environment", "local", timeout=5)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         terminals = []
     handles = {hourly_runtime.pane_key(term): term["handle"] for term in terminals if term.get("handle")}

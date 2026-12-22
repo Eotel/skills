@@ -104,10 +104,9 @@ class OrcaTabs:
         self.run(environment, "terminal", "close", "--terminal", handle)
 
     def terminals(self, environment: str | None, path: str) -> list[dict]:
-        result = self.run(environment, "terminal", "list", "--worktree", f"path:{path}", "--limit", "10000")
-        if result.get("truncated") is not False or not isinstance(result.get("terminals"), list):
-            raise ValueError("端末一覧を確認できない")
-        return result["terminals"]
+        where = ("--environment", environment) if environment else ()
+        return hourly_runtime.terminal_list(self.orca, "--worktree", f"path:{path}", *where,
+                                            timeout=scan_sessions.ORCA_TIMEOUT)
 
 
 @dataclass(frozen=True)

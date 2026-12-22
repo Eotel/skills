@@ -136,17 +136,20 @@ class CloseTabsTests(unittest.TestCase):
         tabs = close_tabs.OrcaTabs("unused")
         metadata = {"handle": "term_agent", "connected": False, "writable": False,
                     "orphaned": False, "ptyId": None, "incarnationId": None, "verdict": "exited"}
+        def orca_result(orca: str, *args: str, **kwargs: object) -> dict:
+            if args[:2] == ("terminal", "list"):
+                return {"terminals": [metadata], "truncated": False}
+            return {"runs": [], "nextCursor": None, "run": None}
+
         with (patch.object(tabs, "agent_changes", return_value=[]),
-              patch.object(tabs, "run", return_value={"terminals": [metadata], "truncated": False}) as inventory,
-              patch.object(close_tabs.hourly_runtime, "orca_result",
-                           return_value={"runs": [], "nextCursor": None, "run": None}),
+              patch.object(close_tabs.hourly_runtime, "orca_result", side_effect=orca_result) as inventory,
               patch.object(tabs, "close") as closed,
               patch.object(close_tabs.scan_sessions, "read_screens", return_value={}) as frames):
             ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
                                                close_tabs.Caller(None, None, None), self.dir / "state.json")
         self.assertTrue(ok, message)
-        inventory.assert_called_once_with(None, "terminal", "list", "--worktree", f"path:{self.worktree}",
-                                          "--limit", "10000")
+        inventory.assert_any_call("unused", "terminal", "list", "--worktree", f"path:{self.worktree}",
+                                  "--limit", "10000", timeout=close_tabs.scan_sessions.ORCA_TIMEOUT)
         frames.assert_not_called()
         closed.assert_called_once_with(None, "term_agent")
 
@@ -172,7 +175,8 @@ class CloseTabsTests(unittest.TestCase):
                                  ({"verdict": "exited", "handle": "different"}, False),
                                  ({"verdict": "exited"}, True)]:
             with (self.subTest(facts=facts, truncated=truncated), patch.object(tabs, "agent_changes", return_value=[]),
-                  patch.object(tabs, "run", return_value={"terminals": [{**metadata, **facts}], "truncated": truncated}),
+                  patch.object(close_tabs.hourly_runtime, "orca_result",
+                               return_value={"terminals": [{**metadata, **facts}], "truncated": truncated}),
                   patch.object(tabs, "close") as closed,
                   patch.object(close_tabs.scan_sessions, "read_screens") as frames):
                 ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
