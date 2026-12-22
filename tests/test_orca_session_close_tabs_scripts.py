@@ -291,14 +291,17 @@ class CloseTabsTests(unittest.TestCase):
         terminal = {"handle": "term_shell", "connected": True}
         inventory = {"terminals": [terminal, {"handle": "term_previous", "connected": True}], "truncated": False}
         incomplete = {"terminals": [terminal], "truncated": False}
+        disconnected = {"terminals": [{**terminal, "connected": False, "verdict": "exited", "writable": False}],
+                        "truncated": False}
         with (patch.dict(os.environ, {"ORCA_AGENT_SESSION_ID": "fixture-session"}),
               patch.object(scan.hourly_runtime, "orca_result", side_effect=[
-                  page, inventory, page, incomplete]) as orca):
+                  page, inventory, page, incomplete, {"runs": [], "nextCursor": None}, disconnected]) as orca):
             self.assertIsNone(scan.coordinator_close_blocker("fixture-orca", "paired", "term_shell"))
             self.assertIn(scan.RUN_LOOKUP_FAILED,
                           scan.coordinator_close_blocker("fixture-orca", "paired", "term_shell") or "")
+            self.assertIsNone(scan.coordinator_close_blocker("fixture-orca", "paired", "term_shell"))
         self.assertEqual([call.args[1:3] for call in orca.call_args_list],
-                         [("orchestration", "run-list"), ("terminal", "list")] * 2)
+                         [("orchestration", "run-list"), ("terminal", "list")] * 3)
         self.assertTrue(all("--environment" in call.args and "paired" in call.args for call in orca.call_args_list))
 
     def test_narrow_codex_frame_keeps_real_drafts_and_allows_the_empty_placeholder(self) -> None:

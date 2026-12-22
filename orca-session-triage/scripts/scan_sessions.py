@@ -1085,8 +1085,12 @@ def coordinator_close_blocker(orca: str, environment: str | None, handle: str) -
                                               timeout=ORCA_TIMEOUT)
             if page.get("truncated") is not False or not isinstance(page.get("terminals"), list):
                 raise ValueError("環境の端末一覧を確認できない")
-            live = {tab["handle"] for tab in page["terminals"] if tab.get("connected") is True}
-            if handle not in live or not isinstance(coordinators, set) or not coordinators.issubset(live):
+            terminals = {tab["handle"]: tab for tab in page["terminals"]}
+            live = {name for name, tab in terminals.items() if tab.get("connected") is True}
+            target = terminals.get(handle, {})
+            exited = (target.get("verdict") == "exited" and target.get("connected") is False
+                      and target.get("writable") is False)
+            if not (handle in live or exited) or not isinstance(coordinators, set) or not coordinators.issubset(live):
                 raise ValueError("Run の担当端末を現在の端末一覧と照合できない")
             return None
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
