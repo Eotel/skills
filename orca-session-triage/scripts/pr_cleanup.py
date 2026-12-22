@@ -294,6 +294,13 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
     return head
 
 
+def print_worktree_kept(args: argparse.Namespace, label: str, reason: str) -> None:
+    if getattr(args, "close_finished", False) and reason.startswith(scan_sessions.BOARD_CLEANUP_REASONS):
+        print(f"{label}: {reason}", file=sys.stderr)
+    else:
+        print(f"{label}: WORKTREE KEPT -> {reason}", flush=True)
+
+
 def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *, label: str | None = None,
             remember_keep: Callable[[str], None] | None = None, deadline_at: float | None = None) -> bool:
     """Check the worktree and return whether its done report can be acknowledged."""
@@ -302,7 +309,7 @@ def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *, l
         if args.cleanup_preview:
             return cleanup_locked(row, args, host, label=display, remember_keep=remember_keep)
         if reason := pending(row, getattr(args, "done_handle", None)):
-            print(f"{display}: WORKTREE KEPT -> {reason}", flush=True)
+            print_worktree_kept(args, display, reason)
             return True
         def authorize() -> None:
             scan_sessions.check_board_cleanup(row, args.state_file.expanduser())
@@ -311,7 +318,7 @@ def cleanup(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTabs, *, l
             return cleanup_locked(row, args, host, owner, label=display, remember_keep=remember_keep,
                                   deadline_at=deadline_at)
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f"{display}: WORKTREE KEPT -> {error}", flush=True)
+        print_worktree_kept(args, display, str(error))
         return False
 
 
@@ -488,7 +495,7 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError) as error:
         detail = getattr(error, "stderr", None) or str(error)
         reason = " ".join(str(detail).split())[:600]
-        print(f"{name}: WORKTREE KEPT -> {reason}", flush=True)
+        print_worktree_kept(args, name, reason)
         if remember_keep and isinstance(error, CheckoutChanges):
             remember_keep(reason)
         return isinstance(error, (ValueError, KeyError, TypeError)) and not isinstance(error, json.JSONDecodeError)

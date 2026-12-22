@@ -3353,6 +3353,11 @@ def ask_targets(report: dict, row: dict, tabs: set[str], known_tabs: Collection[
             and (report.get("repo") or "") in row_repos(row))
 
 
+OPEN_BOARD_ITEM = "ボードで未解決の "
+BOARD_LOOKUP_FAILED = "ボードの後追い・保留・ask を照合できない"
+BOARD_CLEANUP_REASONS = (OPEN_BOARD_ITEM, BOARD_LOOKUP_FAILED)
+
+
 def board_cleanup_blockers(commitments: list[dict], row: dict, tabs: set[str],
                            known_tabs: Collection[tuple[str | None, str]]) -> list[str]:
     names = handoff_names(row)
@@ -3370,18 +3375,32 @@ def board_cleanup_blockers(commitments: list[dict], row: dict, tabs: set[str],
         if (ask_targets(data, row, tabs, known_tabs)
                 or lane in (row_identity(row), row["path"]) or (source_matches and lane in names)
                 or hold_worktree(data) == row["path"]):
-            blockers.append(f"ボードで未解決の {item['kind']} {item['id']}")
+            blockers.append(f"{OPEN_BOARD_ITEM}{item['kind']} {item['id']}")
     return blockers
 
 
-def check_board_cleanup(row: dict, state_file: Path) -> None:
-    environment = row.get("environment")
-    handles = {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
+def board_cleanup_by_row(rows: list[dict], state_file: Path,
+                         known_tabs: Collection[tuple[str | None, str]] = ()) -> dict[str, list[str]]:
     try:
         items = open_cleanup_commitments(state_file)
     except (ImportError, OSError, ValueError, sqlite3.Error) as error:
-        raise ValueError(f"ボードの後追い・保留・ask を照合できない（{error}）") from error
-    if blockers := board_cleanup_blockers(items, row, handles, {(environment, handle) for handle in handles}):
+        return {row_identity(row): [f"{BOARD_LOOKUP_FAILED}（{error}）"] for row in rows}
+    if not items:
+        return {}
+    tabs_by_row = {row_identity(row): {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
+                   for row in rows}
+    tabs_in_scan = {*known_tabs, *((row.get("environment"), handle) for row in rows
+                                  for handle in tabs_by_row[row_identity(row)])}
+    protected = {}
+    for row in rows:
+        identity = row_identity(row)
+        if blockers := board_cleanup_blockers(items, row, tabs_by_row[identity], tabs_in_scan):
+            protected[identity] = blockers
+    return protected
+
+
+def check_board_cleanup(row: dict, state_file: Path) -> None:
+    if blockers := board_cleanup_by_row([row], state_file).get(row_identity(row)):
         raise ValueError("。".join(blockers))
 
 
@@ -3408,12 +3427,6 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     entries = entries or []
     answered = inbox_read.answered_ids(answers_file) if answers_file else frozenset()
     open_asks = inbox_read.open_asks(entries, answered | frozenset(inbox_read.withdrawal_times(entries)))
-    board_commitments = []
-    board_error = None
-    try:
-        board_commitments = open_cleanup_commitments(state_file)
-    except (ImportError, OSError, ValueError, sqlite3.Error) as error:
-        board_error = f"ボードの後追い・保留・ask を照合できない（{error}）"
     presented_answers = {}
     if state.get("presented") and answers_file:
         handoff_asks = {item.decision: item.ask_id for item in
@@ -3426,6 +3439,7 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
                 if request.get("closed_at") is None]
     tabs_in_scan = {*known_tabs, *((row.get("environment"), term["handle"]) for row in rows
                                    for term in row.get("terminals") or [] if term.get("handle"))}
+    board_protected = board_cleanup_by_row(rows, state_file, tabs_in_scan)
 
     current_holds = active_holds(now)
     holds_by_worktree: dict[tuple[str | None, str], list[dict]] = {}
@@ -3454,8 +3468,7 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
             names = handoff_names(row)
             names.add(f"local::{row['path']}")
         tabs = {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
-        board_blockers = [board_error] if board_error else board_cleanup_blockers(
-            board_commitments, row, tabs, tabs_in_scan)
+        board_blockers = board_protected.get(row_identity(row), [])
         row["board_cleanup_blockers"] = board_blockers
         blockers = list(board_blockers)
         if lead == row_identity(row):
@@ -5412,7 +5425,8 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
                 _, line = close_tabs.close_one(own, handle, host, projects, inbox, caller,
                                                args.state_file.expanduser())
                 refused = refused or ": NOT CLOSED -> " in line
-                print(f"{name}: {line}")
+                stream = sys.stderr if line.partition(" -> ")[2].startswith(BOARD_CLEANUP_REASONS) else sys.stdout
+                print(f"{name}: {line}", file=stream)
             else:
                 print(f"{name}: {handle}: KEPT -> {kept_tab_reason(row, handle)}")
         return refused

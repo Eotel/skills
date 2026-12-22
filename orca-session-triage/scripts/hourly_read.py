@@ -818,6 +818,7 @@ TRANSIENT_KEPT_REASONS = (
     "作業中・待機中・未解決の入力がある",
     "片付けの時間上限に達した",
     scan_sessions.RUN_LOOKUP_FAILED,
+    *scan_sessions.BOARD_CLEANUP_REASONS,
 )
 RETAIN_CONDITION = re.compile(
     r"まで|次第|たら|れば|なら|完了後|配備後|確認後|反映後|終了後|待ち|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}"
@@ -838,7 +839,7 @@ def _is_removal_presented_key(key: str) -> bool:
 def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
                       state_file: Path | None = None) -> dict[str, list[dict[str, str]]]:
     """Collect indefinite retain decisions, unanswered removal asks, and kept worktrees for one batched ask."""
-    _ = state_file
+    board_protected = scan_sessions.board_cleanup_by_row(rows, state_file) if state_file is not None else {}
     indefinite_retain: list[dict[str, str]] = []
     unanswered_removal: list[dict[str, str]] = []
     kept_worktrees: list[dict[str, str]] = []
@@ -852,7 +853,7 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
         by_identity[identity] = row
         by_name.setdefault(scan_sessions.row_name(row), []).append(row)
         by_name.setdefault(_row_display_label(row), []).append(row)
-        if row.get("main") or row.get("automation_blocker"):
+        if identity in board_protected or row.get("main") or row.get("automation_blocker"):
             continue
         blockers = row.get("cleanup_blockers") or []
         if "指揮の作業場" in blockers:
@@ -901,7 +902,7 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
                 row = candidates[0]
         if row is not None:
             identity = scan_sessions.row_identity(row)
-            if row.get("main") or row.get("automation_blocker"):
+            if identity in board_protected or row.get("main") or row.get("automation_blocker"):
                 continue
             if (identity in seen_retain or identity in conditional_retain
                     or identity in seen_unanswered or identity in seen_kept):
@@ -924,9 +925,9 @@ def cleanup_ask_items(rows: list[dict], close_finished_lines: list[str], *,
                 "reason": truncate_text(reason, 200),
             })
     for row in rows:
-        if row.get("main") or row.get("automation_blocker"):
-            continue
         identity = scan_sessions.row_identity(row)
+        if identity in board_protected or row.get("main") or row.get("automation_blocker"):
+            continue
         if (identity in seen_retain or identity in conditional_retain
                 or identity in seen_unanswered or identity in seen_kept):
             continue

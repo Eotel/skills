@@ -309,7 +309,8 @@ to `cleanup-result.json` for the final exit code and timing. See
 `close-finished.stdout` for individual outcomes and the deferred count.
 `close-finished.stderr` records exclusions for open board items. The cleanup
 process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
-and the available cleanup outcomes.
+and the available cleanup outcomes. It rechecks current board protections before
+including a worktree in either file.
 `hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
 `--dir` it uses that run and exits 3 for a pending result or lock contention.
 An overlapping run leaves the previous completed cleanup available. Group the
