@@ -15,6 +15,13 @@ and the steps and artifacts in `required_evidence` (both arrays of strings).
 Include the same details in follow-ups via `send`. For the pilot, include the
 project verifier's plan from the release bound to the run.
 
+For a mockup built from a provided design draft (design ZIP or Figma URL),
+include these acceptance criteria in the brief:
+- Reuse the provided draft's components, copy, colors, typography, and spacing;
+  change only the elements named in the request.
+- Attach a diff table (element, source file and token/variable, change, and
+  reason) and a side-by-side comparison image with the original design draft.
+
 For a fix, require reproduction before edits and the same operation afterward.
 Even with one worker, the lead independently repeats the operation, compares
 the observed result with the expected one and checks the commit, contract
@@ -47,6 +54,10 @@ brief is concrete, stop before any send or start, including `send` and
 
 - Before showing Miura a file for business users, check it against the current
   acceptance criteria for those files.
+- Before showing Miura a mockup built from a provided design draft (ZIP or
+  Figma), verify its diff table and side-by-side comparison image against the
+  original draft and send it back to the lane if it introduces unrequested
+  changes.
 - Quote each `waiting` session's question from its transcript; Codex request
   titles and options come from the rollout. A request marked
   `answered_in_chat_later` was usually answered by a later user message: confirm
