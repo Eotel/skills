@@ -1183,7 +1183,7 @@ CODEX_WORKING = re.compile(r"• Working \(")
 CODEX_RESULT = "└"
 CODEX_RECAP = "↳ Recap:"
 CODEX_PROMPT = "› "
-CODEX_MODEL_FOOTER = re.compile(r"(?:gpt|codex)-[\w.-]+(?: \w+)? · (?:[~/].*)", re.IGNORECASE)
+CODEX_MODEL_FOOTER = re.compile(r"(?:gpt|codex)-[\w.-]+(?: \w+){0,3} · (?:[~/].*)", re.IGNORECASE | re.ASCII)
 CODEX_SHORTCUT_FOOTER = re.compile(
     r"(?:← for agents · )?\? for shortcuts(?:\s+⚠ \d+ warnings? · f2 to view)?")
 CODEX_WARNING_FOOTER = re.compile(r"⚠ \d+ warnings? · f2 to view")

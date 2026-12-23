@@ -1485,6 +1485,17 @@ class ClassifyTests(unittest.TestCase):
         self.assertTrue(scan.composer_empty({"source": "screen", "tail": ["›", *footer]}, "codex"))
         self.assertFalse(scan.composer_empty({"source": "screen", "tail": ["› keep this draft", *footer]}, "codex"))
 
+    def test_codex_model_name_with_spaces_is_not_a_draft(self) -> None:
+        footer = ["", "  GPT-6.2 Sol high · ~/orca/workspaces/app/composer"]
+        for tail, empty in ((["› Ask Codex to do anything", *footer], True),
+                            (["›", *footer], True),
+                            (["› keep this draft", *footer], False),
+                            (["›", "  typed on the next line", *footer], False),
+                            (["› Ask Codex to do anything", "  unsent second line", *footer], False),
+                            (["›", "  GPT-6.2 の 表示 確認 · ~/orca/workspaces/app"], False)):
+            with self.subTest(tail=tail):
+                self.assertIs(scan.composer_empty({"source": "screen", "tail": tail}, "codex"), empty)
+
     def test_a_hook_that_fails_for_a_missing_file_is_named_with_its_host_and_path(self) -> None:
         # Another Mac lost two hook scripts overnight: every Bash call and stop printed this, and nobody noticed.
         remote: dict = {**worktree("/remote/lane-241", "working"), "_environment": "macbook-pro-16"}
