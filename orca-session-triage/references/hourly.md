@@ -295,9 +295,12 @@ and writes `results.json` there; its last line prints that path and shape.
 each with the keys `name`, `command`, `exit_code`, `stdout` and `stderr` (paths
 of the command's output files), `result` (the path of its JSON result, or
 null), `error`, `retry`, `compared_to`, `changes`, `read_at` (Unix seconds),
-`next_offset`, `gh_warning`, `started_at`, `finished_at` (Unix seconds), and
-`elapsed_seconds`. At startup the command reads the effective API login with
-`gh api user --jq .login`. A login other than Eotel or a failed lookup appears at the
+`next_offset`, `gh_warning`, `started_at`, `finished_at` (Unix seconds),
+`elapsed_seconds`, and `outcome`. A topic check that compares every record and
+finds differences exits 1: its line reads
+`topic-check: 食い違い N 件（読み取りは成功）`, its `outcome` is `drift`, and the
+read counts as completed. Any other nonzero exit is a failed read. At startup
+the command reads the effective API login with `gh api user --jq .login`. A login other than Eotel or a failed lookup appears at the
 start of standard output and on the GitHub reads in `results.json`. Standard output lists
 the exit codes, one line per open ask, the stale-asks summary, and the read
 directories used for comparison. Both ask results retain their JSON files.

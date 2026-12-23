@@ -12972,6 +12972,31 @@ class HourlyReadTests(unittest.TestCase):
             self.assertIn("直す作業場: /worktrees/example/a", out.getvalue())
             self.assertIn("直す作業場: /worktrees/example/b", out.getvalue())
 
+    def test_topic_check_drift_is_reported_as_a_completed_read_and_only_other_exits_fail(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "topic-check.stdout"
+            record = {**dict.fromkeys(hourly.RECORD_KEYS), "name": "topic-check", "stdout": str(path)}
+            path.write_text("https://github.com/acme/example/pull/81\n  違い: Asana: 担当 A → B\n"
+                            "照合 12 件・食い違い 7 件・判断待ち 2 件・照合だけ 3 件・読めない 0 件\n")
+            drift, lines = {**record, "exit_code": 1}, []
+            hourly.print_completion(drift, lines.append)
+            self.assertEqual(lines[0].split(" | ")[0], "topic-check: 食い違い 7 件（読み取りは成功）")
+            self.assertEqual(drift["outcome"], "drift")
+            self.assertFalse(hourly.read_failed(drift))
+
+            path.write_text("照合 12 件・食い違い 0 件・判断待ち 2 件・照合だけ 3 件・読めない 1 件\n")
+            unreadable, lines = {**record, "exit_code": 2}, []
+            hourly.print_completion(unreadable, lines.append)
+            self.assertEqual(lines[0].split(" | ")[0], "topic-check: exit 2")
+            self.assertIsNone(unreadable["outcome"])
+            self.assertTrue(hourly.read_failed(unreadable))
+
+            path.write_text("Traceback (most recent call last):\n")
+            crashed = {**record, "exit_code": 1}
+            hourly.print_completion(crashed, lines.append)
+            self.assertTrue(hourly.read_failed(crashed))
+
     def test_topic_fixer_is_printed_when_only_json_survives_a_timeout(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
@@ -13259,7 +13284,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(out.getvalue().splitlines()[-1],
                              f"results: {run_dir.resolve() / 'results.json'}（命令ごとの記録の配列。各記録の鍵: "
                              "name・command・exit_code・stdout・stderr・result・error・retry・compared_to・changes・"
-                             "read_at・next_offset・gh_warning・started_at・finished_at・elapsed_seconds）")
+                             "read_at・next_offset・gh_warning・started_at・finished_at・elapsed_seconds・outcome）")
 
     def test_a_skipped_stale_asks_record_has_every_key_of_a_run_record(self) -> None:
         hourly = load_script("hourly_read")
@@ -13300,7 +13325,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual({tuple(item) for item in result},
                              {("name", "command", "exit_code", "stdout", "stderr", "result", "error",
                                "retry", "compared_to", "changes", "read_at", "next_offset", "gh_warning",
-                               "started_at", "finished_at", "elapsed_seconds")})
+                               "started_at", "finished_at", "elapsed_seconds", "outcome")})
             self.assertEqual({item["error"] for item in result[-4:]}, {"skipped: scan failed"})
 
 

@@ -5,9 +5,12 @@ Each invocation creates a unique directory under --output-root and ends by print
 the path of its results.json: a JSON array with one record per command, each with
 the keys name, command, exit_code, stdout and stderr (the paths of the command's
 output files), result (the path of its .json result, or null), error, retry,
-compared_to, and changes.
+compared_to, changes, and outcome.
 At startup, reads/current points to the new run and NEXT_OFFSET is recorded. The
-lines `<name>: exit N | PATH` report each completed command. Failed commands keep
+lines `<name>: exit N | PATH` report each completed command. A topic check that
+compared every record and found differences exits 1; its line reads
+`topic-check: 食い違い N 件（読み取りは成功）`, its outcome is `drift`, and it does
+not count as a failed read. Failed commands keep
 their stdout and stderr; only successful, parseable JSON is published as a .json
 result. Cleanup can close previous completed scheduled tabs under its existing
 safety checks.
@@ -46,7 +49,8 @@ from bash_timeout import LOAD_LIMIT
 from rm_check import TOPIC_FIXER_JSON, legacy_topic_worktree, topic_check_outputs, topic_fixer_record
 
 RECORD_KEYS = ("name", "command", "exit_code", "stdout", "stderr", "result", "error", "retry", "compared_to", "changes",
-               "read_at", "next_offset", "gh_warning", "started_at", "finished_at", "elapsed_seconds")
+               "read_at", "next_offset", "gh_warning", "started_at", "finished_at", "elapsed_seconds", "outcome")
+TOPIC_SUMMARY = re.compile(r"照合 \d+ 件・食い違い (\d+) 件.*・読めない (\d+) 件")
 DEFAULT_READS = Path("~/.cache/orca-session-triage/reads")
 SAVED_RESULTS = {
     "stale-asks": "list / id・state・since・question",
@@ -748,14 +752,30 @@ def pr_followups(rows: list[dict], now: datetime) -> list[dict]:
     return sorted(followups, key=lambda pr: (bool(pr["worktrees"]), pr["updated_at"] or "", pr["url"]))
 
 
+def topic_drift_count(result: dict) -> int:
+    if result["name"] != "topic-check" or result["exit_code"] != 1 or not result.get("stdout"):
+        return 0
+    output = Path(result["stdout"])
+    lines = output.read_text(encoding="utf-8", errors="replace").splitlines() if output.is_file() else []
+    summary = TOPIC_SUMMARY.fullmatch(lines[-1]) if lines else None
+    return int(summary[1]) if summary and summary[2] == "0" else 0
+
+
+def read_failed(result: dict) -> bool:
+    return result["exit_code"] != 0 and result.get("outcome") != "drift"
+
+
 def print_completion(result: dict, emit: Callable[[str], None] = print, gh_warning: str | None = None) -> None:
     if result["name"] in GH_READS:
         result["gh_warning"] = gh_warning
+    drift = topic_drift_count(result)
+    result["outcome"] = "drift" if drift else None
     details = [str(field) for field in (result.get("result") or result.get("stdout"), result.get("error"))
                if field]
     if warning := result.get("gh_warning"):
         details.append(warning)
-    outcome = f"exit {result['exit_code']}" if result["exit_code"] is not None else "skip"
+    outcome = (f"食い違い {drift} 件（読み取りは成功）" if drift
+               else f"exit {result['exit_code']}" if result["exit_code"] is not None else "skip")
     if result.get("elapsed_seconds") is not None:
         details.append(f"{result['elapsed_seconds']:g}s")
     emit(" | ".join([f"{result['name']}: {outcome}", *details]))
@@ -1240,7 +1260,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）")
             print(footer, flush=True)
             start_cleanup(args, source, directory)
-            return int(any(result["exit_code"] != 0 for result in results))
+            return int(any(read_failed(result) for result in results))
         inbox = read_inbox(directory, timeout, emit)
         tasks = tasks_for(args, directory)
         backlog_before = backlog_cursor()
@@ -1323,7 +1343,7 @@ def main(argv: list[str] | None = None) -> int:
         print(footer, flush=True)
         if cleanup_source is not None:
             start_cleanup(args, cleanup_source, directory)
-        return int(any(result["exit_code"] != 0 for result in results))
+        return int(any(read_failed(result) for result in results))
     except (OSError, ValueError) as error:
         print(f"hourly read: {error}", file=sys.stderr)
         return 1
