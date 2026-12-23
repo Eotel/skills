@@ -256,9 +256,10 @@ Before assigning new work or sending additional instructions to a lane, apply
   screen has no time, so its text stands for it), or until every issue and PR
   its `waits_on` names closed (reason 「everything the saved verdict waits on
   closed: …」; read in the same GraphQL query: `repo#N` is the row's own
-  repository, the only one so named among the checkouts' GitHub origins, or the
-  only one of the row's organization ending in `-repo`; a name two organizations
-  hold or none does is not looked up, so write `owner/repo#N`; and a
+  repository, else the only one so named among this Mac's checkouts (by GitHub
+  origin), else the only one of the row's organization ending in `-repo`; a name
+  these rules do not settle, such as one two organizations hold or one checked
+  out only on another Mac, is not looked up, so write `owner/repo#N`; and a
   bare `#N` the one named before it or the row's own), or until the adoption
   ledger has every proposal its `waits_on` or `next_step` names (full ID or the
   8-character prefix) adopted, rejected, held, or applied, a proposal handed to
