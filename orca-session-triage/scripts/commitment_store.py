@@ -105,18 +105,36 @@ def hold_rows(path: Path) -> list[dict]:
         return [dict(row) for row in db.execute("SELECT * FROM holds")]
 
 
-def open_cleanup_commitments(state_file: Path) -> list[dict]:
+def _board(state_file: Path) -> Path | None:
     configured = os.environ.get("ORCA_BOARD_DB")
     if configured:
         board = Path(configured).expanduser().resolve()
     else:
         component = _component(state_file)
         if component is None or not hasattr(component, "board_path") or not component.mirrored(state_file):
-            return []
+            return None
         board = component.board_path()
     if not board.exists():
         if configured:
             raise FileNotFoundError(f"ORCA_BOARD_DB: {board}")
+        return None
+    return board
+
+
+def linked_workspaces(state_file: Path) -> dict[str, str]:
+    """The workspace `request-link` recorded on the board for each open request, by request ID."""
+    board = _board(state_file)
+    if board is None:
+        return {}
+    with closing(sqlite3.connect(f"{board.as_uri()}?mode=ro", uri=True, timeout=10)) as db:
+        return dict(db.execute("""SELECT source_id, json_extract(data, '$.link.workspace') AS workspace FROM commitment
+                                  WHERE source = 'hourly-state.requests' AND state = 'open'
+                                  AND workspace IS NOT NULL"""))
+
+
+def open_cleanup_commitments(state_file: Path) -> list[dict]:
+    board = _board(state_file)
+    if board is None:
         return []
     with closing(sqlite3.connect(f"{board.as_uri()}?mode=ro", uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
