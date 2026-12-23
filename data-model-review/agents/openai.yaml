@@ -1,0 +1,3 @@
+interface:
+  display_name: "Data model review"
+  short_description: "Keep only the data models that have evidence"

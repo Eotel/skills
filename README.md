@@ -63,6 +63,7 @@ resolution on older Windows Python versions without following symlinks.
 - `devenv-init`: scaffold supported devenv.sh project environments.
 - `diagnosing-bugs`: reproduce and repair hard bugs and performance regressions.
   Eotel maintains the MIT-licensed copy from mattpocock/skills.
+- `data-model-review`: keep, drop, or reshape data models on evidence, and check that a PR records why.
 - `django`: refactor Django ORM/query boundaries and DRF-owned policies.
 - `go`: use `$go ISSUE-URL` in Codex or `/go ISSUE-URL` in Claude Code to
   assign work from triage-lead. Add any limits after the URL.
