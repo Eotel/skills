@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -881,6 +881,59 @@ class RunTests(unittest.TestCase):
         self.assertEqual({(item["signal"], item["status"], item["inbox_id"], tuple(item["tabs"])) for item in checks},
                          {("answer_undelivered", "open", asks[0]["id"], ("term_left",)),
                           ("idle_after_report", "open", asks[0]["id"], ("term_left",))})
+
+    def run_with_board(self, now: datetime, fails: Mapping[str, str]) -> list[str]:
+        """Run once against a board that fails for some signals; the signals the board was asked to take."""
+        board, run_command, asked = self.dir / "board-check", Mock(wraps=subprocess.run), []
+        board.touch()
+
+        def run_board(command: list[str], *, timeout: float, input: str = "",
+                      **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[0] != str(board):
+                return run_command(command, timeout=timeout, **kwargs)
+            record = json.loads(input)
+            asked.append(record["signal"])
+            failure = fails.get(record["signal"])
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(command, timeout)
+            unknown = {"tabs", "board_pending"} & record.keys()
+            return subprocess.CompletedProcess(command, int(bool(failure or unknown)), "", f"{failure} {unknown}")
+
+        with patch.object(stall, "BOARD_CHECK", board), patch.object(stall.subprocess, "run", run_board):
+            self.assertEqual(self.run_watch(now), 0)
+        return asked
+
+    def test_a_signal_the_board_did_not_take_is_sent_to_it_again_without_another_ask(self) -> None:
+        asked = [self.run_with_board(NOW, {"answer_undelivered": "timeout"})]
+        with (self.dir / "answers.jsonl").open("a") as answers:
+            answers.write(json.dumps({"id": json.loads(self.inbox.read_text().splitlines()[-1])["id"],
+                                      "ts": "2026-11-16T10:50:00+09:00", "how": "send"}) + "\n")
+        asked += [self.run_with_board(NOW + timedelta(minutes=15 * number), fails) for number, fails in enumerate((
+            {"answer_undelivered": "refused"}, {}, {}), 1)]
+
+        self.assertEqual(asked, [["answer_undelivered", "idle_after_report"], ["answer_undelivered"],
+                                 ["answer_undelivered"], []])
+        self.assertEqual(len(self.inbox.read_text().splitlines()), 2)
+
+    def test_a_settled_signal_and_one_saved_before_retries_are_not_sent_to_the_board_again(self) -> None:
+        refused = {"answer_undelivered": "refused", "idle_after_report": "refused"}
+        self.assertEqual(len(self.run_with_board(NOW, refused)), 2)
+        stopped = self.scan.read_text()
+
+        self.scan.write_text("[]")
+        self.assertEqual(self.run_with_board(NOW + timedelta(minutes=15), {}), [])
+
+        self.scan.write_text(stopped)
+        checks, answers = self.dir / "work-checks.json", self.dir / "answers.jsonl"
+        saved, unanswered = json.loads(checks.read_text()), answers.read_text()
+        answers.write_text(unanswered + json.dumps({"id": saved[0]["inbox_id"], "ts": "2026-11-16T11:05:00+09:00",
+                                                    "how": "inbox_read.py answered", "note": "待つ"}) + "\n")
+        self.assertEqual(self.run_with_board(NOW + timedelta(minutes=30), {}), [])
+
+        answers.write_text(unanswered)
+        checks.write_text(json.dumps([{key: value for key, value in item.items() if key != "board_pending"}
+                                      for item in saved]))
+        self.assertEqual(self.run_with_board(NOW + timedelta(minutes=45), {}), [])
 
     def test_external_reply_to_a_topic_worktree_signals_once_while_the_agent_is_stopped(self) -> None:
         before, comment_at, after = ("2026-11-16T07:39:00+09:00", "2026-11-16T09:14:00+09:00",
