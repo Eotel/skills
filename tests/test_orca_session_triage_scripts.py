@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import shlex
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -8030,11 +8031,13 @@ class RmCheckTests(unittest.TestCase):
         copy = self.nested_catalog()
         source = copy / "locale/de/LC_MESSAGES/django.po"
         shared = Path(self.tmp.name) / "deps"
-        source.write_text('#: old.py:1\nmsgid "Hello"\nmsgstr "Hallo"\n')
+        source.write_text('#: old.py:1\nmsgid "Hello"\nmsgstr "Hallo"\n\n'
+                          '#~ msgid "Obsolete"\n#~ msgstr "Alt"\n')
         git(copy, "add", str(source))
         git(copy, "commit", "--quiet", "-m", "catalog source")
         source.write_text('#: new.py:7\nmsgid "Hello"\nmsgstr "Ha"\n"llo"\n\n'
-                          '#: new.py:8\nmsgid "New string"\nmsgstr ""\n')
+                          '#: new.py:8\nmsgid "New string"\nmsgstr ""\n\n'
+                          '#~| msgid "Previous wording"\n#~ msgid "Obsolete"\n#~ msgstr "Alt"\n')
         compiled = source.with_suffix(".mo")
         empty_catalog = bytes.fromhex("de120495" + "00000000" * 6)
         compiled.write_bytes(empty_catalog)
@@ -8072,6 +8075,20 @@ class RmCheckTests(unittest.TestCase):
             code, unpublished = self.run_main("--hourly-local-deps", "--detach-nested")
         self.assertEqual((code, unpublished.get("detached", [])), (1, []))
         self.assertTrue(copy.exists())
+
+    def test_hourly_local_deps_retains_a_worktree_with_malformed_mo(self) -> None:
+        copy = self.nested_catalog()
+        path = copy / "locale/de/LC_MESSAGES/django.mo"
+        for header in (b"Content-Type: text/plain; charset=BOGUS\n", b"Plural-Forms: nplurals=2;\n"):
+            with self.subTest(header=header):
+                path.write_bytes(struct.pack("<11I", 0x950412DE, 0, 1, 28, 36, 0, 0, 0, 44, len(header), 45)
+                                 + b"\0" + header + b"\0")
+                with patch.object(rmcheck, "github_has_commit", return_value=True):
+                    code, result = self.run_main("--hourly-local-deps", "--detach-nested")
+                self.assertEqual(code, 1)
+                self.assertTrue(copy.exists())
+                self.assertFalse(result["hourly_local_deps_ready"])
+                self.assertIn("uncommitted changes", " ".join(result["nested_worktrees"][0]["blockers"]))
 
     def test_nested_detach_cleans_untracked_bytecode_without_forcing_git(self) -> None:
         copy = self.nested_catalog()

@@ -283,6 +283,7 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
             reason for reason in (result.get("reasons") or [])
             if not (stripped_tab and reason.startswith(rm_check.TAB_PROCESS_BLOCKER))
             and not (not archive_scratch and reason.startswith(rm_check.ARCHIVE_RECORD_REASON))
+            and not (plan_nested and reason.startswith(rm_check.NESTED_READY))
         ] or ["確認が必要なファイルまたはコンテナがある"]
         if blockers and all(rm_check.uncommitted_blocker(reason) for reason in blockers):
             raise CheckoutChanges("。".join(reasons))
@@ -480,9 +481,8 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
                 if not dry_run:
                     print(f"{name}: {message}", flush=True)
         if preview:
-            if (path, head) in _NEEDS_LOCAL_DEPS:
-                print(f"{name}: LOCAL-DEPS READY", flush=True)
-            print(f"{name}: WORKTREE READY", flush=True)
+            ready = "LOCAL-DEPS READY (hourly)" if (path, head) in _NEEDS_LOCAL_DEPS else "WORKTREE READY"
+            print(f"{name}: {ready}", flush=True)
             return True
         check_pending()
         check_closed_pr()

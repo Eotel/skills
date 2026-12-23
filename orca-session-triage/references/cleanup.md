@@ -295,7 +295,7 @@ Run these per worktree, in order.
      `local-deps/` after the parent PR has ended. Each child HEAD must resolve
      on GitHub. The check accepts generated gettext catalogs and preserves
      edits to translations and other files. The preview prints
-     `LOCAL-DEPS READY` after all checks pass. Cleanup removes each linked
+     `LOCAL-DEPS READY (hourly)` after all checks pass. Hourly cleanup removes each linked
      copy with `git worktree remove` from the shared repository, then removes
      the parent. The shared checkout's files and branch stay in place.
    - On a remote Mac whose gh cannot read the PR, `notes` give a

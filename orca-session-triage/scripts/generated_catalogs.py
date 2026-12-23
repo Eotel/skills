@@ -54,7 +54,7 @@ def parse_catalog(source: str) -> Catalog:
         fuzzy = False
         for raw in block.splitlines():
             line = raw.removeprefix("#~ ").strip()
-            if line == "#" or line.startswith(("#:", "#.", "#|")):
+            if line == "#" or line.startswith(("#:", "#.", "#|", "#~|")):
                 continue
             if line.startswith("#,"):
                 fuzzy = "fuzzy" in {item.strip() for item in line[2:].split(",")}
@@ -126,5 +126,5 @@ def compiled_mo(file: Path, source: Path, indexed: bytes | None = None) -> bool:
         return all(isinstance(values, dict) and all(key == "" or expected.get(key) == value
                                                     for key, value in values.items())
                    for values in translations)
-    except (OSError, SyntaxError, ValueError, StructError):
+    except (OSError, LookupError, SyntaxError, ValueError, StructError):
         return False
