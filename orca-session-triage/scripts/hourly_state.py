@@ -153,7 +153,7 @@ class OrcaHost:
         return frozenset()
 
     def identities(self, workspace: str) -> frozenset[str]:
-        return frozenset((workspace,))
+        return frozenset()
 
 
 @dataclass(frozen=True)
@@ -3559,7 +3559,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.from_file else OrcaHost(args.orca))
             live = frozenset(owner_name(value) for value in args.live_owner) | host.live_owners()
             linked = frozenset(key for key, workspace in linked_workspaces(path).items()
-                               if live & host.identities(workspace))
+                               if live & {workspace, *host.identities(workspace)})
             intake = issue_intake(path, host)
         given = ((args.file.read_text(encoding="utf-8") if args.file else sys.stdin.read())
                  if args.action in ("asked-many", "answered-many", "presented-many") else "")

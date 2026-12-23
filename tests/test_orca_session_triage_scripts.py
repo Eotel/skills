@@ -11522,7 +11522,7 @@ class HourlyStateTests(unittest.TestCase):
                 for name, kind in (("live", "waiting"), ("over", "finished"))]
         scan_json = self.root / "scan.json"
         scan_json.write_text(json.dumps(rows))
-        workspaces = ("app/live", "app/over", "app/gone", None)
+        workspaces = ("app/live", "/w/app/unseen", "app/over", "app/gone", None)
         requests = {workspace: self.call("request-open", "--original-file", text, "--symptom-file", text)[1]["id"]
                     for workspace in workspaces}
         board = self.root / "board.sqlite3"
@@ -11533,7 +11533,8 @@ class HourlyStateTests(unittest.TestCase):
                             for workspace, key in requests.items()])
 
         with patch.dict(os.environ, {"ORCA_BOARD_DB": str(board)}):
-            code, report = self.call("requests-needing-owner", "--from", str(scan_json))
+            code, report = self.call("requests-needing-owner", "--from", str(scan_json),
+                                     "--live-owner", "/w/app/unseen")
 
         self.assertEqual(code, 0)
         self.assertEqual({request["id"] for request in report["needs_owner"]},
