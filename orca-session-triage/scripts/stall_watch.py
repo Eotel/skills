@@ -12,9 +12,10 @@ run      reads the newest saved scan (~/.cache/orca-session-triage/reads/*/scan.
          table through
          ~/.local/share/eotel-harness/current/bin/orca_board_commitments.py check when that command exists. Every signal is kept in
          ~/.cache/orca-session-triage/work-checks.json, and one already there (same work, signal, and fingerprint)
-         is never sent again. A transcript or rollout unchanged since an earlier run is not parsed again: its summary
-         is kept in ~/.cache/orca-session-triage/transcript-summaries.sqlite3. --dry-run prints the ask and writes
-         nothing.
+         is never sent to the inbox again. A signal the board did not take keeps `board_pending` there, and each later
+         run sends it to work_check again while the signal still stands and nobody closed its ask. A transcript or
+         rollout unchanged since an earlier run is not parsed again: its summary is kept in
+         ~/.cache/orca-session-triage/transcript-summaries.sqlite3. --dry-run prints the ask and writes nothing.
 replay   judges a saved scan at a past moment from the records as they stood then (inbox, answers, sends, holds),
          with no process, forge, or GitHub read, and prints one line per signal. It writes nothing.
 stopped-at prints, per worktree path, when its agent last did anything and how that was measured (lanes-idle).
@@ -109,6 +110,7 @@ REMOTES = BRIEFS / "remote-inboxes.json"
 BIN = HOME / ".local/share/eotel-harness/current/bin"
 NOTIFY = BIN / "triage-notify"
 BOARD_CHECK = BIN / "orca_board_commitments.py"
+BOARD_PENDING = "board_pending"
 SENDER = BRIEFS / "stall-watch"
 BOARD = HOME / ".local/share/orca-board/board.sqlite3"
 
@@ -1343,17 +1345,22 @@ def notify(text: str) -> str | None:
     return str(mine[-1].get("id")) if mine else None
 
 
-def to_board(records: Sequence[dict]) -> str | None:
-    """Each new signal into the board's work_check table; why not, when the table cannot take them."""
-    if not BOARD_CHECK.is_file():
-        return None
+def to_board(records: Sequence[dict]) -> list[str]:
+    """Put each signal into the board's work_check table and take BOARD_PENDING off it; why, for each it refused."""
+    failures = []
     for item in records:
-        known = {key: value for key, value in item.items() if key != "tabs"}
-        result = subprocess.run([str(BOARD_CHECK), "check"], input=json.dumps(known, ensure_ascii=False),
-                                capture_output=True, text=True, timeout=30)
+        known = {key: value for key, value in item.items() if key not in ("tabs", BOARD_PENDING)}
+        try:
+            result = subprocess.run([str(BOARD_CHECK), "check"], input=json.dumps(known, ensure_ascii=False),
+                                    capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            failures.append(str(exc)[:300])
+            continue
         if result.returncode:
-            return (result.stderr or result.stdout).strip()[:300]
-    return None
+            failures.append((result.stderr or result.stdout).strip()[:300])
+        else:
+            item.pop(BOARD_PENDING, None)
+    return failures
 
 
 def run(args: argparse.Namespace) -> int:
@@ -1384,17 +1391,25 @@ def run(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(ask_text(new) if new else "新しい合図はありません", f"(scan: {source})", sep="\n")
         return 0
-    if not new:
-        return 0
-    try:
-        inbox_id = notify(ask_text(new))
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"stall_watch: 受信箱に入れられません: {exc}", file=sys.stderr)
-        return 1
-    added = [item.record(now, inbox_id) for item in new]
-    scan.write_json_atomically(CHECKS, [*checks, *added])
-    if why := to_board(added):
-        print(f"stall_watch: work_check に入れられません（work-checks.json には記録済み）: {why}", file=sys.stderr)
+    if new:
+        try:
+            inbox_id = notify(ask_text(new))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"stall_watch: 受信箱に入れられません: {exc}", file=sys.stderr)
+            return 1
+        checks += [{**item.record(now, inbox_id), BOARD_PENDING: True} for item in new]
+        scan.write_json_atomically(CHECKS, checks)
+    standing = {key_of(asdict(item)) for item in found}
+    closed = {ask for ask, answers in records.answers_by_ask.items()
+              if any(answer.how not in DELIVERED for answer in answers)}
+    pending = [item for item in checks
+               if item.get(BOARD_PENDING) and key_of(item) in standing and item.get("inbox_id") not in closed]
+    if pending and BOARD_CHECK.is_file():
+        failures = to_board(pending)
+        scan.write_json_atomically(CHECKS, checks)
+        if failures:
+            print(f"stall_watch: {len(failures)} 件を work_check に登録できません（次回に再送します）: "
+                  + " / ".join(dict.fromkeys(failures)), file=sys.stderr)
     return 0
 
 
