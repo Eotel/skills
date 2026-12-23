@@ -12,7 +12,9 @@ run      reads the newest saved scan (~/.cache/orca-session-triage/reads/*/scan.
          table through
          ~/.local/share/eotel-harness/current/bin/orca_board_commitments.py check when that command exists. Every signal is kept in
          ~/.cache/orca-session-triage/work-checks.json, and one already there (same work, signal, and fingerprint)
-         is never sent again. --dry-run prints the ask and writes nothing.
+         is never sent again. A transcript or rollout unchanged since an earlier run is not parsed again: its summary
+         is kept in ~/.cache/orca-session-triage/transcript-summaries.sqlite3. --dry-run prints the ask and writes
+         nothing.
 replay   judges a saved scan at a past moment from the records as they stood then (inbox, answers, sends, holds),
          with no process, forge, or GitHub read, and prints one line per signal. It writes nothing.
 stopped-at prints, per worktree path, when its agent last did anything and how that was measured (lanes-idle).
@@ -69,7 +71,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -89,10 +91,12 @@ from urllib.parse import unquote, urlparse
 import inbox_read
 from commitment_store import hold_rows, read_document, read_lines
 import scan_sessions as scan
+from transcript_cache import SummaryCache
 
 HOME = Path.home()
 READS = HOME / ".cache/orca-session-triage/reads"
 CHECKS = HOME / ".cache/orca-session-triage/work-checks.json"
+SUMMARIES = HOME / ".cache/orca-session-triage/transcript-summaries.sqlite3"
 CPU_FILE = HOME / ".cache/orca-session-triage/stall-watch-cpu.json"
 HOURLY_STATE = HOME / ".cache/orca-session-triage/hourly-state.json"
 VERDICTS = HOME / ".cache/orca-session-triage/verdicts.json"
@@ -1176,7 +1180,7 @@ def newest_scan() -> Path | None:
     return max(scans, key=lambda path: path.stat().st_mtime) if scans else None
 
 
-def refreshed(rows: list[dict], now: datetime) -> list[dict]:
+def refreshed(rows: list[dict], now: datetime, summaries: SummaryCache | None = None) -> list[dict]:
     """This Mac's rows with their transcripts, rollouts, background jobs, and API stop read again; an Antigravity
     tab of a row with no Antigravity transcript here has its screen read for the working footer."""
     local = [row for row in rows if not row.get("environment") and row.get("path")]
@@ -1185,7 +1189,7 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
     live = scan.running_claude_transcripts(paths, scan.claude_session_dirs(), projects, scan.process_table(),
                                            scan.process_cwds)
     codex = scan.read_codex(scan.expand_roots(scan.DEFAULT_CODEX_SESSIONS),
-                            (now - CODEX_SINCE).timestamp(), worktree_paths=set(paths))
+                            (now - CODEX_SINCE).timestamp(), worktree_paths=set(paths), summaries=summaries)
     jobs = scan.worktree_processes(paths, CPU_FILE, now.timestamp())
     antigravity = antigravity_conversations(paths)
     def interruptions(row: dict) -> list[dict]:
@@ -1231,7 +1235,7 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
             api_stop = scan.api_stop_reason(row) if stop.get("kind") == "interrupted" else stop or None
             row = {**row, "codex_interruptions": surviving, "stop": next(iter(surviving), api_stop)}
         if not row.get("environment") and isinstance(path := row.get("path"), str):
-            row = {**row, "claude": scan.read_claude(projects, path, live.get(path, [])),
+            row = {**row, "claude": scan.read_claude(projects, path, live.get(path, []), summaries),
                    "codex": codex.get(path) or row.get("codex") or [],
                    "antigravity": antigravity.get(path, []),
                    "processes": jobs.get(path, [])}
@@ -1366,7 +1370,8 @@ def run(args: argparse.Namespace) -> int:
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"stall_watch: 記録を読めません: {exc}", file=sys.stderr)
         return 1
-    fresh = refreshed(rows, now)
+    with nullcontext() if args.dry_run else closing(SummaryCache(SUMMARIES)) as summaries:
+        fresh = refreshed(rows, now, summaries)
     checks = load_checks()
     cache = {item["watcher_pr"]: "MERGED" for item in checks if item.get("watcher_pr")}
     probe = LiveProbe(cache)

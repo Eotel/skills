@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -39,6 +40,7 @@ def load_script(name: str) -> ModuleType:
 
 
 stall = load_script("stall_watch")
+from transcript_cache import SummaryCache  # noqa: E402
 NOW = datetime.fromisoformat("2026-11-16T10:45:00+09:00")
 MAC_ZONE = patch.dict(os.environ, {"TZ": "Asia/Tokyo"})
 
@@ -592,6 +594,48 @@ class RecoveryTests(unittest.TestCase):
 
         self.assertEqual([session["last_assistant"] for session in fresh["codex"]], ["Done."])
 
+    def test_a_later_run_reads_only_the_transcripts_that_changed_even_after_a_killed_one(self) -> None:
+        def said(text: str) -> str:
+            return json.dumps({"type": "assistant", "timestamp": NOW.isoformat(),
+                               "message": {"content": [{"type": "text", "text": text}]}}) + "\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transcripts = {}
+            for name in ("quiet", "talking"):
+                folder = stall.scan.claude_project_dir(root / ".claude/projects", row(name)["path"])
+                folder.mkdir(parents=True)
+                transcripts[name] = folder / "session.jsonl"
+                transcripts[name].write_text(said("first"))
+            rollout = root / "rollout-quiet.jsonl"
+            rollout.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": row("quiet")["path"]}}) + "\n")
+            os.utime(rollout, (NOW.timestamp(), NOW.timestamp()))
+            parsed: list[str] = []
+            parse_lines = stall.scan.iter_jsonl
+
+            def counted(path: str | Path) -> Iterator[dict]:
+                parsed.append(str(path))
+                return parse_lines(path)
+
+            def run() -> list[str]:
+                parsed.clear()
+                killed_before_close = SummaryCache(root / "summaries.sqlite3")
+                self.addCleanup(killed_before_close.close)
+                fresh = stall.refreshed([row("quiet"), row("talking")], NOW, killed_before_close)
+                return [lane["claude"]["final_text"] for lane in fresh]
+
+            with patch.object(stall, "HOME", root), patch.multiple(
+                stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+                claude_project_roots=lambda: [], process_table=lambda: {}, expand_roots=lambda roots: [str(root)],
+                worktree_processes=lambda *args: {}, iter_jsonl=counted,
+            ):
+                self.assertEqual(run(), ["first", "first"])
+                self.assertEqual(len(parsed), 3)
+                with transcripts["talking"].open("a") as handle:
+                    handle.write(said("second"))
+                self.assertEqual(run(), ["first", "second"])
+                self.assertEqual(parsed, [str(transcripts["talking"])])
+
     def test_antigravity_limit_is_cleared_if_work_resumes_before_notification(self) -> None:
         lane = row("agy", environment="remote", stop={"kind": "usage_limit", "agent": "antigravity", "tab": "term_a"},
                    pane_errors=[("Quota limit reached", "antigravity", "term_a", None)])
@@ -779,7 +823,8 @@ class RunTests(unittest.TestCase):
             ("REMOTES", self.dir / "none.json"), ("VERDICTS", self.dir / "verdicts.json"),
             ("CHECKS", self.dir / "work-checks.json"), ("NOTIFY", notify), ("SENDER", self.dir / "stall-watch"),
             ("BIN", self.dir),
-            ("BOARD_CHECK", self.dir / "missing"), ("refreshed", lambda rows, now: rows))]
+            ("BOARD_CHECK", self.dir / "missing"), ("refreshed", lambda rows, now, summaries: rows),
+            ("SUMMARIES", self.dir / "summaries.sqlite3"))]
         for item in self.patches:
             item.start()
 
@@ -969,7 +1014,7 @@ class RunTests(unittest.TestCase):
             {saved["path"]: {"class": "waiting", "read": stall.scan.read_key(saved)}}))
         spoke_again = [{**saved, "claude": claude("2026-11-15T20:10:00+09:00")}]
 
-        with patch.object(stall, "refreshed", lambda rows, now: spoke_again):
+        with patch.object(stall, "refreshed", lambda rows, now, summaries: spoke_again):
             self.assertEqual(self.run_watch(NOW), 0)
 
         checks = json.loads((self.dir / "work-checks.json").read_text())

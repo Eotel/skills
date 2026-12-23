@@ -1779,7 +1779,8 @@ def processes_using(worktree: str, processes: dict[int, tuple[int, str]], cwds: 
         cwd = cwds.get(pid)
         inside = cwd == worktree or (cwd or "").startswith(worktree + os.sep)
         shares_check = cwd is not None and not inside and pid not in locks and check_wrapper(pid, command)
-        if pid not in ancestors and pid not in readers and not shares_check and (path.search(command) or inside or pid in locks):
+        if pid not in ancestors and pid not in readers and not shares_check and (
+                worktree in command and path.search(command) or inside or pid in locks):
             found.append({"pid": pid, "command": command[:160], **({"cwd": cwd} if inside else {}),
                           **({"lock": locks[pid]} if pid in locks else {})})
     return found

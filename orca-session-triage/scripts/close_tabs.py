@@ -175,7 +175,7 @@ COMPACTION_SLACK = timedelta(seconds=5)
 def timed_entries(path: Path) -> list[tuple[datetime, dict]]:
     """The timestamped entries among a transcript's last lines (scan_sessions.TAIL_LINES)."""
     found = []
-    for line in path.read_bytes().splitlines()[-scan_sessions.TAIL_LINES:]:
+    for line in scan_sessions.last_lines(path, scan_sessions.TAIL_LINES):
         entry = report(line)
         if entry is not None and (at := scan_sessions.parse_time(entry.get("timestamp"))) is not None:
             found.append((at, entry))
