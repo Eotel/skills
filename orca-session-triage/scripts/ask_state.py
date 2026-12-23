@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -32,15 +33,37 @@ def handoff_bindings(pairs: Iterable[tuple[str, str]]) -> dict[str, HandoffBindi
     return bindings
 
 
+@dataclass(frozen=True)
+class AskIndex:
+    entries: list[dict]
+    size: int
+    ids: list[str]
+
+    def named(self, wanted: str) -> list[str]:
+        start = bisect_left(self.ids, wanted)
+        return [ask_id for ask_id in self.ids[start:start + 2] if inbox_read.names(ask_id, wanted)]
+
+
+_index = AskIndex([], 0, [])
+
+
+def ask_index(entries: list[dict]) -> AskIndex:
+    """The sorted ask ids of the inbox last looked up; one record resolves thousands of references against it."""
+    global _index
+    if _index.entries is not entries or _index.size != len(entries):
+        _index = AskIndex(entries, len(entries), sorted({
+            str(item["id"]) for item in entries if item.get("kind") == "ask" and item.get("id")}))
+    return _index
+
+
 def reference(value: str, entries: list[dict]) -> tuple[str, frozenset[int]] | None:
     """Resolve a full or abbreviated ask id, optionally wrapped in an hourly decision key."""
     match = ASK_KEY.fullmatch(value)
     wanted, _, part = value.partition(":") if match is None else (match[1], ":", match[2] or "")
     if part and not re.fullmatch(r"\d+(?:\+\d+)*", part):
         return None
-    found = [str(item["id"]) for item in entries if item.get("kind") == "ask" and item.get("id")
-             and inbox_read.names(str(item["id"]), wanted)]
-    if len(set(found)) != 1:
+    found = ask_index(entries).named(wanted)
+    if len(found) != 1:
         return None
     return found[0], frozenset(int(number) for number in part.split("+")) if part else frozenset()
 
