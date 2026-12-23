@@ -49,6 +49,7 @@ from commitment_store import hold_rows, open_cleanup_commitments, read_document,
 import lead_decisions
 import retro_ledger
 import rm_check
+from transcript_cache import SummaryCache
 from worktree_notes import keep_note
 
 DEFAULT_CODEX_SESSIONS = [
@@ -376,8 +377,21 @@ def running_claude_transcripts(worktree_paths: Sequence[str], session_dirs: Sequ
 
 # Lines read from the end of a transcript for its newest entry.
 TAIL_LINES = 400
+TAIL_CHUNK = 1 << 20
 EPOCH = datetime.fromtimestamp(0, timezone.utc)
 JST = timezone(timedelta(hours=9))
+
+
+def last_lines(path: Path, count: int) -> list[bytes]:
+    with path.open("rb") as handle:
+        start = handle.seek(0, os.SEEK_END)
+        tail = b""
+        while start > 0 and tail.count(b"\n") <= count:
+            size = min(TAIL_CHUNK, start)
+            start -= size
+            handle.seek(start)
+            tail = handle.read(size) + tail
+    return tail.splitlines()[-count:]
 
 
 def last_entry_at(path: Path) -> datetime | None:
@@ -385,7 +399,7 @@ def last_entry_at(path: Path) -> datetime | None:
     transcript with untimed lines (bridge-session, cost-state), which do not count. An unreadable file raises OSError.
     """
     times = []
-    for line in path.read_bytes().splitlines()[-TAIL_LINES:]:
+    for line in last_lines(path, TAIL_LINES):
         try:
             entry = json.loads(line)
         except ValueError:
@@ -437,7 +451,8 @@ def newest_claude_transcript(projects_root: str | Path, worktree_path: str, runn
     return path
 
 
-def read_claude(projects_root: str | Path, worktree_path: str, running: Sequence[Path] = ()) -> dict | None:
+def read_claude(projects_root: str | Path, worktree_path: str, running: Sequence[Path] = (),
+                summaries: SummaryCache | None = None) -> dict | None:
     """Summarize the newest Claude transcript for a worktree, or None when there is none.
 
     `running` adds transcripts of Claude sessions running under it that live in other project directories. Every
@@ -446,6 +461,12 @@ def read_claude(projects_root: str | Path, worktree_path: str, running: Sequence
     path = newest_claude_transcript(projects_root, worktree_path, running)
     if path is None:
         return None
+    if summaries is None:
+        return summarize_transcript(path)
+    return summaries.summary("claude", path, partial(summarize_transcript, path), keep=bool)
+
+
+def summarize_transcript(path: Path) -> dict:
     rows = load_jsonl(path)
     last = max((i for i, e in enumerate(rows) if is_real_user_message(e)), default=-1)
     texts, final_at, asked, answered, api_error, api_error_kind = [], None, {}, set(), None, None
@@ -3938,7 +3959,8 @@ def with_verdicts(rows: list[dict], verdicts: dict[str, dict], *,
 
 def read_codex(session_roots: Sequence[str | Path], since: float | None = None, *,
                worktree_paths: set[str] | None = None,
-               live_codex_paths: set[str] | None = None) -> dict[str, list[dict]]:
+               live_codex_paths: set[str] | None = None,
+               summaries: SummaryCache | None = None) -> dict[str, list[dict]]:
     """Group Codex rollout summaries by the cwd each session ran in.
 
     Keep the newest older interactive rollout for a live Codex workspace with no recent one.
@@ -3958,8 +3980,9 @@ def read_codex(session_roots: Sequence[str | Path], since: float | None = None, 
                     if live_codex_paths:
                         older.append((modified, path))
                     continue
-            cwd, summary = summarize_rollout(path, worktree_paths=worktree_paths)
-            if cwd:
+            parse = partial(summarize_rollout, path, worktree_paths=worktree_paths)
+            cwd, summary = summaries.summary("rollout", path, parse, keep=any) if summaries else parse()
+            if cwd and (worktree_paths is None or cwd in worktree_paths):
                 by_cwd.setdefault(cwd, []).append(summary)
     missing = set()
     for cwd in live_codex_paths or set():
