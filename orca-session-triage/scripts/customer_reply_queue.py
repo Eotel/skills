@@ -1408,7 +1408,8 @@ def main(argv: list[str] | None = None) -> int:
     answer_p.add_argument("--key", required=True)
     answer_p.add_argument("--text", help="the answer as Miura wrote it")
     answer_p.add_argument("--text-file", type=Path)
-    answer_p.add_argument("--answered-at", help="ISO 8601 time of the answer (default: now)")
+    answer_p.add_argument("--answered-at", required=True,
+                          help="ISO 8601 time Miura answered; an answer older than the customer's request is refused")
     answer_p.add_argument("--executor", default="", help="the lane or person who carries the answer out")
 
     render_p = sub.add_parser(

@@ -717,9 +717,14 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             self.assertEqual(run_cli("record", "--file", str(first_path), *shared, *waiting_on_miura,
                                      "--present-channel", "board_ask", "--present-ref", "ask-11111111")[0], 0)
 
-            code, _ = run_cli("answer", "--file", str(first_path), *shared, "--text", "この内容で返信してください。",
-                              "--answered-at", "2026-12-22T09:46:00+09:00", "--executor", "repo/lane-1")
-            self.assertEqual(code, 0)
+            answered = ("answer", "--file", str(first_path), *shared, "--text", "この内容で返信してください。")
+            with self.assertRaises(SystemExit):
+                run_cli(*answered)
+            answered = (*answered, "--answered-at", "2026-12-22T09:46:00+09:00")
+            self.assertEqual(run_cli(*answered)[0], 0)
+            self.assertIn("  - 次の担当: 指揮（実行する担当の割り当て）",
+                          run_cli("render", "--file", str(first_path), "--decisions", str(decisions_log))[1])
+            self.assertEqual(run_cli(*answered, "--executor", "repo/lane-1")[0], 0)
             code, stale = run_cli("answer", "--file", str(first_path), *shared, "--text", "前の依頼への回答です。",
                                   "--answered-at", "2026-12-21T10:00:00+09:00")
             self.assertEqual(code, 1)
@@ -727,6 +732,7 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             rendered_first = run_cli("render", "--file", str(first_path), "--decisions", str(decisions_log))[1]
             self.assertIn("  - 次の担当: repo/lane-1", rendered_first)
             self.assertNotIn("次の担当: 三浦さん", rendered_first)
+            self.assertNotIn("次の担当: 指揮", rendered_first)
             self.assertEqual(run_cli("present", "--file", str(first_path), *shared, "--channel", "report")[0], 0)
 
             second_path = root / "run-2" / "customer-reply-candidates.json"
@@ -746,7 +752,8 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("決定済み・実行待ち", refusal)
 
-            self.assertEqual(run_cli("answer", "--file", str(second_path), *shared, "--text", "返信してください。")[0], 0)
+            self.assertEqual(run_cli("answer", "--file", str(second_path), *shared, "--text", "返信してください。",
+                                     "--answered-at", "2026-12-22T11:10:00+09:00")[0], 0)
             code, unassigned = run_cli("check", "--file", str(second_path), "--decisions", str(decisions_log))
             self.assertEqual(code, 1)
             self.assertIn("--lead-ask", unassigned)
