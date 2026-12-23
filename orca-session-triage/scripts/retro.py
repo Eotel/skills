@@ -22,6 +22,7 @@ import time
 from typing import Any, NamedTuple, Protocol, TypedDict
 import uuid
 
+from harness_github import use_harness_account
 from retro_ledger import LedgerClient, DEFAULT_SCRIPT
 from retro_evidence import evidence_page
 
@@ -1567,4 +1568,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    use_harness_account()
     sys.exit(main())

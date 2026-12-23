@@ -89,6 +89,7 @@ from typing import Literal, Protocol
 from urllib.parse import unquote, urlparse
 
 import inbox_read
+from harness_github import use_harness_account
 from commitment_store import hold_rows, read_document, read_lines
 import scan_sessions as scan
 from transcript_cache import SummaryCache
@@ -1452,4 +1453,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    use_harness_account()
     sys.exit(main())

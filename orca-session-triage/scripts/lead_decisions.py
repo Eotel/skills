@@ -46,6 +46,7 @@ import uuid
 import inbox_read
 import ask_state
 from commitment_store import CommitmentWriteError, read_lines, writing
+from harness_github import use_harness_account
 
 DEFAULT_LOG = Path(os.environ.get("TRIAGE_LEAD_DECISIONS", "~/.cache/orca-session-triage/lead-decisions.jsonl"))
 HANDED_OFF_LOG = Path(os.environ.get("TRIAGE_HANDED_OFF", "~/.cache/orca-session-triage/handed-off.jsonl"))
@@ -942,4 +943,5 @@ def main(argv: list[str] | None = None, read_prs: PrStates = github_item_states)
 
 
 if __name__ == "__main__":
+    use_harness_account()
     sys.exit(main())

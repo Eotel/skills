@@ -43,6 +43,7 @@ import uuid
 import answer_evidence
 import ask_state
 from commitment_store import CommitmentWriteError, read_document, write_destination, writing
+from harness_github import use_harness_account
 import hourly_runs
 import hourly_runtime
 import inbox_read
@@ -3758,4 +3759,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    use_harness_account()
     sys.exit(main())

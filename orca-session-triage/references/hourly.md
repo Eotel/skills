@@ -300,8 +300,11 @@ null), `error`, `retry`, `compared_to`, `changes`, `read_at` (Unix seconds),
 finds differences exits 1: its line reads
 `topic-check: 食い違い N 件（読み取りは成功）`, its `outcome` is `drift`, and the
 read counts as completed. Any other nonzero exit is a failed read. At startup
-the command reads the effective API login with `gh api user --jq .login`. A login other than Eotel or a failed lookup appears at the
-start of standard output and on the GitHub reads in `results.json`. Standard output lists
+the command reads the effective API login with `gh api user --jq .login`. The
+scripts that read GitHub use the installed harness to run gh as Eotel, whichever
+account is active; without the harness they use the active account. A login other
+than Eotel or a failed lookup appears at the start of standard output and on the
+GitHub reads in `results.json`. Standard output lists
 the exit codes, one line per open ask, the stale-asks summary, and the read
 directories used for comparison. Both ask results retain their JSON files.
 At a one-minute load above 300, each command gets 2.5 times its normal timeout.
