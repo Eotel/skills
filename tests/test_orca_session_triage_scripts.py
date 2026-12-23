@@ -12858,12 +12858,14 @@ class HourlyReadTests(unittest.TestCase):
                                               "issues": [long]} for i in range(15)]))
                 elif name == "backlog-watch":
                     stdout.writelines(f"返信 PREVIEW-{i} {long}\n" for i in range(15))
+                elif "--portfolio" in args:
+                    stdout.write('{"exceptions":9,"projects":[],"unmatched":[]}')
                 elif name == "asana99_status":
                     Path(args[1]).write_text("[]")
                 elif "--out" in args:
                     Path(args[args.index("--out") + 1]).write_text("[]")
                 elif name == "topic":
-                    stdout.writelines(f"  直す作業場: /w/{i}{long}\n" for i in range(60))
+                    stdout.writelines(f"https://x/{i}\n" for i in range(2000))
                 elif name == "hourly_state" and "requests-needing-owner" in args:
                     stdout.write('{"needs_owner":[],"closed_issues":[]}')
                 else:
@@ -12878,6 +12880,7 @@ class HourlyReadTests(unittest.TestCase):
             output = out.getvalue()
             self.assertLessEqual(len(output.encode()), 20_000)
             self.assertIn("NEXT_OFFSET=0", output)
+            self.assertIn("例外 9 件", output)
             saved = path / "current"
             self.assertIn(f"results: {saved.resolve() / 'results.json'}", output)
             for name, artifact, prefix in [("stale-asks", "stale-asks.json", "id=stale-"),
