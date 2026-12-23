@@ -797,6 +797,11 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                     ]), 0)
                 report = f"## 定時の最終報告\n\n{out.getvalue()}\n## GitHub\n- 異常なし\n"
                 self.assertIn("- **DEMO-3** 返信\n  - 決定: 除外: こちらで返信する\n- **DEMO-4**", report)
+                without_delay_reasons = "\n".join(line for line in report.splitlines() if "生成の" not in line)
+                self.assertIn("render --file", stop_check.customer_reply_reason(
+                    {"session_id": "s-render", "cwd": "/w/triage", "last_assistant_message": without_delay_reasons},
+                    orca, root / "s-render",
+                ) or "")
                 self.assertIsNone(stop_check.customer_reply_reason(
                     {"session_id": "s-render", "cwd": "/w/triage", "last_assistant_message": report},
                     orca, root / "s-render",

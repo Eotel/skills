@@ -119,13 +119,16 @@ def antigravity_conversation(home: Path, conversation: str, workspace: str, last
 class AntigravityActivityTests(unittest.TestCase):
     def test_a_working_antigravity_lane_gets_no_signal(self) -> None:
         lanes = [row(name, terminals=[{"handle": f"term_{name}", "agent": "antigravity"}])
-                 for name in ("agy-recorded", "agy-on-screen", "agy-stopped")]
+                 for name in ("agy-recorded", "agy-on-screen", "agy-queued", "agy-stopped")]
         lanes.append(row("agy-unnamed-remote", environment="other-mac",
                          terminals=[{"handle": "term_agy-unnamed-remote", "agent": None}]))
         box = "─" * 40
         working = ["⣷  Running command... 9s", box, ">", box, "esc to cancel   auto · Gemini 4 Neon · high"]
+        queued = ["⣷  Running command... 10s", "▸ 先に入っている待ち列 (alt+m to send immediately)", box, ">", box,
+                  "  Press up to edit queued messages   auto · Gemini 4 Neon · high"]
         stopped = ["● 適用を終えました。中断するときは esc to cancel と表示されます。", box, ">", box, "? for shortcuts"]
         screens = {(None, "term_agy-on-screen"): {"source": "screen", "tail": ["● Bash(terraform apply)", *working]},
+                   (None, "term_agy-queued"): {"source": "screen", "tail": queued},
                    (None, "term_agy-stopped"): {"source": "screen", "tail": stopped},
                    ("other-mac", "term_agy-unnamed-remote"): {"source": "screen", "tail": working}}
         records = stall.Records(reports_by_worktree={
@@ -142,7 +145,8 @@ class AntigravityActivityTests(unittest.TestCase):
                 signals = {Path(lane["path"]).name: [item.signal for item in stall.judge(
                     lane, None, records, NOW, FakeProbe(), live=False)] for lane in stall.refreshed(lanes, NOW)}
 
-        self.assertEqual(signals, {"agy-recorded": [], "agy-on-screen": [], "agy-stopped": ["idle_after_report"],
+        self.assertEqual(signals, {"agy-recorded": [], "agy-on-screen": [], "agy-queued": [],
+                                   "agy-stopped": ["idle_after_report"],
                                    "agy-unnamed-remote": []})
 
 

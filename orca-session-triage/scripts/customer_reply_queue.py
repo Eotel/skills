@@ -82,7 +82,6 @@ REPORT_ARTIFACT_FIELDS = {
 }
 REPORT_GENERATION_DELAY_LABELS = {"failed": "生成の失敗理由", "deferred": "生成の繰越理由"}
 REPORT_TEXT_MISSING = "最終報告への"
-GENERATION_UNCHECKED = "最新の入力に対する生成・検査"
 
 
 @dataclass(frozen=True)
@@ -95,6 +94,7 @@ class ItemEvaluation:
     presentation_channel: str | None
     excluded_reason: str | None = None
     generation_delay_reported: bool = False
+    generation_delayed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -454,7 +454,8 @@ def _report_contains_text(report_text: str, required_text: object) -> bool:
 
 
 def lacks_report_text(evaluation: ItemEvaluation) -> bool:
-    return any(reason.startswith(REPORT_TEXT_MISSING) or reason == GENERATION_UNCHECKED for reason in evaluation.missing)
+    unreported_delay = evaluation.generation_delayed and not evaluation.generation_delay_reported
+    return unreported_delay or any(reason.startswith(REPORT_TEXT_MISSING) for reason in evaluation.missing)
 
 
 def validate_report_content(key: str, artifact: object, key_blocks: Mapping[str, str]) -> list[str]:
@@ -690,7 +691,7 @@ def evaluate_item(
     generation_delayed = generation.get("status") in ("failed", "deferred")
     missing = [*artifact_missing, *presentation_missing]
     if generation_delayed and isinstance(artifact, dict) and artifact.get("recorded_by") == GENERATED_DRAFT_AUTHOR:
-        missing.append(GENERATION_UNCHECKED)
+        missing.append("最新の入力に対する生成・検査")
     generation_delay_reported = (
         generation_delayed
         and key_blocks is not None and _report_contains_text(key_blocks.get(key, ""), generation.get("reason"))
@@ -703,6 +704,7 @@ def evaluate_item(
         artifact_kind=artifact_kind,
         presentation_channel=channel,
         generation_delay_reported=generation_delay_reported,
+        generation_delayed=generation_delayed,
     )
 
 

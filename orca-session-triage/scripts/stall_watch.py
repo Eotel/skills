@@ -59,7 +59,8 @@ newest assistant message in its rollout, Antigravity's newest transcript entry (
 in ~/.gemini/antigravity-cli/conversation_summaries.db name the worktree), else the board's done time for the agent,
 else the lane's last report; never Orca's lastOutputAt, which a status line redraws every 30 seconds. An Antigravity
 tab of a lane with no such transcript on this Mac counts as working now while the footer of its screen starts with
-"esc to cancel"; on another Mac, so does a tab with no agent name in a lane where no tab has one.
+"esc to cancel" or "Press up to edit queued messages"; on another Mac, so does a tab with no agent name in a lane
+where no tab has one.
 
 Exit status: 0 the check finished, 1 a record could not be read or the inbox write failed, 2 bad arguments.
 """

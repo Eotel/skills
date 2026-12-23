@@ -1186,7 +1186,7 @@ def unwrapped_screen_lines(screen: dict) -> list[str]:
     return unwrapped
 
 
-AGY_WORKING_FOOTER = re.compile(r"\s*esc to cancel\b")
+AGY_WORKING_FOOTER = re.compile(r"\s*(?:esc to cancel|Press up to edit queued messages)\b")
 AGY_FOOTER_LINES = 3
 
 
