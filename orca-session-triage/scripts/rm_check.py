@@ -29,6 +29,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict
 from unicodedata import normalize
 from urllib.parse import urlsplit
 
+import generated_catalogs
 import lead_decisions
 import hourly_runtime
 from worktree_notes import NotesUnavailable, OrcaNotes, WorktreeNotes, keep_note
@@ -1171,12 +1172,12 @@ def linked_restore_alias(copy: Path, paths: Collection[str]) -> str | None:
     return None
 
 
-def clean_nested_bytecode(copy: Path, files: dict[str, list[int]]) -> None:
+def clean_generated_untracked(copy: Path, files: dict[str, list[int]]) -> None:
     tracked = git(copy, "ls-files", "--cached", "-z")
     names = {filename_key(name) for name in tracked.stdout.split("\0")}
     if tracked.returncode or any(filename_key(name) in names for name in files):
-        raise ValueError("バイトコードが未追跡であることを確認できません")
-    staging = Path(mkdtemp(prefix="rm-check-bytecode-", dir=copy))
+        raise ValueError("生成ファイルが未追跡であることを確認できません")
+    staging = Path(mkdtemp(prefix="rm-check-generated-", dir=copy))
     verified = []
     try:
         for number, (name, stamp) in enumerate(files.items()):
@@ -1375,7 +1376,74 @@ def removal_stamps(root: Path, dependencies: set[Path]) -> dict[str, list[int] |
     return {str(path): stamp for path, stamp in stamps.items()}
 
 
-def nested_check(copy: Path, restore: NestedRestore | None = None) -> dict:
+def github_has_commit(copy: Path, head: str) -> bool:
+    origin = git(copy, "config", "--get", "remote.origin.url")
+    host, repo = remote_identity(origin.stdout.strip()) if origin.returncode == 0 else ("", "")
+    if host != "github.com" or not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repo):
+        return False
+    try:
+        result = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{repo}/git/commits/{head}", "--jq", ".sha"],
+                                capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == head
+
+
+def safe_catalog_edits(copy: Path, tracked: list[str], untracked: list[str]) -> tuple[list[str], dict[str, list[int]]]:
+    edits: dict[str, bool] = {}
+    staged = set()
+    for base in (("--cached", "HEAD"), ("HEAD",)):
+        diff = git(copy, "--no-optional-locks", "diff", "--no-ext-diff", "--no-renames", "--raw", "-z", *base)
+        if diff.returncode:
+            return [], {}
+        fields = diff.stdout.rstrip("\0").split("\0") if diff.stdout else []
+        if len(fields) % 2:
+            return [], {}
+        for metadata, rel in zip(fields[::2], fields[1::2]):
+            before, after, _, _, status = metadata.removeprefix(":").split()
+            edits[rel] = edits.get(rel, True) and status == "M" and before == after and before in {"100644", "100755"}
+            if base[0] == "--cached":
+                staged.add(rel)
+
+    files = {rel: copy / rel for rel in [*tracked, *untracked]
+             if generated_catalogs.CATALOG_PATH.fullmatch(rel) and (copy / rel).is_file()
+             and (copy / rel).resolve() == copy / rel and (rel in untracked or edits.get(rel))}
+    generated = set()
+    for rel, file in files.items():
+        if file.suffix != ".po":
+            continue
+        if rel in untracked:
+            if generated_catalogs.generated_po(file, None, None):
+                generated.add(rel)
+            continue
+        before = git(copy, "show", f"HEAD:{rel}")
+        indexed = git(copy, "show", f":{rel}")
+        if (before.returncode == indexed.returncode == 0
+                and generated_catalogs.generated_po(file, before.stdout, indexed.stdout)):
+            generated.add(rel)
+
+    changed = set(tracked) | set(untracked)
+    for rel, file in files.items():
+        if file.suffix != ".mo":
+            continue
+        source = file.with_suffix(".po")
+        relative = str(source.relative_to(copy))
+        if not source.is_file() or source.resolve() != source or (relative in changed and relative not in generated):
+            continue
+        indexed_mo = None
+        if rel in staged:
+            indexed = subprocess.run(["git", "-C", str(copy), "show", f":{rel}"], capture_output=True)
+            if indexed.returncode:
+                continue
+            indexed_mo = indexed.stdout
+        if generated_catalogs.compiled_mo(file, source, indexed_mo):
+            generated.add(rel)
+
+    return ([rel for rel in tracked if rel in generated],
+            {rel: file_stamp(files[rel]) for rel in untracked if rel in generated})
+
+
+def nested_check(copy: Path, restore: NestedRestore | None = None, *, hourly_local_deps: bool = False) -> dict:
     """Whether a nested worktree can be detached from its repository: clean, nothing ignored to open,
     and HEAD on a remote. `restore` resets recompiled catalogs before `detach` removes it."""
     repository = main_checkout(copy) or ""
@@ -1384,8 +1452,10 @@ def nested_check(copy: Path, restore: NestedRestore | None = None) -> dict:
     if checkout is None:
         blockers.append("Git worktree identity could not be checked")
     head = checkout[3] if checkout else ""
-    if not head or not on_remote(copy, head):
-        blockers.append("HEAD %s is on no remote branch" % head[:8])
+    published = github_has_commit(copy, head) if head and hourly_local_deps else bool(head and on_remote(copy, head))
+    if not published:
+        blockers.append(("HEAD %s could not be confirmed on GitHub" if hourly_local_deps
+                         else "HEAD %s is on no remote branch") % head[:8])
     elif git(copy, "rev-parse", "HEAD").stdout.strip() != head:
         blockers.append("HEAD changed during the remote check")
     blockers.extend(native_detach_blockers(copy))
@@ -1399,11 +1469,23 @@ def nested_check(copy: Path, restore: NestedRestore | None = None) -> dict:
     except OSError:
         blockers.append("untracked bytecode could not be checked")
     changes = [*tracked_changes, *untracked]
-    modified = set(git(copy, "--no-optional-locks", "diff", "HEAD", "--name-only", "--diff-filter=M", "-z").stdout.split("\0"))
-    regenerable = [rel for rel in changes if rel.endswith(".mo") and rel in modified
-                   and (copy / rel).with_suffix(".po").is_file()
-                   and str(Path(rel).with_suffix(".po")) not in changes]
-    changes = [rel for rel in changes if rel not in regenerable]
+    if hourly_local_deps:
+        if bytecode:
+            blockers.append("untracked changes outside generated gettext catalogs")
+        try:
+            regenerable, catalogs = safe_catalog_edits(copy, tracked_changes, untracked) if changes else ([], {})
+        except (OSError, UnicodeError, ValueError):
+            blockers.append("generated gettext catalogs could not be checked")
+            regenerable, catalogs = [], {}
+        cached.update(catalogs)
+        changes = [rel for rel in changes if rel not in regenerable and rel not in catalogs]
+    else:
+        modified = set(git(copy, "--no-optional-locks", "diff", "HEAD", "--name-only", "--diff-filter=M", "-z")
+                       .stdout.split("\0"))
+        regenerable = [rel for rel in changes if rel.endswith(".mo") and rel in modified
+                       and (copy / rel).with_suffix(".po").is_file()
+                       and str(Path(rel).with_suffix(".po")) not in changes]
+        changes = [rel for rel in changes if rel not in regenerable]
     approved = restore is not None and restore.allows_changes(copy, allow_bytecode=True)
     if restore and (plan := restore.plans.get(copy)) is not None and (ignore_change := restore_ignore_change(copy, plan)):
         blockers.append(ignore_change)
@@ -1837,7 +1919,8 @@ def moved_since(worktree: Path, since: datetime, restored: dict[str, list[int]],
 
 def check(worktree: str | Path, main: str | Path, base: str | None, compose_projects: Sequence[ComposeProject], pr: dict | None = None, pr_head: str | None = None, head_ahead_of_pr: int | None = None,
           *, decided: tuple[str, ...] = (), since: datetime | None = None, scan_file: Path | None = None,
-          restore: NestedRestore | None = None, restored: dict[str, list[int]] | None = None) -> dict:
+          restore: NestedRestore | None = None, restored: dict[str, list[int]] | None = None,
+          hourly_local_deps: bool = False) -> dict:
     """Return the removal verdict, including containers and processes using `worktree`.
 
     `decided` are blockers main found before the check: an Orca comment to keep it, an unanswered docker.
@@ -1911,7 +1994,10 @@ def check(worktree: str | Path, main: str | Path, base: str | None, compose_proj
         blockers.append(ignore_error)
     notes.extend(clone_notes)
     notes.extend(merge_notes)
-    nested = [nested_check(copy, restore) for copy in dict.fromkeys([*untracked_nested, *nested])]
+    local_deps = Path(worktree).resolve() / "local-deps"
+    nested = [nested_check(copy, restore, hourly_local_deps=True)
+              if hourly_local_deps and copy.is_relative_to(local_deps) else nested_check(copy, restore)
+              for copy in dict.fromkeys([*untracked_nested, *nested])]
     ready = [item["path"] for item in nested if not item["blockers"]]
     held = ["%s (%s)" % (item["path"], "; ".join(item["blockers"])) for item in nested if item["blockers"]]
     if ready:
@@ -2617,6 +2703,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                         help="when nested worktrees are all that block the removal and each has no changes beyond "
                              "recompiled catalogs, nothing ignored to open, and HEAD on a remote, restore those "
                              "catalogs and remove the copies with git worktree remove, then check again")
+    parser.add_argument("--hourly-local-deps", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--restore-nested", action="append", default=[], metavar="PATH",
                         help="plan restoration of tracked changes in a nested Git repository named by a relative path")
     parser.add_argument("--apply-restore-nested", action="store_true", help=argparse.SUPPRESS)
@@ -2890,6 +2977,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
     supplied_head = args.pr_head if not pr or pr.get("state") == "MERGED" else None
     recheck = partial(check, worktree, main, base, projects or [], pr, supplied_head, args.head_ahead_of_pr,
                       decided=tuple(decided), since=since, restored=restored,
+                      hourly_local_deps=args.hourly_local_deps,
                       scan_file=args.from_file.expanduser().absolute() if args.from_file else None)
     restore = (NestedRestore(root, {root / path for path in restore_paths},
                              frozenset(root / path for path in discard_paths), since,
@@ -2914,6 +3002,14 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
         except (OSError, RuntimeError) as error:
             decided.append(f"削除前の作業場の状態を記録できません（{error}）")
             recheck = partial(recheck, decided=tuple(decided))
+    if args.hourly_local_deps and args.detach_nested and (root / ".git").is_file():
+        try:
+            if (parent := git_directories(root)) is None:
+                raise OSError("親 worktree の登録を確認できません")
+            parent_stamps = checkout_metadata_stamps(root, parent, include_clone_refs=False)
+        except OSError as error:
+            decided.append(f"親 worktree の状態を記録できません（{error}）")
+            recheck = partial(recheck, decided=tuple(decided))
     result = recheck(restore=restore)
 
     def movable_now(result: dict) -> tuple[str, ...]:
@@ -2922,7 +3018,16 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
         plans = untracked_exec_plans(Path(worktree), base, pr) if args.archive_scratch else ()
         return (*movable, *found, *plans)
 
+    def hourly_deps_ready(nested: list[dict]) -> bool:
+        if not args.hourly_local_deps or not nested or any(item["blockers"] for item in nested):
+            return False
+        parent = git_directories(root)
+        return bool(parent and all(Path(item["path"]).is_relative_to(root / "local-deps")
+                                   and item["checkout_state"][2] != str(parent[1]) for item in nested))
+
     def may_detach(nested: list[dict]) -> bool:
+        if args.hourly_local_deps:
+            return args.detach_nested and hourly_deps_ready(nested)
         if restore is None:
             return args.detach_nested
         return bool(args.apply_restore_nested and nested
@@ -3106,9 +3211,11 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                     removable = False
             detached = []
             detach_error = ""
+            inspect_nested = partial(nested_check, hourly_local_deps=True) if args.hourly_local_deps else nested_check
             for item in nested if removable else ():
                 copy = Path(item["path"])
-                current = nested_check(copy)
+                require_cleanup_time(args.cleanup_deadline)
+                current = inspect_nested(copy)
                 prefix = f"{copy.relative_to(root)}/"
                 written = {name.removeprefix(prefix): stamp for name, stamp in restored.items() if name.startswith(prefix)}
                 movement = moved_since(copy, since, written, inspect_head=copy not in restore.expected) if since and restore else []
@@ -3119,14 +3226,14 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                     break
                 if item["restore"]:
                     applied = subprocess.run(item["restore"], capture_output=True, text=True)
-                    if applied.returncode or nested_check(copy)["blockers"]:
+                    if applied.returncode or inspect_nested(copy)["blockers"]:
                         detach_error = f"子 worktree {copy.relative_to(root)} の生成ファイル復元後に削除を確認できません"
                         break
                 if item["untracked_bytecode"]:
                     try:
-                        clean_nested_bytecode(copy, item["untracked_bytecode"])
+                        clean_generated_untracked(copy, item["untracked_bytecode"])
                     except (OSError, ValueError) as error:
-                        detach_error = f"子 worktree {copy.relative_to(root)} のバイトコードを削除できません（{error}）"
+                        detach_error = f"子 worktree {copy.relative_to(root)} の生成ファイルを削除できません（{error}）"
                         break
                 marker, private, common, _ = item["checkout_state"]
                 try:
@@ -3154,6 +3261,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                 except (OSError, ValueError) as error:
                     detach_error = f"子 worktree {copy.relative_to(root)} を削除直前に確認できません（{error}）"
                     break
+                require_cleanup_time(args.cleanup_deadline)
                 removed = subprocess.run(item["detach"], capture_output=True, text=True)
                 if removed.returncode:
                     detach_error = f"子 worktree {copy.relative_to(root)} を削除できません: {removed.stderr.strip()}"
@@ -3170,7 +3278,8 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
         result["detached"] = detached
     if movable:
         day = datetime.now().strftime("%Y%m%d")
-        moves = archive_movers(root, result, movable_now(result), explicit=explicit)
+        moves = archive_movers(root, result, movable_now(result),
+                               besides_nested=hourly_deps_ready(result["nested_worktrees"]), explicit=explicit)
         archived: list[dict] = []
         if moves:
             with restoration_lock():
@@ -3248,6 +3357,8 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
     if not args.base and not by_pr and pr_base_name:
         notes.append("PR #%s base origin/%s is not fetched: fetch it or pass --base"
                      % ((pr or {}).get("number"), pr_base_name))
+    if args.hourly_local_deps:
+        result["hourly_local_deps_ready"] = hourly_deps_ready(result["nested_worktrees"])
     if restored_nested:
         result["restored_nested"] = restored_nested
     if restored:
