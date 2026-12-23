@@ -291,6 +291,13 @@ Run these per worktree, in order.
      repository before `orca worktree rm`, so no prunable record is left. It removes nothing
      while the worktree has other blockers, paths to review, or a copy with
      blockers, since a kept worktree still needs its copies.
+     Hourly cleanup also handles linked worktrees of other repositories under
+     `local-deps/` after the parent PR has ended. Each child HEAD must resolve
+     on GitHub. The check accepts generated gettext catalogs and preserves
+     edits to translations and other files. The preview prints
+     `LOCAL-DEPS READY (hourly)` after all checks pass. Hourly cleanup removes each linked
+     copy with `git worktree remove` from the shared repository, then removes
+     the parent. The shared checkout's files and branch stay in place.
    - On a remote Mac whose gh cannot read the PR, `notes` give a
      `merged_pr_head.py` command for a Mac where gh works. It confirms the PR
      is MERGED and prints `--pr-head` and `--head-ahead-of-pr`; pass them to

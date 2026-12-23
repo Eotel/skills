@@ -469,6 +469,79 @@ print(json.dumps(decision), flush=True)
                 self.assertIn("--archive-scratch", seen_args[-1])
                 orca_run.assert_called_once_with(None, "worktree", "rm", "--worktree", "identity:wt2:local:lane")
 
+    def test_ended_pr_detaches_local_deps_before_removing_the_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            row = {"path": directory, "scanned_at": "2026-12-23T00:00:00Z"}
+            head = "b" * 40
+            pr = {"state": "MERGED", "headRefOid": head}
+            host = Mock()
+            host.terminals.return_value = []
+            events = []
+            planned = {"ok": False, "blockers": [rm_check.NESTED_READY + "copy"], "processes": [],
+                       "hourly_local_deps_ready": True, "checkout": {"head": head, "unpushed": 0}}
+
+            def check(row: dict, *options: str) -> dict:
+                events.append(options)
+                if "--detach-nested" in options:
+                    return {**planned, "ok": True, "blockers": [], "hourly_local_deps_ready": False}
+                return planned
+
+            host.run.side_effect = lambda *args: events.append(args)
+            with (patch.object(pr_cleanup, "run_check", side_effect=check),
+                  patch.object(rm_check, "git", side_effect=[subprocess.CompletedProcess([], 0, "", ""),
+                                                             subprocess.CompletedProcess([], 0, head, "")])):
+                with self.assertRaisesRegex(ValueError, "worktrees of other repositories"):
+                    pr_cleanup.check_checkout(row, None, set(), None)
+                self.assertNotIn("--hourly-local-deps", events[-1])
+                pr_cleanup.remove_locked(row, host, "identity:fixture",
+                                         {"pr": pr, "head": head, "hourly_local_deps": True},
+                                         authorize=lambda: events.append(("board",)))
+            self.assertIn("--hourly-local-deps", events[1])
+            self.assertNotIn("--detach-nested", events[1])
+            self.assertEqual(events[2], ("board",))
+            self.assertIn("--detach-nested", events[3])
+            self.assertEqual(events[4:], [("board",), (None, "worktree", "rm", "--worktree", "identity:fixture")])
+
+    def test_preview_labels_local_deps_as_hourly_and_does_not_detach(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = str(root / "lane")
+            row = {"path": path, "class": "finished", "orca_identity": "fixture",
+                   "scanned_at": "2026-12-23T00:00:00Z",
+                   "pr": {"number": 1, "state": "MERGED", "repository": "acme/app"}}
+            args = argparse.Namespace(cleanup_preview=True, from_file=None, inbox=root / "inbox",
+                                      claude_projects=root / "projects", ask_answers=root / "answers",
+                                      state_file=root / "state.json", decisions_file=root / "decisions")
+            host = Mock()
+            host.run.return_value = {"worktree": {"path": path, "identity": {"key": "fixture"}}}
+            host.terminals.return_value = []
+            host.agent_changes.return_value = []
+            head = "a" * 40
+            planned = {"ok": False, "blockers": [rm_check.NESTED_READY + "copy"], "processes": [],
+                       "hourly_local_deps_ready": True, "checkout": {"head": head, "unpushed": 0}}
+            with (patch.object(pr_cleanup, "run_check", return_value=planned) as check,
+                  patch.object(pr_cleanup.merged_pr_head, "gh_json", return_value={"state": "MERGED", "headRefOid": head}),
+                  patch.object(scan_sessions, "with_cleanup_constraints", return_value=[row]),
+                  patch.object(close_tabs, "moved_after_scan", return_value=[]),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertTrue(pr_cleanup.cleanup_locked(row, args, host, label="lane"))
+            self.assertEqual(output.getvalue().splitlines(), ["lane: LOCAL-DEPS READY (hourly)"])
+            self.assertIn("--hourly-local-deps", check.call_args.args)
+            self.assertNotIn("--detach-nested", check.call_args.args)
+            host.run.assert_called_once_with(None, "worktree", "show", "--worktree", "identity:fixture")
+
+    def test_hourly_preview_reports_files_that_still_block_removal(self) -> None:
+        row = {"path": "/workspace/lane", "scanned_at": "2026-12-23T00:00:00Z"}
+        pr = {"state": "MERGED", "headRefOid": "a" * 40}
+        nested = rm_check.NESTED_READY + "copy"
+        held_reason = "判断が要るファイル: tmp/"
+        result = {"ok": False, "blockers": [nested], "processes": [], "review": ["tmp/ (not in main checkout)"],
+                  "held": [{"path": "tmp/", "kind": "unknown"}], "reasons": [nested, held_reason],
+                  "hourly_local_deps_ready": True}
+        with patch.object(pr_cleanup, "run_check", return_value=result):
+            with self.assertRaisesRegex(ValueError, "^" + held_reason + "$"):
+                pr_cleanup.check_checkout(row, pr, set(), None, hourly_local_deps=True)
+
     def test_remove_locked_does_not_archive_or_copy_when_container_or_held_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

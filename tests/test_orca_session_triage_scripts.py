@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import shlex
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -8026,6 +8027,69 @@ class RmCheckTests(unittest.TestCase):
         self.assertEqual((code, result["ok"], result["detached"]), (0, True, [str(copy.resolve())]))
         self.assertFalse(copy.exists())
 
+    def test_hourly_local_deps_plans_and_removes_generated_catalogs_only(self) -> None:
+        copy = self.nested_catalog()
+        source = copy / "locale/de/LC_MESSAGES/django.po"
+        shared = Path(self.tmp.name) / "deps"
+        source.write_text('#: old.py:1\nmsgid "Hello"\nmsgstr "Hallo"\n\n'
+                          '#~ msgid "Obsolete"\n#~ msgstr "Alt"\n')
+        git(copy, "add", str(source))
+        git(copy, "commit", "--quiet", "-m", "catalog source")
+        source.write_text('#: new.py:7\nmsgid "Hello"\nmsgstr "Ha"\n"llo"\n\n'
+                          '#: new.py:8\nmsgid "New string"\nmsgstr ""\n\n'
+                          '#~| msgid "Previous wording"\n#~ msgid "Obsolete"\n#~ msgstr "Alt"\n')
+        compiled = source.with_suffix(".mo")
+        empty_catalog = bytes.fromhex("de120495" + "00000000" * 6)
+        compiled.write_bytes(empty_catalog)
+        generated = copy / "locale/ja/LC_MESSAGES/django.po"
+        generated.parent.mkdir(parents=True)
+        generated.write_text('# SOME DESCRIPTIVE TITLE.\n#, fuzzy\nmsgid ""\nmsgstr ""\n'
+                             '"Last-Translator: FULL NAME <EMAIL@ADDRESS>\\n"\n\n'
+                             '#: new.py:8\nmsgid "New string"\nmsgstr ""\n')
+        generated.with_suffix(".mo").write_bytes(empty_catalog)
+        shared_head = git(shared, "rev-parse", "HEAD")
+        shared_status = git(shared, "status", "--porcelain")
+        with patch.object(rmcheck, "github_has_commit", return_value=True):
+            _, preview = self.run_main("--hourly-local-deps")
+            self.assertTrue(preview["hourly_local_deps_ready"])
+            self.assertTrue(copy.exists())
+            self.assertIn("New string", source.read_text())
+            code, applied = self.run_main("--hourly-local-deps", "--detach-nested")
+        self.assertEqual((code, applied["detached"]), (0, [str(copy.resolve())]))
+        self.assertFalse(copy.exists())
+        self.assertNotIn(str(copy), git(shared, "worktree", "list", "--porcelain"))
+        self.assertEqual(git(shared, "rev-parse", "HEAD"), shared_head)
+        self.assertEqual(git(shared, "status", "--porcelain"), shared_status)
+
+    def test_hourly_local_deps_keeps_translation_edits_and_commits_absent_from_github(self) -> None:
+        copy = self.nested_catalog()
+        source = copy / "locale/de/LC_MESSAGES/django.po"
+        source.with_suffix(".mo").write_bytes(bytes.fromhex("de120495" + "00000000" * 6))
+        source.write_text('msgid "Hello"\nmsgstr "Hand edit"\n')
+        with patch.object(rmcheck, "github_has_commit", return_value=True):
+            code, changed = self.run_main("--hourly-local-deps", "--detach-nested")
+        self.assertEqual((code, changed.get("detached", [])), (1, []))
+        self.assertIn("Hand edit", source.read_text())
+        git(copy, "restore", "--", str(source), str(source.with_suffix(".mo")))
+        with patch.object(rmcheck, "github_has_commit", return_value=False):
+            code, unpublished = self.run_main("--hourly-local-deps", "--detach-nested")
+        self.assertEqual((code, unpublished.get("detached", [])), (1, []))
+        self.assertTrue(copy.exists())
+
+    def test_hourly_local_deps_retains_a_worktree_with_malformed_mo(self) -> None:
+        copy = self.nested_catalog()
+        path = copy / "locale/de/LC_MESSAGES/django.mo"
+        for header in (b"Content-Type: text/plain; charset=BOGUS\n", b"Plural-Forms: nplurals=2;\n"):
+            with self.subTest(header=header):
+                path.write_bytes(struct.pack("<11I", 0x950412DE, 0, 1, 28, 36, 0, 0, 0, 44, len(header), 45)
+                                 + b"\0" + header + b"\0")
+                with patch.object(rmcheck, "github_has_commit", return_value=True):
+                    code, result = self.run_main("--hourly-local-deps", "--detach-nested")
+                self.assertEqual(code, 1)
+                self.assertTrue(copy.exists())
+                self.assertFalse(result["hourly_local_deps_ready"])
+                self.assertIn("uncommitted changes", " ".join(result["nested_worktrees"][0]["blockers"]))
+
     def test_nested_detach_cleans_untracked_bytecode_without_forcing_git(self) -> None:
         copy = self.nested_catalog()
         bytecode = copy / "stale.pyc"
@@ -8088,13 +8152,13 @@ class RmCheckTests(unittest.TestCase):
         (Path(self.tmp.name) / "deps/.git/info/exclude").write_text("private.sqlite3\n")
         (copy / "stale.pyc").write_bytes(b"fixture bytecode")
         database = copy / "private.sqlite3"
-        clean = rmcheck.clean_nested_bytecode
+        clean = rmcheck.clean_generated_untracked
 
         def finish_cleanup(path: Path, files: dict[str, list[int]]) -> None:
             clean(path, files)
             database.write_bytes(b"keep this database")
 
-        with (patch.object(rmcheck, "clean_nested_bytecode", finish_cleanup),
+        with (patch.object(rmcheck, "clean_generated_untracked", finish_cleanup),
               patch.object(rmcheck, "processes_in", return_value=[])):
             code, result = self.run_main("--detach-nested")
 
@@ -8132,7 +8196,7 @@ class RmCheckTests(unittest.TestCase):
         copy = self.nested_catalog()
         (copy / "stale.pyc").write_bytes(b"fixture bytecode")
         changed = copy / "locale/de/LC_MESSAGES/django.po"
-        clean = rmcheck.clean_nested_bytecode
+        clean = rmcheck.clean_generated_untracked
 
         def commit_before_removal(path: Path, files: dict[str, list[int]]) -> None:
             clean(path, files)
@@ -8140,7 +8204,7 @@ class RmCheckTests(unittest.TestCase):
             git(copy, "add", str(changed))
             git(copy, "commit", "-qm", "new unpublished commit")
 
-        with (patch.object(rmcheck, "clean_nested_bytecode", commit_before_removal),
+        with (patch.object(rmcheck, "clean_generated_untracked", commit_before_removal),
               patch.object(rmcheck, "processes_in", return_value=[])):
             code, result = self.run_main("--detach-nested")
 
@@ -8155,14 +8219,14 @@ class RmCheckTests(unittest.TestCase):
         git(deps, "worktree", "add", "-q", "--detach", str(replacement), "main")
         (copy / "stale.pyc").write_bytes(b"fixture bytecode")
         marker = (replacement / ".git").read_text().split(": ", 1)[1].strip()
-        clean = rmcheck.clean_nested_bytecode
+        clean = rmcheck.clean_generated_untracked
 
         def replace_before_removal(path: Path, files: dict[str, list[int]]) -> None:
             clean(path, files)
             git(deps, "worktree", "move", str(copy), str(parked))
             git(deps, "worktree", "move", str(replacement), str(copy))
 
-        with (patch.object(rmcheck, "clean_nested_bytecode", replace_before_removal),
+        with (patch.object(rmcheck, "clean_generated_untracked", replace_before_removal),
               patch.object(rmcheck, "processes_in", return_value=[])):
             code, result = self.run_main("--detach-nested")
 

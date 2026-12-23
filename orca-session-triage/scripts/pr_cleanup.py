@@ -29,6 +29,7 @@ IDLE = timedelta(minutes=5)
 REMOTE_PYTHON = ("uv", "run", "--offline", "--no-project", "--no-config", "--python", ">=3.12", "python")
 Owner = Callable[[dict], None]
 _NEEDS_ARCHIVE: dict[tuple[str, str], bool] = {}
+_NEEDS_LOCAL_DEPS: set[tuple[str, str]] = set()
 KEEP_RECHECK_SECONDS = 6 * 60 * 60
 
 
@@ -247,10 +248,14 @@ def run_check(row: dict, *options: str) -> dict:
 
 
 def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo: str | None, *,
-                   archive_scratch: bool = False, deadline_at: float | None = None) -> str:
+                   archive_scratch: bool = False, hourly_local_deps: bool = False, detach_local_deps: bool = False,
+                   deadline_at: float | None = None) -> str:
     pr_head = pr["headRefOid"] if pr is not None else ""
     pr_args = ("--base" if pr["state"] == "CLOSED" else "--pr-head", pr_head) if pr is not None else ()
+    hourly_local_deps = hourly_local_deps and pr is not None and pr["state"] in {"MERGED", "CLOSED"}
     options = ["--since", row["scanned_at"], "--check-paused-holds",
+               *(["--hourly-local-deps"] if hourly_local_deps else []),
+               *(["--detach-nested"] if hourly_local_deps and detach_local_deps else []),
                *(["--archive-scratch"] if archive_scratch else []), *pr_args,
                *(["--cleanup-deadline", str(deadline_at)] if deadline_at is not None else [])]
     result = run_check(row, *options)
@@ -258,6 +263,10 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
     processes = result.get("processes")
     if not isinstance(blockers, list) or not isinstance(processes, list):
         raise ValueError("。".join(result.get("reasons") or ["rm_check の結果を確認できない"]))
+    plan_nested = (hourly_local_deps and not detach_local_deps
+                   and result.get("hourly_local_deps_ready") is True)
+    if plan_nested:
+        blockers = [reason for reason in blockers if not reason.startswith(rm_check.NESTED_READY)]
     live_workers = [item for item in processes if item.get("in_orca_tab") and not item.get("idle_tab")]
     stripped_tab = bool(handles and live_workers and all(item.get("tab") in handles for item in live_workers))
     if stripped_tab:
@@ -274,11 +283,12 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
             reason for reason in (result.get("reasons") or [])
             if not (stripped_tab and reason.startswith(rm_check.TAB_PROCESS_BLOCKER))
             and not (not archive_scratch and reason.startswith(rm_check.ARCHIVE_RECORD_REASON))
+            and not (plan_nested and reason.startswith(rm_check.NESTED_READY))
         ] or ["確認が必要なファイルまたはコンテナがある"]
         if blockers and all(rm_check.uncommitted_blocker(reason) for reason in blockers):
             raise CheckoutChanges("。".join(reasons))
         raise ValueError("。".join(reasons))
-    if result.get("ok") is not True and not (stripped_tab or (not archive_scratch and only_records)):
+    if result.get("ok") is not True and not (plan_nested or stripped_tab or (not archive_scratch and only_records)):
         raise ValueError("rm_check が削除を許可していない")
     checkout = result.get("checkout") or {}
     if expected_repo and str(checkout.get("github") or "").casefold() != expected_repo.casefold():
@@ -288,10 +298,15 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
         raise ValueError("作業場の HEAD を確認できない")
     if checkout.get("unpushed") != 0 and (not pr_head or head != pr_head):
         raise ValueError("未 push のコミットを確認できないか、未 push のコミットがある")
+    key = row["path"], head
     if not archive_scratch:
-        _NEEDS_ARCHIVE[(row["path"], head)] = only_records
+        _NEEDS_ARCHIVE[key] = only_records
     else:
-        _NEEDS_ARCHIVE.pop((row["path"], head), None)
+        _NEEDS_ARCHIVE.pop(key, None)
+    if plan_nested:
+        _NEEDS_LOCAL_DEPS.add(key)
+    else:
+        _NEEDS_LOCAL_DEPS.discard(key)
     return head
 
 
@@ -444,9 +459,12 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         if moved := close_tabs.moved_after_scan(tab_row, host, projects, inbox, caller):
             raise ValueError(f"直近のアクティビティ（{moved[-1].what}）")
         expected_repo = repo if from_report else None
-        head = check_checkout(row, pr, handles, expected_repo) if handles or preview else None
+        plan_local_deps = preview or bool(getattr(args, "close_finished", False))
+        head = (check_checkout(row, pr, handles, expected_repo, hourly_local_deps=plan_local_deps)
+                if handles or preview else None)
         for dry_run in (True,) if preview else (True, False):
-            if handles and not dry_run and check_checkout(row, pr, handles, expected_repo) != head:
+            if handles and not dry_run and check_checkout(
+                    row, pr, handles, expected_repo, hourly_local_deps=plan_local_deps) != head:
                 raise ValueError("タブを閉じる前に HEAD が変わった")
             for handle in sorted(handles):
                 check_pending()
@@ -463,7 +481,8 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
                 if not dry_run:
                     print(f"{name}: {message}", flush=True)
         if preview:
-            print(f"{name}: WORKTREE READY", flush=True)
+            ready = "LOCAL-DEPS READY (hourly)" if (path, head) in _NEEDS_LOCAL_DEPS else "WORKTREE READY"
+            print(f"{name}: {ready}", flush=True)
             return True
         check_pending()
         check_closed_pr()
@@ -482,6 +501,8 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
             rm_check.require_cleanup_time(deadline_at)
             payload: dict[str, object] = {"action": "remove", "pr": pr, "head": current_head,
                                           "expected_repo": expected_repo, **deadline}
+            if plan_local_deps:
+                payload["hourly_local_deps"] = True
             if no_pr_finished:
                 payload["require_completion_basis"] = require_basis
                 payload["has_done_report"] = has_done_report
@@ -523,19 +544,29 @@ def remove_locked(row: dict, host: close_tabs.OrcaTabs, selector: str, operation
     pr = operation.get("pr")
     expected_repo = operation.get("expected_repo")
     deadline_at = operation.get("deadline_at")
+    hourly_local_deps = operation.get("hourly_local_deps") is True
     rm_check.require_cleanup_time(deadline_at)
-    checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=False)
+    checked = check_checkout(row, pr, set(), expected_repo, hourly_local_deps=hourly_local_deps)
     if checked != operation["head"] or host.terminals(None, path):
         _NEEDS_ARCHIVE.pop((path, checked), None)
+        _NEEDS_LOCAL_DEPS.discard((path, checked))
         raise ValueError("HEAD が変わったか端末が残っている")
     if _NEEDS_ARCHIVE.pop((path, checked), False):
         rm_check.require_cleanup_time(deadline_at)
         if authorize is not None:
             authorize()
         rm_check.require_cleanup_time(deadline_at)
-        checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=True, deadline_at=deadline_at)
+        checked = check_checkout(row, pr, set(), expected_repo, archive_scratch=True,
+                                 hourly_local_deps=hourly_local_deps, deadline_at=deadline_at)
         if checked != operation["head"] or host.terminals(None, path):
             raise ValueError("HEAD が変わったか端末が残っている")
+    if (path, checked) in _NEEDS_LOCAL_DEPS:
+        _NEEDS_LOCAL_DEPS.discard((path, checked))
+        rm_check.require_cleanup_time(deadline_at)
+        if authorize is not None:
+            authorize()
+        checked = check_checkout(row, pr, set(), expected_repo, hourly_local_deps=True,
+                                 detach_local_deps=True, deadline_at=deadline_at)
     if checked != operation["head"] or host.terminals(None, path):
         raise ValueError("HEAD が変わったか端末が残っている")
     if authorize is not None:
