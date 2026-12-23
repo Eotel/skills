@@ -17,12 +17,21 @@ so enumeration without artifacts or presentation is judged as `未処理 N 件`.
 `render` prints the `顧客への未返信` section for the final report: every key,
 with each queue item's saved strings laid out so that the report check finds
 them as written.
+
+`answer` saves Miura's answer to an item (`miura_answer`: `text`,
+`answered_at`, `executor`). The answer and the item's `handoff` carry to later
+runs until the customer sends a new request; an answered item cannot be saved
+as waiting on Miura again. An item that waits on the lead, or is answered with
+no executor, needs a `handoff`: the id of an ask to the lead (`--lead-ask`) or
+the name of the lane started for it (`--lane`) on `record` or `present`.
+`check` also confirms that the ask is in the triage inbox and not withdrawn,
+or that the lane exists in Orca.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -38,6 +47,7 @@ from typing import Any
 
 import hourly_runtime
 import hourly_state
+import inbox_read
 import lead_decisions
 import retro
 import scan_sessions
@@ -82,6 +92,16 @@ REPORT_ARTIFACT_FIELDS = {
 }
 REPORT_GENERATION_DELAY_LABELS = {"failed": "生成の失敗理由", "deferred": "生成の繰越理由"}
 REPORT_TEXT_MISSING = "最終報告への"
+REPORT_HANDOFF_LABELS = {"lead_ask": "指揮あての ask", "worktree": "起動した担当の作業場"}
+MIURA_OWNER = re.compile(r"三浦|miura", re.IGNORECASE)
+LEAD_OWNER = re.compile(r"指揮|triage-lead", re.IGNORECASE)
+ANSWERED_WAITS_ON_MIURA = "決定済み・実行待ちの依頼の次の担当（三浦さんではなく実行する担当）"
+HANDOFF_REQUIRED = "指揮あての ask の ID（--lead-ask）か、起動した担当の作業場名（--lane）"
+HANDOFF_NOT_FOUND = {
+    "lead_ask": "指揮あての ask（{ref}）を受信箱で確認できません",
+    "worktree": "起動した担当の作業場（{ref}）を Orca で確認できません",
+}
+HandoffExists = Callable[[str, str], bool]
 
 
 @dataclass(frozen=True)
@@ -477,10 +497,81 @@ def validate_report_content(key: str, artifact: object, key_blocks: Mapping[str,
     return []
 
 
-def _waits_on_miura(artifact: object) -> bool:
+def _waits_on(artifact: object, owner: re.Pattern[str]) -> bool:
     if not isinstance(artifact, dict) or artifact.get("kind") != "waiting":
         return False
-    return bool(re.search(r"三浦|miura", str(artifact.get("next_owner") or ""), re.IGNORECASE))
+    return bool(owner.search(str(artifact.get("next_owner") or "")))
+
+
+def _waits_on_miura(artifact: object) -> bool:
+    return _waits_on(artifact, MIURA_OWNER)
+
+
+def miura_answer_of(item: Mapping[str, Any]) -> dict[str, Any] | None:
+    answer = item.get("miura_answer")
+    return answer if isinstance(answer, dict) and is_substantive_text(answer.get("text")) else None
+
+
+def handoff_of(item: Mapping[str, Any]) -> tuple[str, str] | None:
+    handoff = item.get("handoff")
+    if not isinstance(handoff, dict):
+        return None
+    return next(((kind, str(handoff[kind]).strip()) for kind in REPORT_HANDOFF_LABELS
+                 if is_substantive_text(handoff.get(kind))), None)
+
+
+def needs_handoff(item: Mapping[str, Any], artifact: object) -> bool:
+    answer = miura_answer_of(item)
+    return _waits_on(artifact, LEAD_OWNER) or (answer is not None and not is_valid_next_owner(answer.get("executor")))
+
+
+def decision_missing(item: Mapping[str, Any], artifact: object, handoff_exists: HandoffExists | None) -> list[str]:
+    missing = [ANSWERED_WAITS_ON_MIURA] if miura_answer_of(item) and _waits_on_miura(artifact) else []
+    if needs_handoff(item, artifact):
+        handoff = handoff_of(item)
+        if handoff is None:
+            missing.append(HANDOFF_REQUIRED)
+        elif handoff_exists is not None and not handoff_exists(*handoff):
+            missing.append(HANDOFF_NOT_FOUND[handoff[0]].format(ref=handoff[1]))
+    return missing
+
+
+def lead_ask_exists(ref: str) -> bool:
+    try:
+        entries = inbox_read.inbox_entries(inbox_read.paths()[0])
+    except OSError:
+        return False
+    withdrawn = inbox_read.withdrawal_times(entries)
+    return any(item.get("kind") == "ask" and isinstance(item.get("id"), str) and inbox_read.names(item["id"], ref)
+               and item["id"] not in withdrawn for item in entries)
+
+
+def _orca_worktrees(orca: str) -> Iterator[dict[str, Any]]:
+    failures = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+    with suppress(*failures):
+        yield from hourly_runtime.worktree_page(orca)["worktrees"]
+    environments: list[Any] = []
+    with suppress(*failures):
+        environments = hourly_runtime.orca_result(orca, "environment", "list")["environments"]
+    for environment in environments:
+        with suppress(*failures):
+            yield from hourly_runtime.worktree_page(orca, environment=environment["name"])["worktrees"]
+
+
+def worktree_exists(orca: str, name: str) -> bool:
+    wanted = name.strip().strip("/")
+    for row in _orca_worktrees(orca):
+        lane = Path(str(row.get("path") or "")).name
+        if lane and wanted in (lane, f"{row.get('repo')}/{lane}"):
+            return True
+    return False
+
+
+def live_handoff_lookup(orca: str) -> HandoffExists:
+    def exists(kind: str, ref: str) -> bool:
+        return lead_ask_exists(ref) if kind == "lead_ask" else worktree_exists(orca, ref)
+
+    return exists
 
 
 def validate_presentation(
@@ -651,6 +742,7 @@ def evaluate_item(
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     run_started: datetime | None = None,
     key_blocks: Mapping[str, str] | None = None,
+    handoff_exists: HandoffExists | None = None,
 ) -> ItemEvaluation:
     key = str(item["key"])
     kind = str(item.get("kind") or "返信")
@@ -689,7 +781,7 @@ def evaluate_item(
     )
     generation = item.get("generation") or {}
     generation_delayed = generation.get("status") in ("failed", "deferred")
-    missing = [*artifact_missing, *presentation_missing]
+    missing = [*artifact_missing, *presentation_missing, *decision_missing(item, artifact, handoff_exists)]
     if generation_delayed and isinstance(artifact, dict) and artifact.get("recorded_by") == GENERATED_DRAFT_AUTHOR:
         missing.append("最新の入力に対する生成・検査")
     generation_delay_reported = (
@@ -715,6 +807,7 @@ def evaluate_document(
     run_started: datetime | None = None,
     report_text: str | None = None,
     orca: str | None = None,
+    handoff_exists: HandoffExists | None = None,
 ) -> QueueEvaluation:
     backlog_ok = document.get("backlog_ok") is not False
     boundary = effective_run_started(document, run_started, orca=orca)
@@ -725,7 +818,8 @@ def evaluate_document(
     items = queue_items_from_document(document)
     return QueueEvaluation(
         tuple(
-            evaluate_item(item, decisions=decisions, run_started=boundary, key_blocks=key_blocks)
+            evaluate_item(item, decisions=decisions, run_started=boundary, key_blocks=key_blocks,
+                          handoff_exists=handoff_exists)
             for item in items
         ),
         backlog_ok=backlog_ok,
@@ -743,7 +837,7 @@ def _carry_previous(
         return
     if isinstance(previous_item.get("first_seen_at"), str) and previous_item["first_seen_at"]:
         current["first_seen_at"] = previous_item["first_seen_at"]
-    for field in ("generation", "last_validated"):
+    for field in ("generation", "last_validated", "miura_answer", "handoff"):
         if isinstance(previous_item.get(field), dict):
             current[field] = dict(previous_item[field])
     artifact = previous_item.get("artifact")
@@ -936,6 +1030,7 @@ def record_artifact(
     now: datetime | None = None,
     presentation: dict[str, Any] | None = None,
     orca: str | None = None,
+    handoff: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     target_path = _resolve_existing_queue_path(path)
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
@@ -969,6 +1064,7 @@ def record_artifact(
         target = next((item for item in queue if item.get("key") == key), None)
         if target is None:
             raise KeyError(f"{key} は顧客依頼キューにありません")
+        _require_decision_fields(target, artifact, handoff, stamp)
         stored_artifact = {
             **artifact,
             "digest": new_digest,
@@ -1003,6 +1099,46 @@ def record_artifact(
         return document
 
 
+def _require_decision_fields(
+    target: dict[str, Any], artifact: object, handoff: Mapping[str, str] | None, stamp: str,
+) -> None:
+    if handoff is not None:
+        target["handoff"] = {**handoff, "recorded_at": stamp}
+    missing = decision_missing(target, artifact, None)
+    if missing:
+        raise ValueError(f"{target['key']}: 不足: " + "・".join(missing))
+
+
+def record_answer(
+    path: Path,
+    key: str,
+    answer: Mapping[str, str],
+    *,
+    decisions: Mapping[str, lead_decisions.Decision] | None = None,
+    now: datetime | None = None,
+    orca: str | None = None,
+) -> dict[str, Any]:
+    target_path = _resolve_existing_queue_path(path)
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    if not is_substantive_text(answer.get("text")):
+        raise ValueError("三浦さんの回答の原文を指定してください")
+    answered_at = answer.get("answered_at") or stamp
+    if scan_sessions.parse_time(answered_at) is None:
+        raise ValueError(f"不正な時刻です: {answered_at}")
+    with retro.locked(target_path.with_suffix(".lock")):
+        document = _read_queue_document(target_path)
+        queue = _materialize_queue(document, stamp)
+        target = next((item for item in queue if item.get("key") == key), None)
+        if target is None:
+            raise KeyError(f"{key} は顧客依頼キューにありません")
+        target["miura_answer"] = {"text": answer["text"].strip(), "answered_at": answered_at,
+                                  "executor": (answer.get("executor") or "").strip(), "recorded_at": stamp}
+        target["updated_at"] = stamp
+        _refresh_document(document, decisions, orca=orca)
+        retro.atomic_text(target_path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+        return document
+
+
 def record_presentation(
     path: Path,
     keys: list[str],
@@ -1011,6 +1147,7 @@ def record_presentation(
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     now: datetime | None = None,
     orca: str | None = None,
+    handoff: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     if not keys:
         raise ValueError("対象の課題キーを 1 件以上指定してください")
@@ -1039,6 +1176,7 @@ def record_presentation(
             _, missing_artifact = validate_artifact(artifact)
             if missing_artifact:
                 raise ValueError(f"{key}: 先に成果物を記録してから提示記録を保存してください（不足: {'・'.join(missing_artifact)}）")
+            _require_decision_fields(target, artifact, handoff, stamp)
             digest = artifact_digest(artifact)
             request_at, _ = item_request_time(target)
             stored = {**candidate, "run_dir": run_dir, "artifact_digest": digest}
@@ -1125,6 +1263,12 @@ def render_report_section(
         for label, field in REPORT_ROW_FIELDS:
             if summary.get(field) != "-":
                 lines += _report_field_lines(label, summary.get(field))
+        if answer := miura_answer_of(item):
+            lines += _report_field_lines("三浦さんの回答（決定済み・実行待ち）", answer["text"])
+            lines += _report_field_lines("回答の時刻", answer.get("answered_at"))
+            lines += _report_field_lines("実行する担当", answer.get("executor"))
+        if handoff := handoff_of(item):
+            lines += _report_field_lines(REPORT_HANDOFF_LABELS[handoff[0]], handoff[1])
         raw_artifact = item.get("artifact")
         artifact: dict[str, Any] = raw_artifact if isinstance(raw_artifact, dict) else {}
         for label, field in REPORT_ARTIFACT_FIELDS.get(str(artifact.get("kind")), ()):
@@ -1162,6 +1306,20 @@ def _read_text_arg(inline: str | None, file_path: Path | None, label: str) -> st
     return inline or ""
 
 
+def _add_handoff_arguments(command: argparse.ArgumentParser) -> None:
+    handoff = command.add_mutually_exclusive_group()
+    handoff.add_argument("--lead-ask", help="id of the ask to the lead that hands this item over")
+    handoff.add_argument("--lane", help="name of the lane started for this item (repo/worktree or worktree)")
+
+
+def _handoff_argument(args: argparse.Namespace) -> dict[str, str] | None:
+    if args.lead_ask:
+        return {"lead_ask": args.lead_ask.strip()}
+    if args.lane:
+        return {"worktree": args.lane.strip()}
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1197,6 +1355,7 @@ def main(argv: list[str] | None = None) -> int:
     rec_p.add_argument("--present-channel", choices=sorted(PRESENTATION_CHANNELS))
     rec_p.add_argument("--present-ref", default="")
     rec_p.add_argument("--present-summary", default="")
+    _add_handoff_arguments(rec_p)
 
     pres_p = sub.add_parser("present", help="record presentation to Miura for one or more queue items")
     pres_p.add_argument("--file", type=Path, default=default_queue_file())
@@ -1206,6 +1365,17 @@ def main(argv: list[str] | None = None) -> int:
     pres_p.add_argument("--channel", required=True, choices=sorted(PRESENTATION_CHANNELS))
     pres_p.add_argument("--ref", default="")
     pres_p.add_argument("--summary", default="")
+    _add_handoff_arguments(pres_p)
+
+    answer_p = sub.add_parser("answer", help="save Miura's answer to one queue item until the customer's next request")
+    answer_p.add_argument("--file", type=Path, default=default_queue_file())
+    answer_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
+    answer_p.add_argument("--orca", default=default_orca)
+    answer_p.add_argument("--key", required=True)
+    answer_p.add_argument("--text", help="the answer as Miura wrote it")
+    answer_p.add_argument("--text-file", type=Path)
+    answer_p.add_argument("--answered-at", help="ISO 8601 time of the answer (default: now)")
+    answer_p.add_argument("--executor", default="", help="the lane or person who carries the answer out")
 
     render_p = sub.add_parser(
         "render", help="print the 顧客への未返信 section of the final report with the saved strings of every item",
@@ -1231,6 +1401,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_started=run_started,
                 report_text=report_text,
                 orca=args.orca,
+                handoff_exists=live_handoff_lookup(args.orca),
             )
             if args.json:
                 print(json.dumps(evaluation.to_dict(), ensure_ascii=False, indent=2))
@@ -1253,8 +1424,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 for item in enriched:
                     missing = "・".join(item["missing"]) if item["missing"] else "-"
+                    decided = " | 決定済み・実行待ち" if miura_answer_of(item) else ""
                     print(f"{item['key']} | {item['status']} | {item.get('request', '-')} | "
-                          f"{item.get('owner', '-')} | 不足: {missing}")
+                          f"{item.get('owner', '-')} | 不足: {missing}{decided}")
             return 0
 
         if args.command == "record":
@@ -1285,6 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             updated = record_artifact(
                 queue_path, args.key, artifact, decisions=decisions, presentation=presentation, orca=args.orca,
+                handoff=_handoff_argument(args),
             )
             evaluation = evaluate_document(updated, decisions=decisions, orca=args.orca)
             print(format_pending_message(evaluation, queue_path))
@@ -1296,7 +1469,16 @@ def main(argv: list[str] | None = None) -> int:
                 "ref": args.ref.strip(),
                 "summary": args.summary.strip(),
             }
-            updated = record_presentation(queue_path, args.key, presentation, decisions=decisions, orca=args.orca)
+            updated = record_presentation(queue_path, args.key, presentation, decisions=decisions, orca=args.orca,
+                                          handoff=_handoff_argument(args))
+            evaluation = evaluate_document(updated, decisions=decisions, orca=args.orca)
+            print(format_pending_message(evaluation, queue_path))
+            return 0
+
+        if args.command == "answer":
+            answer = {"text": _read_text_arg(args.text, args.text_file, "--text"),
+                      "answered_at": args.answered_at or "", "executor": args.executor}
+            updated = record_answer(queue_path, args.key, answer, decisions=decisions, orca=args.orca)
             evaluation = evaluate_document(updated, decisions=decisions, orca=args.orca)
             print(format_pending_message(evaluation, queue_path))
             return 0

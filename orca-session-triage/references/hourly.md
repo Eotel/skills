@@ -436,7 +436,7 @@ the `gaps` rows.
 Write the final report's `顧客への未返信` section from the output of `customer_reply_queue.py render` (see 毎時の確認). The `最終報告の『顧客への未返信』に書く課題キー` list in the same summary names the keys that section covers.
 The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
 `返信` and `担当確認` rows, tracker deadlines of today or earlier in Japan (`期限`), and unstarted (`未対応`) Backlog gaps assigned to me (`mine: 1`, `need: 対応`) with no workspace (`書いた workspace なし`) unless marked `ignored` by a `tracker:<KEY>` `放置` decision.
-For `返信` rows whose `request_id` matches the previous run, `queue` carries over `first_seen_at`, valid `artifact`, and `previous_presentations` while requiring a fresh presentation record for the current run; a newer customer comment resets the item to `pending`.
+For `返信` rows whose `request_id` matches the previous run, `queue` carries over `first_seen_at`, valid `artifact`, `miura_answer`, `handoff`, and `previous_presentations` while requiring a fresh presentation record for the current run; a newer customer comment resets the item to `pending`.
 Before running reads, `hourly_read.py` checks `later_runs` and exits with code 3 when a later non-`skipped_precheck` scheduled run already started (pass `--force` to override).
 
 The 15-minute stall check also reports new external Backlog comments on issues
@@ -817,8 +817,11 @@ once and allow notifications; a request from a terminal tab is refused.
 - 確認待ちの記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --waiting-reason <理由> --next-owner <次の担当> --interim-report-file <FILE>`（または `--interim-report`）
 - 提示記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py present --file <PATH> --key <KEY> --channel ask_user_question|report|board_ask|backlog_prepare_report [--ref <ID>]`（`record` に `--present-channel` を添えて同時に記録することもできる。成果物を後から差し替えた場合は再提示が必須で、`--channel report` は最終報告本文に回答案または確認待ち 3 項目の記載があることを照合する）
   - 三浦さんの判断待ちではボードに ask を登録し、`--channel board_ask --ref <ask ID>` で保存する。AskUserQuestion で提示した場合は `--channel ask_user_question` を指定する。担当名に `三浦` または `miura`（大文字小文字を区別しない）が含まれる場合にこの条件を適用する。
+- 三浦さんの回答の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py answer --file <PATH> --key <KEY> --text <回答の原文> [--answered-at <ISO 8601>] [--executor <実行する担当>]`（または `--text-file`）
+  - 三浦さんが定時のタブで回答したら、その回のうちに記録する。回答は顧客の新しい依頼を受信するまで次の回へ引き継がれ、`render` は「三浦さんの回答（決定済み・実行待ち）」と表示する。回答済みの依頼は「次の担当: 三浦さん」の確認待ちでは保存できない。次の担当に実行する担当を指定する。
+  - 次の担当が指揮（`指揮` または `triage-lead`）の確認待ちと、`--executor` の無い回答済みの依頼では、`record` か `present` に `--lead-ask <指揮あての ask の ID>` または `--lane <起動した担当の作業場名>` を指定する。指定が無い保存は拒否される。info での伝達は記録にならない。
 - 最終報告の欄の出力: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py render --file <PATH>`（全課題キーと保存文を、Stop hook が照合する形式の Markdown で出力する）
-- 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH> [--report-file <REPORT.md>]`（未処理や `backlog-watch` 取得失敗が残れば終了コード 1。`--channel report` の提示は `--report-file` または Stop hook で課題キーごとの記載範囲に成果物があることを照合するまで未確認になる）
+- 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH> [--report-file <REPORT.md>]`（未処理や `backlog-watch` 取得失敗が残れば終了コード 1。`--lead-ask` の ask が受信箱に無いか取り下げ済みの場合と、`--lane` の作業場が Orca に無い場合も未処理になる。`--channel report` の提示は `--report-file` または Stop hook で課題キーごとの記載範囲に成果物があることを照合するまで未確認になる）
 実際の返信コメントか、その依頼に対する運用担当者の明示的な除外
 （「こちらで返信する」「返信不要」など）を確認するまで、同じ判断依頼 ID を
 毎回掲載する。既読、担当設定、下書き、指揮への引き継ぎ、将来の期限、

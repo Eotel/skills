@@ -40,6 +40,36 @@ def fake_orca(root: Path, pane: str, started: datetime) -> str:
     return str(script)
 
 
+def fake_worktree_orca(root: Path, worktrees: list[dict[str, str]]) -> str:
+    script = root / "fake-worktree-orca"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"worktrees = {worktrees!r}\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['worktree', 'ps']:\n"
+        "    print(json.dumps({'result': {'worktrees': worktrees, 'totalCount': len(worktrees), 'truncated': False}}))\n"
+        "elif args[:2] == ['environment', 'list']:\n"
+        "    print(json.dumps({'result': {'environments': []}}))\n"
+        "else:\n"
+        "    print(json.dumps({'result': {'automations': [], 'runs': []}}))\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+def reply_row(key: str, request_id: str) -> dict[str, str]:
+    return {"key": key, "kind": "返信", "request": "2026/12/21 16:24（16時間）", "request_id": request_id,
+            "request_at": "2026-12-21T16:24:00+09:00", "owner": "担当なし", "answer": "-"}
+
+
+def run_cli(*args: str) -> tuple[int, str]:
+    with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+        code = customer_reply_queue.main(list(args))
+    return code, out.getvalue() + err.getvalue()
+
+
 def sample_0937_candidates(pane: str) -> dict[str, object]:
     rows = [
         {"key": "DEMO-1", "kind": "返信", "request": "2026/12/08 15:46（329時間16分）",
@@ -203,11 +233,11 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                         decisions=decisions,
                         now=recorded_at,
                     )
-                for key, owner in (
-                    ("DEMO-2", "指揮"),
-                    ("DEMO-7", "指揮（仕様調査担当の割り当て）"),
-                    ("DEMO-9", "repo/lane-9"),
-                    ("DEMO-6", "repo/lane-6"),
+                for key, owner, handoff in (
+                    ("DEMO-2", "指揮", {"lead_ask": "ask-22222222"}),
+                    ("DEMO-7", "指揮（仕様調査担当の割り当て）", {"worktree": "repo/lane-7"}),
+                    ("DEMO-9", "repo/lane-9", None),
+                    ("DEMO-6", "repo/lane-6", None),
                 ):
                     customer_reply_queue.record_artifact(
                         queue_path,
@@ -220,6 +250,7 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                         },
                         decisions=decisions,
                         now=recorded_at,
+                        handoff=handoff,
                     )
 
                 without_presentation = stop_check.customer_reply_reason(hook, orca, root / "s-0937")
@@ -658,6 +689,88 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                 "backlog_ok": True, "total": 2, "pending": 0, "processed": 2, "excluded": 0,
             })
 
+
+    def test_a_saved_answer_carries_to_the_next_run_as_decided_until_a_new_request(self) -> None:
+        first = datetime(2026, 12, 22, 0, 2, 0, tzinfo=timezone.utc)
+        second = datetime(2026, 12, 22, 2, 2, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            decisions_log = root / "lead-decisions.jsonl"
+            decisions_log.write_text("", encoding="utf-8")
+            shared = ("--decisions", str(decisions_log), "--key", "DEMO-1")
+            waiting_on_miura = ("--waiting-reason", "返信の可否の判断待ち", "--next-owner", "三浦さん",
+                                "--interim-report", "確認を進めております。")
+            first_path = root / "run-1" / "customer-reply-candidates.json"
+            first_path.parent.mkdir()
+            first_path.write_text(json.dumps(customer_reply_queue.build_document(
+                pane="p1", rows=[reply_row("DEMO-1", "comment-1")], now=first, run_dir="20261222T000200Z-a",
+                run_started=first), ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(run_cli("record", "--file", str(first_path), *shared, *waiting_on_miura,
+                                     "--present-channel", "board_ask", "--present-ref", "ask-11111111")[0], 0)
+
+            code, _ = run_cli("answer", "--file", str(first_path), *shared, "--text", "この内容で返信してください。",
+                              "--answered-at", "2026-12-22T09:46:00+09:00", "--executor", "repo/lane-1")
+            self.assertEqual(code, 0)
+
+            second_path = root / "run-2" / "customer-reply-candidates.json"
+            second_path.parent.mkdir()
+            second_path.write_text(json.dumps(customer_reply_queue.build_document(
+                pane="p1", rows=[reply_row("DEMO-1", "comment-1")], now=second, run_dir="20261222T020200Z-b",
+                run_started=second, previous=json.loads(first_path.read_text(encoding="utf-8"))),
+                ensure_ascii=False), encoding="utf-8")
+            code, rendered = run_cli("render", "--file", str(second_path), "--decisions", str(decisions_log))
+            self.assertEqual(code, 0)
+            self.assertIn("  - 三浦さんの回答（決定済み・実行待ち）: この内容で返信してください。", rendered)
+            self.assertIn("  - 実行する担当: repo/lane-1", rendered)
+
+            code, refusal = run_cli("record", "--file", str(second_path), *shared, *waiting_on_miura)
+            self.assertEqual(code, 1)
+            self.assertIn("決定済み・実行待ち", refusal)
+
+            self.assertEqual(run_cli("answer", "--file", str(second_path), *shared, "--text", "返信してください。")[0], 0)
+            code, unassigned = run_cli("check", "--file", str(second_path), "--decisions", str(decisions_log))
+            self.assertEqual(code, 1)
+            self.assertIn("--lead-ask", unassigned)
+
+            renewed = customer_reply_queue.build_document(
+                pane="p1", rows=[reply_row("DEMO-1", "comment-2")], now=second, run_dir="20261222T020200Z-c",
+                run_started=second, previous=json.loads(second_path.read_text(encoding="utf-8")))
+            self.assertIsNone(renewed["queue"][0].get("miura_answer"))
+
+    def test_a_wait_on_the_lead_needs_an_ask_in_the_inbox_or_an_existing_lane(self) -> None:
+        now = datetime(2026, 12, 22, 0, 2, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            decisions_log = root / "lead-decisions.jsonl"
+            decisions_log.write_text("", encoding="utf-8")
+            inbox = root / "triage-inbox.jsonl"
+            inbox.write_text(json.dumps({"id": "aaaaaaaa-1111", "kind": "ask", "text": "確認の担当を立ててください"},
+                                        ensure_ascii=False) + "\n", encoding="utf-8")
+            orca = fake_worktree_orca(root, [{"repo": "repo", "path": "/w/repo/lane-9"}])
+            queue_path = root / "customer-reply-candidates.json"
+            queue_path.write_text(json.dumps(customer_reply_queue.build_document(
+                pane="p1", rows=[reply_row("DEMO-1", "comment-1")], now=now, run_dir="20261222T000200Z-lead",
+                run_started=now), ensure_ascii=False), encoding="utf-8")
+            record = ("record", "--file", str(queue_path), "--decisions", str(decisions_log), "--orca", orca,
+                      "--key", "DEMO-1", "--waiting-reason", "事実の確認が未着手",
+                      "--next-owner", "指揮（確認の担当を立てる）", "--interim-report", "確認を進めております。",
+                      "--present-channel", "ask_user_question")
+            check = ("check", "--file", str(queue_path), "--decisions", str(decisions_log), "--orca", orca)
+
+            with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox)}):
+                code, refusal = run_cli(*record)
+                self.assertEqual(code, 1)
+                self.assertIn("--lead-ask", refusal)
+                self.assertIn("--lane", refusal)
+
+                outcomes = {}
+                for handoff in (("--lead-ask", "aaaaaaaa"), ("--lead-ask", "bbbbbbbb"),
+                                ("--lane", "repo/lane-9"), ("--lane", "repo/lane-0")):
+                    self.assertEqual(run_cli(*record, *handoff)[0], 0)
+                    outcomes[handoff] = run_cli(*check)[0]
+
+            self.assertEqual(outcomes, {("--lead-ask", "aaaaaaaa"): 0, ("--lead-ask", "bbbbbbbb"): 1,
+                                        ("--lane", "repo/lane-9"): 0, ("--lane", "repo/lane-0"): 1})
 
     def test_recovered_orca_run_started_matches_between_cli_and_stop_hook(self) -> None:
         orca_started = datetime(2026, 12, 22, 0, 0, 0, tzinfo=timezone.utc)   # 09:00 JST
