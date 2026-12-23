@@ -528,6 +528,15 @@ def handoff_of(item: Mapping[str, Any]) -> tuple[str, str] | None:
                  if is_substantive_text(handoff.get(kind))), None)
 
 
+def owned_after_answer(item: Mapping[str, Any], artifact: dict[str, Any]) -> dict[str, Any]:
+    answer = miura_answer_of(item)
+    if answer is None or artifact.get("kind") != "waiting":
+        return artifact
+    if is_valid_next_owner(answer.get("executor")):
+        return {**artifact, "next_owner": answer["executor"]}
+    return {**artifact, "next_owner": UNASSIGNED_EXECUTOR} if _waits_on_miura(artifact) else artifact
+
+
 def needs_handoff(item: Mapping[str, Any], artifact: object) -> bool:
     answer = miura_answer_of(item)
     return _waits_on(artifact, LEAD_OWNER) or (answer is not None and not is_valid_next_owner(answer.get("executor")))
@@ -1155,8 +1164,8 @@ def record_answer(
         target["miura_answer"] = {"text": answer["text"].strip(), "answered_at": answered_at,
                                   "executor": executor, "recorded_at": stamp}
         artifact = target.get("artifact")
-        if isinstance(artifact, dict) and _waits_on_miura(artifact):
-            target["artifact"] = {**artifact, "next_owner": executor or UNASSIGNED_EXECUTOR, "recorded_at": stamp}
+        if isinstance(artifact, dict) and (settled := owned_after_answer(target, artifact)) != artifact:
+            target["artifact"] = {**settled, "recorded_at": stamp}
             target["presentation"] = None
         target["updated_at"] = stamp
         _refresh_document(document, decisions, orca=orca)
