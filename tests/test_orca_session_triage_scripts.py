@@ -2106,7 +2106,8 @@ class ClassifyTests(unittest.TestCase):
 
     def test_antigravity_limit_only_stops_the_latest_turn(self) -> None:
         for error in ("Quota limit reached  (Gemini Teams Premium)", "✗ You have exhausted your quota on this model.",
-                      "Your organization's prepaid balance is insufficient."):
+                      "Your organization's prepaid balance is insufficient.",
+                      "⚠ Your organization is out of prepaid AI credits. Contact your administrator to add more credits."):
             for resumed in (False, True):
                 with self.subTest(error=error, resumed=resumed):
                     lines = ["● Ran tests", error, "> Upgrade", "  Switch model", "  Not now"]

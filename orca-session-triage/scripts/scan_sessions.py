@@ -789,7 +789,8 @@ API_ENDED = re.compile(r"(?:API Error:|You['’]ve hit your [\w ]+ limit|Login e
                        r"Failed to authenticate|Prompt is too long|"
                        r"(?:■\s*)?(?:stream disconnected before completion|Codex ran out of room in the model's context))")
 AGY_LIMIT = re.compile(r"^(?:[⎿■⏺•●○✗⚠]\s*)*(?:Quota limit reached|You have exhausted your (?:quota|capacity) "
-                       r"on this model|Your organization's prepaid balance is insufficient)\b", re.IGNORECASE)
+                       r"on this model|Your organization's prepaid balance is insufficient"
+                       r"|Your organization is out of prepaid AI credits)\b", re.IGNORECASE)
 USAGE_LIMIT = re.compile(r"hit your [\w ]+ limit|usage limit", re.IGNORECASE)
 LOGIN_EXPIRED = re.compile(r"Login expired|Please run /login|not logged in|Failed to authenticate", re.IGNORECASE)
 # Without Claude Code's tag (Codex, Orca's copy), the text names an error a retry repeats: a safeguard flag, or a
