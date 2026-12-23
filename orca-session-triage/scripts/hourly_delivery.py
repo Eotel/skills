@@ -77,7 +77,7 @@ def state(item: dict[str, Any]) -> str:
 
 
 def apply_events(items: dict[str, dict[str, Any]], records: Iterable[dict[str, Any]],
-                 sender: str, *, board: bool) -> None:
+                 sender: inbox_read.Sender, *, board: bool) -> None:
     for record in records:
         if not record.get("id") or not isinstance(text := record.get("text"), str):
             continue
@@ -88,7 +88,8 @@ def apply_events(items: dict[str, dict[str, Any]], records: Iterable[dict[str, A
                 continue
             status = DELIVERED if "turn_started" in stages else QUEUED
         else:
-            if record.get("kind") not in ("ask", "info") or record.get("worktree") != sender:
+            if (record.get("kind") not in ("ask", "info") or not sender.sent(record)
+                    or record.get("host") != sender.host):
                 continue
             status = DELIVERED
         for ref in MARKER.findall(text):
@@ -104,8 +105,9 @@ def refresh(snapshot: dict[str, Any], logs: Logs) -> dict[str, Any]:
     items = {item["ref"]: dict(item) for item in snapshot["items"]}
     inbox, inbox_offset = tail(logs.inbox, snapshot["inbox_offset"])
     board, board_offset = tail(logs.board, snapshot["board_offset"])
-    apply_events(items, board, snapshot["sender"], board=True)
-    apply_events(items, inbox, snapshot["sender"], board=False)
+    sender = inbox_read.Sender(snapshot["sender"], snapshot["sender_host"])
+    apply_events(items, board, sender, board=True)
+    apply_events(items, inbox, sender, board=False)
     asks = [item for item in items.values() if item["kind"] == "ask" and state(item) != DELIVERED]
     if asks:
         answers = inbox_read.delivered_records(logs.answers)
@@ -138,9 +140,10 @@ def handles_by_workspace(scan: AnyJson) -> dict[str, list[str]]:
         if not row.get("path"):
             continue
         path = Path(row["path"])
+        repo = Path(row.get("repo") or path.parent.name).name
         handles = [terminal["handle"] for terminal in row.get("terminals", [])
                    if terminal.get("handle") and not terminal.get("disconnected")]
-        for workspace in {str(path), path.name}:
+        for workspace in {str(path), path.name, f"{repo}/{path.name}"}:
             candidates.setdefault(workspace, []).append(handles)
     return {workspace: found[0] for workspace, found in candidates.items() if len(found) == 1}
 
@@ -184,7 +187,8 @@ def prepare(directory: Path, *, previous: Path | None, sender: str, logs: Logs |
                                 "text": str(row.get("text") or "").strip(), "fix": str(row.get("fix") or "").strip()}
     for item in tracker.values():
         item.setdefault("handles", handles.get(item.get("workspace"), []))
-    snapshot = {**history, "items": [*asks, *tracker.values()], "sender": sender, "pane": os.environ.get("ORCA_PANE_KEY"),
+    snapshot = {**history, "items": [*asks, *tracker.values()], "sender": sender,
+                "sender_host": inbox_read.Sender.of(Path(sender)).host, "pane": os.environ.get("ORCA_PANE_KEY"),
                 "reads_ok": {"ask": isinstance(rows, list), "tracker": isinstance(gaps, dict)}}
     json_output.emit(snapshot, directory / FILENAME)
     return refresh(snapshot, logs)
@@ -231,7 +235,9 @@ def report_reason(reads: Path, session: Path, report: str, *, logs: Logs | None 
     if isinstance(previous, dict) and previous.get("run") == directory.name:
         return None
     snapshot = load(directory / FILENAME)
-    if not isinstance(snapshot, dict) or snapshot.get("pane") != pane or not snapshot["items"]:
+    if not isinstance(snapshot, dict) or snapshot.get("pane") != pane:
+        return None
+    if not snapshot["items"] and all(snapshot["reads_ok"].values()):
         return None
     verified = refresh(snapshot, logs or Logs.current())
     lines = summary_lines(verified)
