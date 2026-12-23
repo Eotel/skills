@@ -19,7 +19,7 @@ import hourly_state
 import stop_check
 
 
-def fake_orca(root: Path, pane: str, started: datetime) -> str:
+def fake_orca(root: Path, pane: str, started: datetime, worktrees: tuple[dict[str, str], ...] = ()) -> str:
     script = root / "fake-orca"
     automations = [{"id": "a1", "prompt": "/orca-session-triage hourly", "workspaceId": "repo1::/w/triage"}]
     runs = {"a1": [{"status": "dispatched", "trigger": "scheduled", "terminalPaneKey": pane,
@@ -29,9 +29,14 @@ def fake_orca(root: Path, pane: str, started: datetime) -> str:
         "import json, sys\n"
         f"automations = {automations!r}\n"
         f"runs = {runs!r}\n"
+        f"worktrees = {list(worktrees)!r}\n"
         "args = sys.argv[1:]\n"
         "if args[:2] == ['automations', 'list']:\n"
         "    print(json.dumps({'result': {'automations': automations}}))\n"
+        "elif args[:2] == ['worktree', 'ps']:\n"
+        "    print(json.dumps({'result': {'worktrees': worktrees, 'totalCount': len(worktrees), 'truncated': False}}))\n"
+        "elif args[:2] == ['environment', 'list']:\n"
+        "    print(json.dumps({'result': {'environments': []}}))\n"
         "else:\n"
         "    print(json.dumps({'result': {'runs': runs.get(args[args.index('--id') + 1], [])}}))\n",
         encoding="utf-8",
@@ -202,7 +207,10 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
         pane = "hourly-0937-pane"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            orca = fake_orca(root, pane, started)
+            orca = fake_orca(root, pane, started, ({"repo": "repo", "path": "/w/repo/lane-7"},))
+            inbox = root / "triage-inbox.jsonl"
+            inbox.write_text(json.dumps({"id": "ask-22222222", "kind": "ask", "text": "確認の担当を立ててください"},
+                                        ensure_ascii=False) + "\n", encoding="utf-8")
             reads = root / "reads"
             folder = reads / "20261222T000244Z-hourly"
             folder.mkdir(parents=True)
@@ -213,7 +221,8 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             decisions = customer_reply_queue.load_decisions(decisions_log)
             hook = {"session_id": "s-0937", "cwd": "/w/triage", "last_assistant_message": REPORT_0937_LIST_ONLY}
 
-            with (patch.dict(os.environ, {"ORCA_PANE_KEY": pane, "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
+            with (patch.dict(os.environ, {"ORCA_PANE_KEY": pane, "ORCA_WORKTREE_ID": "repo1::/w/triage",
+                                          "TRIAGE_INBOX": str(inbox)}),
                   patch.object(hourly_state, "DEFAULT_READS", reads),
                   patch.object(stop_check.lead_decisions, "DEFAULT_LOG", decisions_log)):
                 reason = stop_check.customer_reply_reason(hook, orca, root / "s-0937")
@@ -771,6 +780,49 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
 
             self.assertEqual(outcomes, {("--lead-ask", "aaaaaaaa"): 0, ("--lead-ask", "bbbbbbbb"): 1,
                                         ("--lane", "repo/lane-9"): 0, ("--lane", "repo/lane-0"): 1})
+
+    def test_the_stop_hook_rechecks_a_new_answer_and_a_hand_off_to_a_missing_lane(self) -> None:
+        started = datetime(2026, 12, 22, 0, 2, 0, tzinfo=timezone.utc)
+        recorded_at = datetime(2026, 12, 22, 0, 10, 0, tzinfo=timezone.utc)
+        pane = "hourly-handoff-pane"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            orca = fake_orca(root, pane, started, ({"repo": "repo", "path": "/w/repo/lane-9"},))
+            reads = root / "reads"
+            folder = reads / "20261222T000244Z-hand"
+            folder.mkdir(parents=True)
+            queue_path = folder / "customer-reply-candidates.json"
+            queue_path.write_text(json.dumps(customer_reply_queue.build_document(
+                pane=pane, rows=[reply_row("DEMO-1", "comment-1")], now=started, run_dir=folder.name,
+                run_started=started), ensure_ascii=False), encoding="utf-8")
+            decisions_log = root / "lead-decisions.jsonl"
+            decisions_log.write_text("", encoding="utf-8")
+            shown = {"channel": "ask_user_question"}
+            customer_reply_queue.record_artifact(
+                queue_path, "DEMO-1",
+                {"kind": "waiting", "reason": "検証の結果待ちです。", "next_owner": "repo/lane-2",
+                 "interim_report": "確認を進めております。"},
+                presentation=shown, now=recorded_at,
+            )
+            hook = {"session_id": "s-hand", "cwd": "/w/triage", "last_assistant_message": "### 顧客への未返信\n- DEMO-1"}
+
+            with (patch.dict(os.environ, {"ORCA_PANE_KEY": pane, "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
+                  patch.object(hourly_state, "DEFAULT_READS", reads),
+                  patch.object(stop_check.lead_decisions, "DEFAULT_LOG", decisions_log)):
+                self.assertIsNone(stop_check.customer_reply_reason(hook, orca, root / "s-hand"))
+
+                customer_reply_queue.record_answer(queue_path, "DEMO-1", {"text": "この内容で返信してください。"},
+                                                   now=recorded_at)
+                self.assertIn("--lead-ask", stop_check.customer_reply_reason(hook, orca, root / "s-hand") or "")
+
+                customer_reply_queue.record_presentation(queue_path, ["DEMO-1"], shown, now=recorded_at,
+                                                         handoff={"worktree": "repo/lane-0"})
+                self.assertIn("Orca で確認できません",
+                              stop_check.customer_reply_reason(hook, orca, root / "s-hand") or "")
+
+                customer_reply_queue.record_presentation(queue_path, ["DEMO-1"], shown, now=recorded_at,
+                                                         handoff={"worktree": "repo/lane-9"})
+                self.assertIsNone(stop_check.customer_reply_reason(hook, orca, root / "s-hand"))
 
     def test_recovered_orca_run_started_matches_between_cli_and_stop_hook(self) -> None:
         orca_started = datetime(2026, 12, 22, 0, 0, 0, tzinfo=timezone.utc)   # 09:00 JST

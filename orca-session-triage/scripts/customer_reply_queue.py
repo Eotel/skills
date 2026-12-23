@@ -424,6 +424,8 @@ def passed_state_token(read_name: str, document: Mapping[str, Any]) -> str:
             "excluded_decision": excluded.get("decision"),
             "excluded_at": excluded.get("decided_at"),
             "generation_reason": (item.get("generation") or {}).get("reason"),
+            "miura_answer": miura_answer_of(item),
+            "handoff": handoff_of(item),
         })
     raw = json.dumps(
         {"backlog_ok": document.get("backlog_ok") is not False, "items": fingerprint},
