@@ -81,6 +81,8 @@ class AskStateTests(unittest.TestCase):
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(float(result.stdout), 10)
+        saved = [json.loads(line) for line in self.answers.read_text().splitlines()]
+        self.assertEqual([(item["id"], item["note"], item["how"]) for item in saved], [(self.ASK, "公開する", "send")])
 
     def test_questions_and_claim_accept_multiple_ask_ids(self) -> None:
         other = "b8765432-1234-4567-8888-123456789abc"

@@ -33,27 +33,31 @@ def handoff_bindings(pairs: Iterable[tuple[str, str]]) -> dict[str, HandoffBindi
     return bindings
 
 
-@dataclass(frozen=True)
+@dataclass
 class AskIndex:
+    """Ask ids of the inbox last looked up, sorted from its second lookup on; many callers look a fresh list up once."""
+
     entries: list[dict]
     size: int
-    ids: list[str]
+    ids: list[str] | None = None
 
     def named(self, wanted: str) -> list[str]:
+        if self.ids is None:
+            self.ids = sorted({str(item["id"]) for item in self.entries if item.get("kind") == "ask" and item.get("id")})
         start = bisect_left(self.ids, wanted)
         return [ask_id for ask_id in self.ids[start:start + 2] if inbox_read.names(ask_id, wanted)]
 
 
-_index = AskIndex([], 0, [])
+_index = AskIndex([], 0)
 
 
-def ask_index(entries: list[dict]) -> AskIndex:
-    """The sorted ask ids of the inbox last looked up; one record resolves thousands of references against it."""
+def named_asks(entries: list[dict], wanted: str) -> list[str]:
     global _index
-    if _index.entries is not entries or _index.size != len(entries):
-        _index = AskIndex(entries, len(entries), sorted({
-            str(item["id"]) for item in entries if item.get("kind") == "ask" and item.get("id")}))
-    return _index
+    if _index.entries is entries and _index.size == len(entries):
+        return _index.named(wanted)
+    _index = AskIndex(entries, len(entries))
+    return list({str(item["id"]) for item in entries if item.get("kind") == "ask" and item.get("id")
+                 and inbox_read.names(str(item["id"]), wanted)})
 
 
 def reference(value: str, entries: list[dict]) -> tuple[str, frozenset[int]] | None:
@@ -62,7 +66,7 @@ def reference(value: str, entries: list[dict]) -> tuple[str, frozenset[int]] | N
     wanted, _, part = value.partition(":") if match is None else (match[1], ":", match[2] or "")
     if part and not re.fullmatch(r"\d+(?:\+\d+)*", part):
         return None
-    found = ask_index(entries).named(wanted)
+    found = named_asks(entries, wanted)
     if len(found) != 1:
         return None
     return found[0], frozenset(int(number) for number in part.split("+")) if part else frozenset()
