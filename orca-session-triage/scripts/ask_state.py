@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -32,15 +33,41 @@ def handoff_bindings(pairs: Iterable[tuple[str, str]]) -> dict[str, HandoffBindi
     return bindings
 
 
+@dataclass
+class AskIndex:
+    """Ask ids of the inbox last looked up, sorted from its second lookup on; many callers look a fresh list up once."""
+
+    entries: list[dict]
+    size: int
+    ids: list[str] | None = None
+
+    def named(self, wanted: str) -> list[str]:
+        if self.ids is None:
+            self.ids = sorted({str(item["id"]) for item in self.entries if item.get("kind") == "ask" and item.get("id")})
+        start = bisect_left(self.ids, wanted)
+        return [ask_id for ask_id in self.ids[start:start + 2] if inbox_read.names(ask_id, wanted)]
+
+
+_index = AskIndex([], 0)
+
+
+def named_asks(entries: list[dict], wanted: str) -> list[str]:
+    global _index
+    if _index.entries is entries and _index.size == len(entries):
+        return _index.named(wanted)
+    _index = AskIndex(entries, len(entries))
+    return list({str(item["id"]) for item in entries if item.get("kind") == "ask" and item.get("id")
+                 and inbox_read.names(str(item["id"]), wanted)})
+
+
 def reference(value: str, entries: list[dict]) -> tuple[str, frozenset[int]] | None:
     """Resolve a full or abbreviated ask id, optionally wrapped in an hourly decision key."""
     match = ASK_KEY.fullmatch(value)
     wanted, _, part = value.partition(":") if match is None else (match[1], ":", match[2] or "")
     if part and not re.fullmatch(r"\d+(?:\+\d+)*", part):
         return None
-    found = [str(item["id"]) for item in entries if item.get("kind") == "ask" and item.get("id")
-             and inbox_read.names(str(item["id"]), wanted)]
-    if len(set(found)) != 1:
+    found = named_asks(entries, wanted)
+    if len(found) != 1:
         return None
     return found[0], frozenset(int(number) for number in part.split("+")) if part else frozenset()
 

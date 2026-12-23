@@ -66,6 +66,24 @@ class AskStateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)[0]
 
+    def test_recording_an_answer_stays_quick_with_a_large_inbox_and_question_history(self) -> None:
+        asks = [{"id": f"{number:08x}-1234-4567-8888-123456789abc", "ts": "2026-11-14T09:00:00Z", "kind": "ask",
+                 "worktree": "worker", "text": "公開しますか？"} for number in range(30_000)]
+        with self.inbox.open("a") as stream:
+            stream.writelines(json.dumps(item, ensure_ascii=False) + "\n" for item in asks)
+        self.state.write_text(json.dumps({"version": 1, "left": {}, "handoffs": {}, "questions": {
+            str(number): {"row": "/w/worker", "decision": f"answer:worker::{item['id']}", "covers": [], "answer": "公開する",
+                          "answered_at": self.AT, "asked_at": self.AT, "question": "公開しますか？"}
+            for number, item in enumerate(asks[:3_000])}}))
+        code = (f"import resource, answer_sync; answer_sync.record([{self.ASK!r}], '公開する', 'send'); "
+                "print(resource.getrusage(resource.RUSAGE_SELF).ru_utime)")
+        result = subprocess.run([sys.executable, "-c", code], env={**self.env, "PYTHONPATH": str(SCRIPTS)},
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(float(result.stdout), 10)
+        saved = [json.loads(line) for line in self.answers.read_text().splitlines()]
+        self.assertEqual([(item["id"], item["note"], item["how"]) for item in saved], [(self.ASK, "公開する", "send")])
+
     def test_questions_and_claim_accept_multiple_ask_ids(self) -> None:
         other = "b8765432-1234-4567-8888-123456789abc"
         first = json.loads(self.inbox.read_text())
