@@ -2499,7 +2499,7 @@ class NextStepFactTests(unittest.TestCase):
                                              "spin-dd/taihei-masters-ui#125, spin-dd/taihei-masters-ui#126"])
 
     def test_a_waited_repository_is_read_from_the_organization_its_checkout_belongs_to(self) -> None:
-        origins = {"/w/harness": "Eotel/harness", "/w/skills": "Eotel/skills", "/w/team-skills": "spin-dd/skills"}
+        origins = {"/w/harness": "Eotel/harness", "/w/harness-2": "Eotel/Harness", "/w/skills": "Eotel/skills", "/w/team-skills": "spin-dd/skills"}
         rows = [{"path": "/w/cvm", "repo": "taihei-cvm-server", "class": "stalled", "linked_pr": None, "reasons": []},
                 *({"path": path, "repo": slug.partition("/")[2], "class": "working", "linked_pr": None}
                   for path, slug in origins.items())]
@@ -2514,7 +2514,8 @@ class NextStepFactTests(unittest.TestCase):
             origin_lookup=origins.get,
             verdicts={"/w/cvm": {"waits_on": "harness#209 の配布、skills#371、orca-board#30、cvm-server#4095"}})
 
-        self.assertEqual(asked, {"Eotel/harness": [209], "spin-dd/taihei-cvm-server": [4095]})
+        self.assertEqual({slug.lower(): numbers for slug, numbers in asked.items()},
+                         {"eotel/harness": [209], "spin-dd/taihei-cvm-server": [4095]})
 
     def test_a_codex_screen_reply_takes_the_time_of_the_report_sent_just_before_its_turn_ended(self) -> None:
         # A Codex tab redrew on later days, so its 11:53 turn end was read on 11/14 and 11/15; its lane sent done

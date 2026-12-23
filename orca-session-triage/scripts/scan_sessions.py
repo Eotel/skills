@@ -2788,8 +2788,9 @@ def named_repository(name: str, slug: str, known: Collection[str]) -> str | None
     name, org = name.lower(), slug.partition("/")[0]
     if slug.partition("/")[2].lower() == name:
         return slug
+    known = {repo.lower(): repo for repo in known}.values()
     exact = [repo for repo in known if repo.partition("/")[2].lower() == name]
-    ends = [repo for repo in known if repo.partition("/")[0] == org and repo.lower().endswith("-" + name)]
+    ends = [repo for repo in known if repo.partition("/")[0].lower() == org.lower() and repo.lower().endswith("-" + name)]
     found = exact or ends
     return found[0] if len(found) == 1 else None
 
