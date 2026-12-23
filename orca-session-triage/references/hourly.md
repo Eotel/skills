@@ -295,9 +295,12 @@ and writes `results.json` there; its last line prints that path and shape.
 each with the keys `name`, `command`, `exit_code`, `stdout` and `stderr` (paths
 of the command's output files), `result` (the path of its JSON result, or
 null), `error`, `retry`, `compared_to`, `changes`, `read_at` (Unix seconds),
-`next_offset`, `gh_warning`, `started_at`, `finished_at` (Unix seconds), and
-`elapsed_seconds`. At startup the command reads the effective API login with
-`gh api user --jq .login`. A login other than Eotel or a failed lookup appears at the
+`next_offset`, `gh_warning`, `started_at`, `finished_at` (Unix seconds),
+`elapsed_seconds`, and `outcome`. A topic check that compares every record and
+finds differences exits 1: its line reads
+`topic-check: 食い違い N 件（読み取りは成功）`, its `outcome` is `drift`, and the
+read counts as completed. Any other nonzero exit is a failed read. At startup
+the command reads the effective API login with `gh api user --jq .login`. A login other than Eotel or a failed lookup appears at the
 start of standard output and on the GitHub reads in `results.json`. Standard output lists
 the exit codes, one line per open ask, the stale-asks summary, and the read
 directories used for comparison. Both ask results retain their JSON files.
@@ -430,7 +433,7 @@ the `gaps` rows.
 3. 担当へ直接送る tracker 差分は `scripts/hourly_delivery.py --dir <今回の保存先> --message <REF>` で本文を生成し、既存の `send` で担当の作業場に送る。ボードの実行記録で宛先、本文、`turn_started` が一致した項目を送達済みとする。`input_accepted` のみは受理として表示する。
 4. 最終報告に最新の「ask の送達記録」「tracker の送達記録」の集計を記載する。Stop hook はこの集計を送達記録と照合して結果を保存する。未確認の項目も報告できる。
 
-Use the `最終報告の『顧客への未返信』に書く課題キー` list in the same summary for the final report.
+Write the final report's `顧客への未返信` section from the output of `customer_reply_queue.py render` (see 毎時の確認). The `最終報告の『顧客への未返信』に書く課題キー` list in the same summary names the keys that section covers.
 The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
 `返信` and `担当確認` rows, tracker deadlines of today or earlier in Japan (`期限`), and unstarted (`未対応`) Backlog gaps assigned to me (`mine: 1`, `need: 対応`) with no workspace (`書いた workspace なし`) unless marked `ignored` by a `tracker:<KEY>` `放置` decision.
 For `返信` rows whose `request_id` matches the previous run, `queue` carries over `first_seen_at`, valid `artifact`, and `previous_presentations` while requiring a fresh presentation record for the current run; a newer customer comment resets the item to `pending`.
@@ -807,13 +810,14 @@ once and allow notifications; a request from a terminal tab is refused.
 
 `customer-reply-generation.json` に入力のダイジェスト、検査結果、失敗・繰越の理由を記録する。入力が同じ検査済み成果物は再利用する。Codex の起動は 1 回の定時につき最大 2 件、1 件 45 秒まで。返信案は課題キー、依頼 ID、日時、入力にある添付の事実、敬称と所属、日本語の検査を通過したものだけキューに記録する。資料が依頼に対応するか、その内容を相手に共有してよいかは承認時に確認する。
 
-「顧客への未返信」にはキューの成果物と `human_check` を掲載する。`failed` または `deferred` の課題は、その課題の欄に `reason` を記載する。`retained` は手動の返信案を保持した状態を示す。自動生成した返信案は最新の入力で検査が完了したものを提示する。前回の検査済み案は、同じ入力に戻った場合の再利用に備えて保持する。Stop hook は理由を照合してその回の報告を許可する。生成記録ファイルを保存できない場合は、キューの各項目の `generation` を参照する。投稿は `backlog-post` の既存の個別承認を使う。報告必須の課題は `--require-report` と `--prepare-report` で確認を作成する。
+最終報告の「顧客への未返信」には `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py render --file <PATH>` の出力をそのまま記載する。出力は全課題キーと、キューの成果物（回答案、確認待ちの理由・次の担当・途中報告案）、`human_check`、`failed` または `deferred` の課題の `reason`、除外の決定を含む。Stop hook は課題キーごとの欄に保存文と同じ文字列があるかを照合する。出力の行は要約や言い換えで変更せず、補足は行を残して追記する。`retained` は手動の返信案を保持した状態を示す。自動生成した返信案は最新の入力で検査が完了したものを提示する。前回の検査済み案は、同じ入力に戻った場合の再利用に備えて保持する。Stop hook は理由を照合してその回の報告を許可する。生成記録ファイルを保存できない場合は、キューの各項目の `generation` を参照する。投稿は `backlog-post` の既存の個別承認を使う。報告必須の課題は `--require-report` と `--prepare-report` で確認を作成する。
 
 提示後に `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py` で提示記録を保存する。担当者が確認済みの成果物を記録する手順も同じコマンドを使う。
 - 回答案の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --draft-file <FILE>`（または `--draft`）
 - 確認待ちの記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --waiting-reason <理由> --next-owner <次の担当> --interim-report-file <FILE>`（または `--interim-report`）
 - 提示記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py present --file <PATH> --key <KEY> --channel ask_user_question|report|board_ask|backlog_prepare_report [--ref <ID>]`（`record` に `--present-channel` を添えて同時に記録することもできる。成果物を後から差し替えた場合は再提示が必須で、`--channel report` は最終報告本文に回答案または確認待ち 3 項目の記載があることを照合する）
   - 三浦さんの判断待ちではボードに ask を登録し、`--channel board_ask --ref <ask ID>` で保存する。AskUserQuestion で提示した場合は `--channel ask_user_question` を指定する。担当名に `三浦` または `miura`（大文字小文字を区別しない）が含まれる場合にこの条件を適用する。
+- 最終報告の欄の出力: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py render --file <PATH>`（全課題キーと保存文を、Stop hook が照合する形式の Markdown で出力する）
 - 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH> [--report-file <REPORT.md>]`（未処理や `backlog-watch` 取得失敗が残れば終了コード 1。`--channel report` の提示は `--report-file` または Stop hook で課題キーごとの記載範囲に成果物があることを照合するまで未確認になる）
 実際の返信コメントか、その依頼に対する運用担当者の明示的な除外
 （「こちらで返信する」「返信不要」など）を確認するまで、同じ判断依頼 ID を

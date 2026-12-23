@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 import importlib.util
@@ -101,6 +101,67 @@ class AntigravityLimitTests(unittest.TestCase):
         [signal] = stall.judge(lane, None, records, NOW, FakeProbe(), live=False)
         self.assertEqual(signal.signal, "api_error_turn")
         self.assertIn("利用上限", signal.reason)
+
+
+def antigravity_conversation(home: Path, conversation: str, workspace: str, last_entry_at: str) -> None:
+    root = home / ".gemini/antigravity-cli"
+    logs = root / "brain" / conversation / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript_full.jsonl").write_text(json.dumps(
+        {"step_index": 0, "source": "MODEL", "type": "GENERIC", "status": "RUNNING", "created_at": last_entry_at}) + "\n")
+    with closing(sqlite3.connect(root / "conversation_summaries.db")) as db, db:
+        db.execute("create table if not exists conversation_summaries (conversation_id text, workspace_uris text,"
+                   " parent_conversation_id text, nesting_depth integer, killed numeric)")
+        db.execute("insert into conversation_summaries values (?, ?, '', 0, 0)",
+                   (conversation, json.dumps([f"file://{workspace}"])))
+
+
+class AntigravityActivityTests(unittest.TestCase):
+    def test_a_working_antigravity_lane_gets_no_signal(self) -> None:
+        lanes = [row(name, terminals=[{"handle": f"term_{name}", "agent": "antigravity"}])
+                 for name in ("agy-recorded", "agy-on-screen", "agy-queued", "agy-stopped")]
+        lanes.append(row("agy-unnamed-remote", environment="other-mac",
+                         terminals=[{"handle": "term_agy-unnamed-remote", "agent": None}]))
+        box = "─" * 40
+        working = ["⣷  Running command... 9s", box, ">", box, "esc to cancel   auto · Gemini 4 Neon · high"]
+        queued = ["⣷  Running command... 10s", "▸ 先に入っている待ち列 (alt+m to send immediately)", box, ">", box,
+                  "  Press up to edit queued messages   auto · Gemini 4 Neon · high"]
+        stopped = ["● 適用を終えました。中断するときは esc to cancel と表示されます。", box, ">", box, "? for shortcuts"]
+        screens = {(None, "term_agy-on-screen"): {"source": "screen", "tail": ["● Bash(terraform apply)", *working]},
+                   (None, "term_agy-queued"): {"source": "screen", "tail": queued},
+                   (None, "term_agy-stopped"): {"source": "screen", "tail": stopped},
+                   ("other-mac", "term_agy-unnamed-remote"): {"source": "screen", "tail": working}}
+        records = stall.Records(reports_by_worktree={
+            Path(lane["path"]).name: (report("r1", "info", "2026-11-16T07:00:00+09:00"),) for lane in lanes})
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            antigravity_conversation(home, "conversation-1", "/w/app/agy-recorded", "2026-11-16T01:30:00Z")
+            with patch.object(stall, "HOME", home), patch.multiple(
+                stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+                process_table=lambda: {}, expand_roots=lambda roots: [], worktree_processes=lambda *args: {},
+                read_screens=lambda orca, tabs: {key: screens[key] for tab in tabs
+                                                 if (key := (tab["_environment"], tab["handle"])) in screens},
+            ):
+                signals = {Path(lane["path"]).name: [item.signal for item in stall.judge(
+                    lane, None, records, NOW, FakeProbe(), live=False)] for lane in stall.refreshed(lanes, NOW)}
+
+        self.assertEqual(signals, {"agy-recorded": [], "agy-on-screen": [], "agy-queued": [],
+                                   "agy-stopped": ["idle_after_report"],
+                                   "agy-unnamed-remote": []})
+
+
+class TimedWaitTests(unittest.TestCase):
+    def test_a_wait_on_a_time_of_day_is_left_alone_until_that_time(self) -> None:
+        lane = row("deploy-slot", claude=claude("2026-12-21T22:00:00+09:00"))
+        verdict = {"class": "blocked", "waits_on": "本番配備の承認枠（2026-12-22 18:30〜19:00 JST）"}
+        records = stall.Records(reports_by_worktree={
+            "deploy-slot": (report("r1", "info", "2026-12-21T21:59:00+09:00"),)})
+
+        def signals(now: str) -> list[str]:
+            return [item.signal for item in stall.judge(lane, verdict, records, at(now), FakeProbe(), live=False)]
+
+        self.assertEqual(signals("2026-12-22T07:08:00+09:00"), [])
+        self.assertEqual(signals("2026-12-22T18:31:00+09:00"), ["wait_resolved", "idle_after_report"])
 
 
 class CompletedCodexWorkTests(unittest.TestCase):

@@ -789,7 +789,8 @@ API_ENDED = re.compile(r"(?:API Error:|You['’]ve hit your [\w ]+ limit|Login e
                        r"Failed to authenticate|Prompt is too long|"
                        r"(?:■\s*)?(?:stream disconnected before completion|Codex ran out of room in the model's context))")
 AGY_LIMIT = re.compile(r"^(?:[⎿■⏺•●○✗⚠]\s*)*(?:Quota limit reached|You have exhausted your (?:quota|capacity) "
-                       r"on this model|Your organization's prepaid balance is insufficient)\b", re.IGNORECASE)
+                       r"on this model|Your organization's prepaid balance is insufficient"
+                       r"|Your organization is out of prepaid AI credits)\b", re.IGNORECASE)
 USAGE_LIMIT = re.compile(r"hit your [\w ]+ limit|usage limit", re.IGNORECASE)
 LOGIN_EXPIRED = re.compile(r"Login expired|Please run /login|not logged in|Failed to authenticate", re.IGNORECASE)
 # Without Claude Code's tag (Codex, Orca's copy), the text names an error a retry repeats: a safeguard flag, or a
@@ -1183,6 +1184,15 @@ def unwrapped_screen_lines(screen: dict) -> list[str]:
             unwrapped.append(line)
         unwrapped[-1] += " " * row.get("trailingSpaces", 0)
     return unwrapped
+
+
+AGY_WORKING_FOOTER = re.compile(r"\s*(?:esc to cancel|Press up to edit queued messages)\b")
+AGY_FOOTER_LINES = 3
+
+
+def shows_agy_working_footer(lines: list[str]) -> bool:
+    footer = [line for line in lines if line.strip()][-AGY_FOOTER_LINES:]
+    return any(AGY_WORKING_FOOTER.match(line) for line in footer)
 
 
 def agy_limit_notice(lines: list[str]) -> str | None:

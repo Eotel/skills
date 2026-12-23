@@ -6,9 +6,10 @@ usage: stall_watch.py run [--scan SCAN_JSON] [--dry-run]
        stall_watch.py stopped-at PATH [PATH ...]
 
 run      reads the newest saved scan (~/.cache/orca-session-triage/reads/*/scan.json, or --scan), reads this Mac's
-         transcripts, rollouts, and background processes again, and judges every row. New signals go to the triage
-         inbox as one `ask` from the worktree `stall-watch` (triage-notify run in ~/.cache/orca-briefs/stall-watch
-         without ORCA_WORKTREE_ID or ORCA_TERMINAL_HANDLE), and to the work_check table through
+         transcripts (Claude's and Antigravity's), rollouts, and background processes again, and judges every row.
+         New signals go to the triage inbox as one `ask` from the worktree `stall-watch` (triage-notify run in
+         ~/.cache/orca-briefs/stall-watch without ORCA_WORKTREE_ID or ORCA_TERMINAL_HANDLE), and to the work_check
+         table through
          ~/.local/share/eotel-harness/current/bin/orca_board_commitments.py check when that command exists. Every signal is kept in
          ~/.cache/orca-session-triage/work-checks.json, and one already there (same work, signal, and fingerprint)
          is never sent again. --dry-run prints the ask and writes nothing.
@@ -27,16 +28,18 @@ Signals:
   promise_unscheduled  the lane's last report or final message promises work at a time that has passed (明朝,
                        明日午前, 11/16 の朝, 今夜, 18:00 に), no hold, open handoff, work_due, Orca automation, or
                        one-shot schedule keeps it, and the lane has not moved since that time
-  wait_resolved        the saved verdict waits on an outside state that now holds: a date that has come, another Mac
-                       the scan reaches, a forge `git ls-remote` reaches, or a new external comment on a Backlog
-                       issue the lane wrote to
+  wait_resolved        the saved verdict waits on an outside state that now holds: a date that has come (at the
+                       HH:MM written right after it, the start of a range of times, else at 0:00), another Mac the
+                       scan reaches, a forge `git ls-remote` reaches, or a new external comment on a Backlog issue
+                       the lane wrote to
   api_error_turn       the lane hit an Antigravity quota, another API error excluding other agents' usage limits,
                        or a Codex interruption,
                        fifteen minutes or more ago
   work_report_missing  a local Codex terminal finished a turn with tracked edits or a commit from that turn,
                        and a completion report or an explicitly requested PR is missing without a documented wait
   idle_after_report    the lane's last report is an info or an answered ask, its agent has done nothing for two
-                       hours, and no open question, active hold, live background job, or Orca automation explains it
+                       hours, and no open question, active hold, live background job, Orca automation, or date and
+                       time the saved verdict waits on that is still ahead explains it
   busy_without_progress  the lane's agent has called tools without a break of 30 minutes, at 30 calls an hour or more,
                        for 90 minutes since its last report, successful commit, push, PR or issue write, or user
                        message (Claude's transcript or Codex's rollout, read from the end); a lane with an open ask
@@ -52,8 +55,12 @@ minute, or closed with `inbox_read.py answered
 the signal says to take the work out and replan instead of a third recovery.
 
 When the agent last did anything: Claude's newest transcript entry (the newest copy across Claude accounts), Codex's
-newest assistant message in its rollout, else the board's done time for the agent, else the lane's last report;
-never Orca's lastOutputAt, which a status line redraws every 30 seconds.
+newest assistant message in its rollout, Antigravity's newest transcript entry (the conversations whose workspace_uris
+in ~/.gemini/antigravity-cli/conversation_summaries.db name the worktree), else the board's done time for the agent,
+else the lane's last report; never Orca's lastOutputAt, which a status line redraws every 30 seconds. An Antigravity
+tab of a lane with no such transcript on this Mac counts as working now while the footer of its screen starts with
+"esc to cancel" or "Press up to edit queued messages"; on another Mac, so does a tab with no agent name in a lane
+where no tab has one.
 
 Exit status: 0 the check finished, 1 a record could not be read or the inbox write failed, 2 bad arguments.
 """
@@ -62,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -76,7 +84,7 @@ import subprocess
 import sys
 from time import monotonic
 from typing import Literal, Protocol
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import inbox_read
 from commitment_store import hold_rows, read_document, read_lines
@@ -155,7 +163,8 @@ TOMORROW = re.compile(r"明朝|翌朝|明日\s*の?\s*(朝|午前中|午前|昼|
 TONIGHT = re.compile(r"今夜|今晩")
 DEADLINE = re.compile(r"\s*(?:まで|より前|の?前|以前)")
 CLOCK = re.compile(r"(?<![\d:])(\d{1,2}):(\d{2})(?![\d:])\s*(?:に|から|以降|ごろ|頃)")
-WAIT_DATE = re.compile(r"(?<![\d/])(?:(\d{4})[-/])?(\d{1,2})[/-](\d{1,2})(?![\d/])|(\d{1,2})月(\d{1,2})日")
+WAIT_DATE = re.compile(r"(?:(?<![\d/])(?:(\d{4})[-/])?(\d{1,2})[/-](\d{1,2})(?![\d/])|(\d{1,2})月(\d{1,2})日)"
+                       r"(?:\s*([01]?\d|2[0-3]):([0-5]\d)(?!\d))?")
 FORGE_WORDS = ("forge", "forgejo", "gitea")
 PROGRESS_COMMAND = re.compile(r"\bgit\s+(?:-[Cc]\s+\S+\s+)*(?:commit|push)\b"
                               r"|\bgh\s+(?:pr|issue)\s+(?:create|merge|comment|review|edit|close)\b|triage-notify")
@@ -301,6 +310,10 @@ def activity(row: Mapping, records: Records, live: bool) -> Activity:
             pass
     found += [(at, "transcript") for key in ("final_at", "last_user_at") if (at := parse(claude.get(key)))]
     found += [(at, "rollout") for rollout in row.get("codex") or [] if (at := parse(rollout.get("last_assistant_at")))]
+    found += [(at, "transcript") for conversation in row.get("antigravity") or []
+              if (at := parse(conversation.get("last_entry_at")))]
+    if at := parse(row.get("antigravity_working_at")):
+        found.append((at, "agent_state"))
     if found:
         at, by = max(found)
         return Activity(at, by)
@@ -309,6 +322,64 @@ def activity(row: Mapping, records: Records, live: bool) -> Activity:
     if reports := lane_reports(row, records):
         return Activity(reports[-1].at, "report")
     return Activity(None, "report")
+
+
+def antigravity_conversations(paths: Sequence[str]) -> dict[str, list[dict]]:
+    """Each worktree's Antigravity conversations on this Mac and the newest entry of each one's transcript: the
+    top-level, unkilled conversations whose workspace_uris name the worktree, as the harness's send matches them."""
+    home = HOME / ".gemini/antigravity-cli"
+    try:
+        with closing(sqlite3.connect(f"file:{home / 'conversation_summaries.db'}?mode=ro", uri=True)) as db:
+            summaries = db.execute(
+                "select conversation_id, workspace_uris from conversation_summaries"
+                " where parent_conversation_id = '' and nesting_depth = 0 and killed = 0").fetchall()
+    except (OSError, sqlite3.Error):
+        return {}
+    worktree_by_place = {place: path for path in paths for place in same_places(path)}
+    found: dict[str, list[dict]] = {}
+    for conversation, uris in summaries:
+        worktrees = {worktree_by_place[place] for place in workspace_places(uris) & worktree_by_place.keys()}
+        if not worktrees:
+            continue
+        logs = home / "brain" / str(conversation) / ".system_generated/logs"
+        transcript = next((path for name in ("transcript_full.jsonl", "transcript.jsonl")
+                           if (path := logs / name).is_file()), None)
+        try:
+            last_entry_at = newest_antigravity_entry_at(transcript) if transcript else None
+        except OSError:
+            continue
+        if last_entry_at:
+            for worktree in worktrees:
+                found.setdefault(worktree, []).append({"conversation": str(conversation), "transcript": str(transcript),
+                                                       "last_entry_at": iso(last_entry_at)})
+    return found
+
+
+def workspace_places(uris: object) -> set[str]:
+    workspaces = safe_json(uris) if isinstance(uris, str) else None
+    locations = [unquote(urlparse(uri).path) if uri.startswith("file://") else uri
+                 for uri in (workspaces if isinstance(workspaces, list) else []) if isinstance(uri, str)]
+    return {place for location in locations if location for place in same_places(location)}
+
+
+def same_places(path: str) -> set[str]:
+    try:
+        return {path.rstrip("/"), str(Path(path).resolve())}
+    except (OSError, RuntimeError):
+        return {path.rstrip("/")}
+
+
+def newest_antigravity_entry_at(transcript: Path) -> datetime | None:
+    for line in lines_backwards(transcript):
+        entry = safe_json(line.decode("utf-8", "replace"))
+        if isinstance(entry, dict) and (at := parse(entry.get("created_at"))):
+            return at
+    return None
+
+
+def shows_antigravity_working(screen: dict) -> bool:
+    lines = scan.unwrapped_screen_lines(screen)
+    return scan.agy_limit_notice(lines) is None and scan.shows_agy_working_footer(lines)
 
 
 def moved_since(act: Activity, moment: datetime) -> bool:
@@ -528,10 +599,11 @@ def promise_signals(row: Mapping, act: Activity, records: Records, now: datetime
 def wait_dates(text: str, around: datetime) -> list[datetime]:
     local = around.astimezone()
     dates = []
-    for year, month, day, kanji_month, kanji_day in WAIT_DATE.findall(text):
+    for year, month, day, kanji_month, kanji_day, hour, minute in WAIT_DATE.findall(text):
         try:
             at = local.replace(year=int(year) if year else local.year, month=int(month or kanji_month),
-                               day=int(day or kanji_day), hour=0, minute=0, second=0, microsecond=0)
+                               day=int(day or kanji_day), hour=int(hour or 0), minute=int(minute or 0), second=0,
+                               microsecond=0)
         except ValueError:
             continue
         dates.append(at)
@@ -541,6 +613,10 @@ def wait_dates(text: str, around: datetime) -> list[datetime]:
 def came_while_quiet(date: datetime, act: Activity, now: datetime) -> bool:
     """A date the lane had passed before it went quiet is when its wait began, not what it waits for."""
     return (act.at is None or date > act.at) and date <= now
+
+
+def waits_on_a_time_ahead(verdict: Mapping | None, act: Activity, now: datetime) -> bool:
+    return any(at > now for at in wait_dates((verdict or {}).get("waits_on") or "", act.at or now))
 
 
 def mentioned_macs(text: str, records: Records) -> list[str]:
@@ -770,7 +846,7 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
 
 def idle_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: Records,
                  now: datetime) -> list[Signal]:
-    if agy_limited(row.get("stop") or {}):
+    if agy_limited(row.get("stop") or {}) or waits_on_a_time_ahead(verdict, act, now):
         return []
     reports = lane_reports(row, records)
     if not reports or act.at is None or now - act.at < IDLE_AFTER:
@@ -1101,7 +1177,8 @@ def newest_scan() -> Path | None:
 
 
 def refreshed(rows: list[dict], now: datetime) -> list[dict]:
-    """This Mac's rows with their transcripts, rollouts, background jobs, and API stop read again."""
+    """This Mac's rows with their transcripts, rollouts, background jobs, and API stop read again; an Antigravity
+    tab of a row with no Antigravity transcript here has its screen read for the working footer."""
     local = [row for row in rows if not row.get("environment") and row.get("path")]
     paths = [row["path"] for row in local]
     projects = HOME / ".claude/projects"
@@ -1110,6 +1187,7 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
     codex = scan.read_codex(scan.expand_roots(scan.DEFAULT_CODEX_SESSIONS),
                             (now - CODEX_SINCE).timestamp(), worktree_paths=set(paths))
     jobs = scan.worktree_processes(paths, CPU_FILE, now.timestamp())
+    antigravity = antigravity_conversations(paths)
     def interruptions(row: dict) -> list[dict]:
         if candidates := row.get("codex_interruptions"):
             return candidates
@@ -1119,7 +1197,18 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
                         for row in rows for stop in interruptions(row) if stop.get("tab")]
     quota_tabs = [{"handle": tab, "_environment": row.get("environment")}
                   for row in rows for _, agent, tab, _ in row.get("pane_errors", ()) if agent == "antigravity"]
-    screens = scan.read_screens(os.environ.get("ORCA_CLI_COMMAND", "orca"), interrupted_tabs + quota_tabs)
+    def unmatched_antigravity_tabs(row: Mapping) -> list[str]:
+        if not row.get("environment") and row.get("path") in antigravity:
+            return []
+        terminals = [term for term in row.get("terminals") or [] if term.get("handle")]
+        unnamed_lane = bool(row.get("environment")) and not any(term.get("agent") for term in terminals)
+        return [term["handle"] for term in terminals
+                if term.get("agent") == "antigravity" or unnamed_lane and not term.get("agent")]
+
+    unmatched_tabs = [{"handle": tab, "_environment": row.get("environment")}
+                      for row in rows for tab in unmatched_antigravity_tabs(row)]
+    tabs = {(tab["_environment"], tab["handle"]): tab for tab in interrupted_tabs + quota_tabs + unmatched_tabs}
+    screens = scan.read_screens(os.environ.get("ORCA_CLI_COMMAND", "orca"), list(tabs.values()))
     fresh = []
     for row in rows:
         if row.get("pane_errors"):
@@ -1144,8 +1233,12 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
         if not row.get("environment") and isinstance(path := row.get("path"), str):
             row = {**row, "claude": scan.read_claude(projects, path, live.get(path, [])),
                    "codex": codex.get(path) or row.get("codex") or [],
+                   "antigravity": antigravity.get(path, []),
                    "processes": jobs.get(path, [])}
             row["stop"] = scan.stop_reason(row)
+        if any(shows_antigravity_working(screen) for tab in unmatched_antigravity_tabs(row)
+               if (screen := scan.rendered(screens.get((row.get("environment"), tab))))):
+            row = {**row, "antigravity_working_at": iso(now)}
         fresh.append(row)
     return fresh
 
@@ -1322,8 +1415,10 @@ def last_activity(paths: Sequence[str], now: datetime) -> dict[str, Activity]:
     codex = scan.read_codex(scan.expand_roots(scan.DEFAULT_CODEX_SESSIONS),
                             (now - CODEX_SINCE).timestamp(), worktree_paths=set(paths))
     transcripts = {path: scan.newest_claude_transcript(projects, path, live.get(path, [])) for path in paths}
+    antigravity = antigravity_conversations(paths)
     return {path: activity({"path": path, "claude": {"transcript": str(found)} if (found := transcripts[path]) else None,
-                            "codex": codex.get(path, [])}, records, live=True) for path in paths}
+                            "codex": codex.get(path, []), "antigravity": antigravity.get(path, [])},
+                           records, live=True) for path in paths}
 
 
 def stopped_at(args: argparse.Namespace) -> int:
