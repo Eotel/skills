@@ -35,6 +35,7 @@ from typing import TextIO
 
 import customer_reply_draft
 import customer_reply_queue
+import hourly_delivery
 import hourly_runtime
 import hourly_state
 import inbox_read
@@ -1293,6 +1294,16 @@ def main(argv: list[str] | None = None) -> int:
             finished, directory, now, emit, previous_queue=previous_queue, run_started=run_started,
             prepare_replies=run_started is not None,
         )
+        if run_started is not None:
+            try:
+                previous_delivery = max((path.parent for path in root.glob(f"*/{hourly_delivery.FILENAME}")
+                                         if path.parent != directory and not path.parent.is_symlink()), default=None)
+                delivery = hourly_delivery.prepare(directory, previous=previous_delivery, sender=Path(args.workspace).name)
+                for line in hourly_delivery.summary_lines(delivery):
+                    emit(line)
+                emit(f"定時の送達記録 | {Path(hourly_delivery.__file__)} --dir {directory}")
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                emit(f"定時の送達記録を確認できません（{error}）")
         preview_tasks = {"stale-asks", "pr-followups", "backlog-watch"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
             print_read(result, now, emit)

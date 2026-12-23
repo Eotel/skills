@@ -48,6 +48,7 @@ import answer_evidence
 from commitment_store import read_document
 import ask_state
 import customer_reply_queue
+import hourly_delivery
 import handoff
 import hourly_state
 import inbox_read
@@ -987,6 +988,7 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
     pending = [reason for reason in (unread_ask_reason(hook_input.get("cwd"), orca, notices),
                                     hourly_shells.stop_reason(orca, hook_input["session_id"]),
                                     customer_reply_reason(hook_input, orca, session, notices),
+                                    delivery_report_reason(hook_input, session),
                                     undelivered_answer_reason(hook_input, notices)) if reason]
     message = {"systemMessage": "\n".join(notices)} if notices else {}
     if hook_input.get("stop_hook_active"):
@@ -1048,6 +1050,32 @@ def record_customer_reply_passed(session: Path | None, read_name: str, passed: s
         retro.atomic_text(session / CUSTOMER_REPLY_PASSED, "\n".join(sorted(passed | {read_name})) + "\n")
 
 
+def final_report(hook_input: dict[str, Any]) -> str:
+    report = hook_input.get("last_assistant_message")
+    if isinstance(report, str):
+        return report
+    with suppress(OSError, TypeError):
+        for entry in reversed(scan_sessions.load_jsonl(hook_input.get("transcript_path", ""))):
+            if scan_sessions.is_real_user_message(entry):
+                break
+            if entry.get("type") == "assistant" and not entry.get("isSidechain"):
+                content = scan_sessions.message_of(entry).get("content")
+                if isinstance(content, list):
+                    report = "\n".join(block["text"] for block in content if isinstance(block, dict)
+                                       and block.get("type") == "text" and isinstance(block.get("text"), str))
+                    if report.strip():
+                        return report
+    return ""
+
+
+def delivery_report_reason(hook_input: dict[str, Any], session: Path) -> str | None:
+    if not os.environ.get("ORCA_PANE_KEY"):
+        return None
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        return hourly_delivery.report_reason(hourly_state.DEFAULT_READS.expanduser(), session, final_report(hook_input))
+    return None
+
+
 def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = None,
                           notices: list[str] | None = None) -> str | None:
     pane = os.environ.get("ORCA_PANE_KEY")
@@ -1092,20 +1120,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
             return None
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         pass
-    report = hook_input.get("last_assistant_message")
-    if not isinstance(report, str):
-        report = ""
-        with suppress(OSError, TypeError):
-            for entry in reversed(scan_sessions.load_jsonl(hook_input.get("transcript_path", ""))):
-                if scan_sessions.is_real_user_message(entry):
-                    break
-                if entry.get("type") == "assistant" and not entry.get("isSidechain"):
-                    content = scan_sessions.message_of(entry).get("content")
-                    if isinstance(content, list):
-                        report = "\n".join(block["text"] for block in content if isinstance(block, dict)
-                                           and block.get("type") == "text" and isinstance(block.get("text"), str))
-                        if report.strip():
-                            break
+    report = final_report(hook_input)
     required = set(keys)
     section, scope = customer_reply_section(report)
     reported = reported_keys(section, keys)
