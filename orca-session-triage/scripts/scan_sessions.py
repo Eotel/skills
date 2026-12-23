@@ -2307,6 +2307,15 @@ def remote_git_hint(row: dict) -> dict:
             "pr_number": int(found.group(2)) if found else linked.get("number")}
 
 
+def origin_slug(path: str) -> str | None:
+    try:
+        origin = subprocess.run(["git", "-C", path, "remote", "get-url", "origin"],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return github_slug(origin.stdout.strip()) if origin.returncode == 0 else None
+
+
 def git_state(path: str, *, refresh_stale: bool = False) -> dict | None:
     """Branch, uncommitted paths, commits missing from all remote refs, and the GitHub repo."""
     def run(*args: str) -> subprocess.CompletedProcess[str]:
@@ -2765,13 +2774,32 @@ WAITED_ITEM = re.compile(r"github\.com/(?P<url>[\w.-]+/[\w.-]+)/(?:pull|issues)/
 NOT_REPOS = ("pr", "prs", "issue", "and", "or", "then", "review")  # words before `#N` that name no repository
 
 
-def waited_items(waits_on: str, slug: str, names: set[str],
+def short_repo_names(text: str) -> set[str]:
+    """The repositories a text names without an owner, in lower case."""
+    return {name for found in WAITED_ITEM.finditer(text)
+            if (name := (found["repo"] or "").lower()) and "/" not in name and name not in NOT_REPOS}
+
+
+def named_repository(name: str, slug: str, known: Collection[str]) -> str | None:
+    """The repository written as `name` in a row of `slug`; None when `known` (owner/repo) does not settle one.
+
+    It is the row's own, else the only known one named so in any organization, else the only one of the row's
+    organization whose name ends in `-name` (masters → taihei-coresys-masters)."""
+    name, org = name.lower(), slug.partition("/")[0]
+    if slug.partition("/")[2].lower() == name:
+        return slug
+    known = {repo.lower(): repo for repo in known}.values()
+    exact = [repo for repo in known if repo.partition("/")[2].lower() == name]
+    ends = [repo for repo in known if repo.partition("/")[0].lower() == org.lower() and repo.lower().endswith("-" + name)]
+    found = exact or ends
+    return found[0] if len(found) == 1 else None
+
+
+def waited_items(waits_on: str, slug: str, known: Collection[str],
                  prose: frozenset[str] = frozenset()) -> list[tuple[str | None, int]]:
-    """The issues and PRs a verdict's waits_on names. `repo#N` is a repository of the row's organization:
-    among `names`, the repositories known there, the one named so or the only one whose name ends in `-repo`
-    (masters → taihei-coresys-masters), else None. A bare `#N` (or `PR #N`) belongs to the repository named
+    """The issues and PRs a verdict's waits_on names. `repo#N` is the repository named_repository settles among
+    `known` (owner/repo), else None. A bare `#N` (or `PR #N`) belongs to the repository named
     before it, else the row's own; so does `word #N` for a lowercase word in `prose` (merge #10)."""
-    org = slug.partition("/")[0]
     items: list[tuple[str | None, int]] = []
     last: str | None = slug
     for found in WAITED_ITEM.finditer(waits_on):
@@ -2779,8 +2807,7 @@ def waited_items(waits_on: str, slug: str, names: set[str],
         if repo and "/" in repo:
             last = repo
         elif repo and repo.lower() not in NOT_REPOS and repo.lower() not in prose:
-            ends = [name for name in names if name.lower().endswith("-" + repo.lower())]
-            last = (f"{org}/{repo}" if repo in names else f"{org}/{ends[0]}" if len(ends) == 1 else None)
+            last = named_repository(repo, slug, known)
         items.append((last, int(found["url_number"] or found["number"] or 0)))
     return list(dict.fromkeys(items))
 
@@ -2839,7 +2866,8 @@ def named_proposals(text: str, proposals: Mapping[str, LedgerProposal]) -> list[
 
 def add_next_step_facts(rows: list[dict], git_lookup: Callable[[str], dict | None] = git_state,
                         pr_lookup: PrLookup = gh_prs, verdicts: dict | None = None,
-                        proposals: Callable[[], Mapping[str, LedgerProposal] | None] | None = None) -> list[dict]:
+                        proposals: Callable[[], Mapping[str, LedgerProposal] | None] | None = None,
+                        origin_lookup: Callable[[str], str | None] = origin_slug) -> list[dict]:
     """Add git and PR facts to rows needing review or completed rows with no current agent.
 
     `pr_lookup(slug, refs)` reads every PR one repository's rows need at once
@@ -2860,16 +2888,18 @@ def add_next_step_facts(rows: list[dict], git_lookup: Callable[[str], dict | Non
     fact_row_ids = {id(row) for row in fact_rows}
     git_by_row = {id(row): (remote_git_hint(row) if row.get("environment") else git_lookup(row["path"]))
                    for row in fact_rows}
-    # Orca names a repository as GitHub does; the checkouts read here say which organization holds it.
-    known = {git["github"] for git in git_by_row.values() if git and git.get("github")}
-    repo_names = {row["repo"] for row in rows if row.get("repo")}
-    waits_by_row: dict[int, list[tuple[str | None, int]]] = {}
+    waited_texts: dict[int, tuple[str, str]] = {}
     for row in fact_rows:
         git, verdict = git_by_row[id(row)], (verdicts or {}).get(row_identity(row))
         if git and git.get("github") and isinstance(verdict, dict) and isinstance(verdict.get("waits_on"), str):
-            org = git["github"].partition("/")[0]
-            names = repo_names | {slug.partition("/")[2] for slug in known if slug.partition("/")[0] == org}
-            waits_by_row[id(row)] = waited_items(verdict["waits_on"], git["github"], names)
+            waited_texts[id(row)] = verdict["waits_on"], git["github"]
+    named = set().union(*(short_repo_names(text) for text, _ in waited_texts.values()))
+    known = {git["github"] for git in git_by_row.values() if git and git.get("github")}
+    # Orca names a repository as GitHub does, without its organization: the checkout's origin holds that.
+    known |= {slug for row in rows if id(row) not in fact_row_ids and not row.get("environment")
+              and any(f"-{row.get('repo') or ''}".lower().endswith("-" + name) for name in named)
+              if (slug := origin_lookup(row["path"]))}
+    waits_by_row = {key: waited_items(text, slug, known) for key, (text, slug) in waited_texts.items()}
     # The re-read replaces waits_on and next_step, so a decided proposal drops a verdict only once.
     wait_texts = {id(row): "\n".join(str(verdict.get(key) or "") for key in ("waits_on", "next_step"))
                   for row in fact_rows if isinstance(verdict := (verdicts or {}).get(row_identity(row)), dict)}
@@ -2971,9 +3001,9 @@ def add_next_step_facts(rows: list[dict], git_lookup: Callable[[str], dict | Non
             row = {**row, "waits_closed": closed,
                    "reasons": [*row.get("reasons", []), "everything the saved verdict waits on closed: "
                                + ", ".join(closed)]}
-        named = named_proposals(wait_text, ledger)
-        if named and all(ledger[proposal].settles(Path(row["path"]).name) for proposal in named):
-            decided = [proposal[:8] for proposal in named]
+        waited = named_proposals(wait_text, ledger)
+        if waited and all(ledger[proposal].settles(Path(row["path"]).name) for proposal in waited):
+            decided = [proposal[:8] for proposal in waited]
             row = {**row, "waits_decided": decided,
                    "reasons": [*row.get("reasons", []), "待っていた案が台帳で決まった: " + ", ".join(decided)]}
         if checks:

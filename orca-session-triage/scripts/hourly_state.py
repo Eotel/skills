@@ -231,15 +231,6 @@ def orca_worktrees(orca: str) -> list[dict]:
     return scan_sessions.collect_worktrees_and_terminals(orca, remote_timeout=REMOTE_ORCA_TIMEOUT)[0]
 
 
-def origin_slug(path: str) -> str | None:
-    try:
-        origin = subprocess.run(["git", "-C", path, "remote", "get-url", "origin"],
-                                capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return scan_sessions.github_slug(origin.stdout.strip()) if origin.returncode == 0 else None
-
-
 def scan_keys(worktree: dict) -> dict:
     """An Orca worktree under the key names a scan row gives the same facts."""
     return {"path": worktree["path"], "environment": worktree.get("_environment"), "repo": worktree.get("repo"),
@@ -253,7 +244,7 @@ def checkout_of(row: dict) -> Checkout:
     found = scan_sessions.PR_URL.search(linked.get("url") or "")
     slug = (found.group(1) if found else None) or (row.get("git") or {}).get("github")
     if not slug and not row.get("environment"):
-        slug = origin_slug(row["path"])
+        slug = scan_sessions.origin_slug(row["path"])
     items = [item for item in row.get("linked_items") or [] if isinstance(item, dict)]
     pr_links = [linked, row.get("pr") or {}, *(item for item in items if item.get("type") == "pr")]
     return Checkout(
@@ -1499,16 +1490,14 @@ def question_references(questions: dict[str, dict]) -> dict[str, list[dict]]:
         if not scan_sessions.WAITED_ITEM.search(text):
             continue
         if row not in origins:
-            origins[row] = origin_slug(row) if "::" not in row else None
+            origins[row] = scan_sessions.origin_slug(row) if "::" not in row else None
         owner, _, own = (origins[row] or "").partition("/")
-        named = {found["repo"] for found in scan_sessions.WAITED_ITEM.finditer(text) if found["repo"]
-                 and "/" not in found["repo"] and found["repo"].lower() not in scan_sessions.NOT_REPOS}
-        if owner and not named <= {own} and owner not in listed:
+        if owner and not scan_sessions.short_repo_names(text) <= {own.lower()} and owner not in listed:
             listed[owner] = repository_names(owner)
-        names = {own, *listed.get(owner, ())} if owner else set()
+        known = {f"{owner}/{name}" for name in {own, *listed.get(owner, ())}}
         prose = prose_words(text, listed.get(owner, frozenset()))
         refs = [(repo or None, number)
-                for repo, number in scan_sessions.waited_items(text, origins[row] or "", names, prose)]
+                for repo, number in scan_sessions.waited_items(text, origins[row] or "", known, prose)]
         if refs:
             wanted[key] = refs
     repos: dict[str, set[int]] = {}
