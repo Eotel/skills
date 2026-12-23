@@ -627,9 +627,8 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
         emit(f"{name}: compared to {result.get('compared_to') or '前回の成功記録なし'}")
         if name == "project-exceptions":
             before = "" if changes["previous"] is None else f"（前回 {changes['previous']} 件）"
-            emit(f"  例外 {changes['total']} 件{before}")
-            for key, count in changes["increased"].items():
-                emit(f"  {key} +{count}")
+            increased = "・".join(f"{key} +{count}" for key, count in changes["increased"].items())
+            emit(f"  最終報告に書く案件の例外: {changes['total']} 件{before}" + (f"、増加 {increased}" if increased else ""))
         elif name == "backlog-watch":
             lines = [f"  {kind}: {row}" for kind, rows in changes.items() for row in rows]
             print_preview(name, lines, Path(result["stdout"]).with_name("results.json"), emit)
@@ -1325,6 +1324,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_started = datetime.fromtimestamp(started_ms / 1000, tz=timezone.utc)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             run_started = None
+        print_read(finished["project-exceptions"], now, emit)
         report_customer_replies(
             finished, directory, now, emit, previous_queue=previous_queue, run_started=run_started,
             prepare_replies=run_started is not None,
@@ -1339,9 +1339,10 @@ def main(argv: list[str] | None = None) -> int:
                 emit(f"定時の送達記録 | {Path(hourly_delivery.__file__)} --dir {directory}")
             except (OSError, ValueError, KeyError, TypeError) as error:
                 emit(f"定時の送達記録を確認できません（{error}）")
-        preview_tasks = {"project-exceptions", "stale-asks", "pr-followups", "backlog-watch"}
+        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
-            print_read(result, now, emit)
+            if result["name"] != "project-exceptions":
+                print_read(result, now, emit)
         if scan["exit_code"] == 0:
             queue_path = directory / "review-queue.json"
             queue = json.loads(queue_path.read_text(encoding="utf-8"))
