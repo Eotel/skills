@@ -1276,6 +1276,11 @@ def draft_excerpt(screen: dict) -> str:
     return said[:DRAFT_EXCERPT] + ("…" if len(said) > DRAFT_EXCERPT else "")
 
 
+# Claude Code 2.1.354 dims an example prompt in its empty input. Orca keeps that example on the ❯ line and moves
+# typed text to `draft`, even when the typed text reads the same.
+CLAUDE_EXAMPLE_PROMPT = re.compile(r'❯\s*Try ".+"')
+
+
 def composer_empty(screen: dict, agent: str | None = None) -> bool | None:
     """Whether the visible input is empty. None means the composer was not visible."""
     shown = unwrapped_screen_lines(screen)
@@ -1303,7 +1308,8 @@ def composer_empty(screen: dict, agent: str | None = None) -> bool | None:
         prompt = next((index for index, line in enumerate(box) if line.startswith("❯")), None)
         if prompt is not None:
             # A draft that starts with a newline leaves the ❯ line bare and its text on the lines below.
-            return box[prompt:] == ["❯"]
+            shown_input = " ".join(box[prompt:])
+            return shown_input == "❯" or not has_draft(screen) and CLAUDE_EXAMPLE_PROMPT.fullmatch(shown_input) is not None
     return None
 
 

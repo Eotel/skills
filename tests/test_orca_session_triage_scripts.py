@@ -1465,6 +1465,15 @@ class ClassifyTests(unittest.TestCase):
         screen["tail"][4:5] = ["❯", "  2 行目から書いた指示"]
         self.assertFalse(scan.composer_empty(screen))
 
+    def test_claude_example_prompt_is_an_empty_composer_unless_orca_reports_it_as_typed(self) -> None:
+        box = "─" * 40
+        for shown in (['❯\xa0Try "how do I log an error?"'], ['❯\xa0Try "write a test for', 'test_backlog_reports.py"']):
+            with self.subTest(shown=shown):
+                screen = {"source": "screen", "tail": [box, *shown, box, "  -- INSERT --"]}
+                self.assertTrue(scan.composer_empty(screen))
+                self.assertFalse(scan.composer_empty({**screen, "draft": 'Try "how do I log an error?"'}))
+        self.assertFalse(scan.composer_empty({"source": "screen", "tail": [box, "❯ Try the other branch", box]}))
+
     def test_codex_footer_does_not_mark_a_finished_tab_as_having_a_draft(self) -> None:
         lane = {**worktree("/w/d"), "agents": [done_agent("codex", "tab1:leaf1")]}
         tab = in_pane(terminal("/w/d", "codex", "term_codex"), "tab1:leaf1")
