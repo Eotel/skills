@@ -283,6 +283,7 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
         except (OSError, ValueError, KeyError, TypeError) as error:
             state["reason"] = str(error) if type(error) is ValueError else "返信案の生成または検査に失敗しました。"
         if state["status"] in ("generated", "reused", "waiting") and artifact is not None:
+            artifact = queue.owned_after_answer(item, artifact)
             digest = queue.artifact_digest(artifact)
             assert digest is not None
             artifact.update(digest=digest, recorded_at=artifact.get("recorded_at", stamp),

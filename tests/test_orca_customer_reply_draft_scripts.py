@@ -118,6 +118,24 @@ class CustomerReplyDraftTests(unittest.TestCase):
                 self.assertIsNone(item["presentation"])
             self.assertEqual(current["queue"][1]["generation"]["status"], "failed")
 
+    def test_automatic_waiting_record_names_the_executor_of_a_saved_answer(self) -> None:
+        def gather(item: dict, _deadline: float) -> dict:
+            return {**snapshot(item["key"]), "owner": "三浦さん"}
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            first = queue(directory / "first")
+            customer_reply_draft.prepare(first, directory / "first", gather, Mock(), Mock())
+            path = directory / "customer-reply-candidates.json"
+            path.write_text(json.dumps(first), encoding="utf-8")
+            answered = customer_reply_queue.record_answer(
+                path, "DEMO-1", {"text": "この内容で進めてください。", "executor": "repo/lane-1"}, now=NOW)
+            second = queue(directory / "second", answered)
+            customer_reply_draft.prepare(second, directory / "second", gather, Mock(), Mock())
+
+            self.assertEqual([item["artifact"]["next_owner"] for item in second["queue"][:2]],
+                             ["repo/lane-1", "三浦さん"])
+
     def test_generation_storage_errors_allow_the_hourly_report(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
