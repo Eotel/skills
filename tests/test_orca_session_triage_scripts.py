@@ -12880,7 +12880,7 @@ class HourlyReadTests(unittest.TestCase):
             output = out.getvalue()
             self.assertLessEqual(len(output.encode()), 20_000)
             self.assertIn("NEXT_OFFSET=0", output)
-            self.assertIn("例外 9 件", output)
+            self.assertIn("最終報告に書く案件の例外: 9 件", output[:5_000])
             saved = path / "current"
             self.assertIn(f"results: {saved.resolve() / 'results.json'}", output)
             for name, artifact, prefix in [("stale-asks", "stale-asks.json", "id=stale-"),
@@ -13193,9 +13193,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertIn("DEMO-9 期限超過 2026-11-17（1日超過）", out.getvalue())
             self.assertIn("DEMO-10 期限間近 2026-11-21（あと3日）", out.getvalue())
             self.assertIn("DEMO-10 期限変更 2026-11-19 → 2026-11-21（Aki 2026-11-18T10:00:00+09:00）", out.getvalue())
-            self.assertIn("例外 9 件（前回 7 件）", out.getvalue())
-            self.assertIn("demo mismatch +2", out.getvalue())
-            self.assertIn("案件なし +1", out.getvalue())
+            self.assertIn("最終報告に書く案件の例外: 9 件（前回 7 件）、増加 案件なし +1・demo mismatch +2", out.getvalue())
             self.assertEqual(results["project-exceptions"]["changes"]["increased"],
                              {"demo mismatch": 2, "案件なし": 1})
             owners = results["requests-needing-owner"]
