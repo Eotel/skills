@@ -43,6 +43,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from harness_github import use_harness_account
 import hourly_runtime
 import inbox_read
 from commitment_store import hold_rows, open_cleanup_commitments, read_document, read_lines
@@ -5646,4 +5647,5 @@ def print_rows(args: argparse.Namespace, rows: list[dict], verdicts: dict) -> in
 
 
 if __name__ == "__main__":
+    use_harness_account()
     sys.exit(main())

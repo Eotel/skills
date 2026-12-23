@@ -15,6 +15,8 @@ import re
 import subprocess
 import sys
 
+from harness_github import use_harness_account
+
 REPO = re.compile(r"[\w.-]+/[\w.-]+")
 SHA = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 
@@ -53,4 +55,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    use_harness_account()
     sys.exit(main())

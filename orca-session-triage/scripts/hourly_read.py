@@ -39,6 +39,7 @@ from typing import TextIO
 
 import customer_reply_draft
 import customer_reply_queue
+from harness_github import use_harness_account
 import hourly_delivery
 import hourly_runtime
 import hourly_state
@@ -1366,4 +1367,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    use_harness_account()
     sys.exit(main())

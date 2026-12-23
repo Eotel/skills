@@ -19,6 +19,7 @@ import sys
 import time
 
 import close_tabs
+from harness_github import use_harness_account
 import inbox_read
 import merged_pr_head
 import rm_check
@@ -673,6 +674,7 @@ def serve() -> None:
 
 
 if __name__ == "__main__":
+    use_harness_account()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", required=True, help="serve cleanup requests under the delivery lock")
     parser.parse_args()

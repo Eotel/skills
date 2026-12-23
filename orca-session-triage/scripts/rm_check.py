@@ -30,6 +30,7 @@ from unicodedata import normalize
 from urllib.parse import urlsplit
 
 import generated_catalogs
+from harness_github import use_harness_account
 import lead_decisions
 import hourly_runtime
 from worktree_notes import NotesUnavailable, OrcaNotes, WorktreeNotes, keep_note
@@ -3385,4 +3386,5 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
 
 
 if __name__ == "__main__":
+    use_harness_account()
     sys.exit(main())
