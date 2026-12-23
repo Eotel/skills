@@ -228,7 +228,7 @@ def verdict(name: str, answers: dict[str, float]) -> Report:
 
 def jev_key() -> str:
     """The TypeSafe API key, or "" on a machine without one."""
-    if key := os.environ.get("TYPESAFE_API_KEY", ""):
+    if key := os.environ.get("TYPESAFE_API_KEY", "").strip():
         return key
     try:
         return JEV_KEY_FILE.expanduser().read_text(encoding="utf-8").strip()
@@ -246,7 +246,8 @@ def ask_jev(name: str, row: dict[str, str], key: str) -> dict[str, float]:
             answers = json.load(response)["answers"]
         scores = {question: float(answers[question]["noul"]) for question in QUESTIONS}
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise Undecided(f"Jev が {name} を判定できない: {error}") from error
+        reason = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+        raise Undecided(f"Jev が {name} を判定できない: {reason}") from None
     if not all(0 <= score <= 1 for score in scores.values()):
         raise Undecided(f"Jev が {name} に範囲外の値を返した: {scores}")
     return scores

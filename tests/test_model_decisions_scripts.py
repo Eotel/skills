@@ -107,6 +107,11 @@ class ModelDecisionsTest(unittest.TestCase):
         self.assertIn("note:", output)
         self.assertEqual(self.check(body, model_decisions.Undecided("timeout"))[0], 2)
 
+    def test_a_malformed_key_is_not_printed(self) -> None:
+        with self.assertRaises(model_decisions.Undecided) as raised:
+            model_decisions.ask_jev("Loan", dict.fromkeys(model_decisions.CELLS, "x"), "secret\nkey")
+        self.assertNotIn("secret", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
