@@ -60,7 +60,7 @@ class ModelDecisionsTest(unittest.TestCase):
         with mock.patch.object(model_decisions, "ask_jev", judge), \
              mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": "test"}), \
              contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            status = model_decisions.main(["check", str(path), "--repo-dir", str(self.repo), "--base", "main"])
+            status = model_decisions.main(["check", str(path), "--repo-dir", str(self.repo), "--base", "main", "--jev"])
         return status, output.getvalue()
 
     def test_an_added_model_needs_a_row_with_a_citation(self) -> None:
@@ -69,7 +69,7 @@ class ModelDecisionsTest(unittest.TestCase):
         status, output = self.check(HEADER + "| `Loan` | 現行にある | 貸出を記録できない | 列では足りない |\n")
         self.assertEqual(status, 1)
         self.assertIn("「根拠」", output)
-        self.assertEqual(self.check(HEADER + "| `Loan` | 要望（LIB-3） | 貸出を記録できない | 列では足りない |\n")[0], 0)
+        self.assertEqual(self.check(HEADER + "| `Loan` | LIB-3で依頼された | 貸出を記録できない | 列では足りない |\n")[0], 0)
 
     def test_a_named_model_must_weigh_text_choices(self) -> None:
         self.commit({"library/models.py": BASE + "\n\nclass Genre(models.Model):\n    name = models.TextField()\n"})
@@ -78,10 +78,47 @@ class ModelDecisionsTest(unittest.TestCase):
         self.assertEqual(self.check(HEADER + row.format("管理者が追加するため TextChoices にしない"))[0], 0)
 
     def test_models_in_a_design_document_are_checked(self) -> None:
-        self.commit({"docs/data-models/target.md": "| モデル | 列 |\n| --- | --- |\n| `Seat` | floor |\n"})
+        self.commit({"docs/data-models/target.md": "| モデル | 列 |\n| --- | --- |\n| Seat（座席） | floor |\n"
+                     "| `Room`、`Floor` | `code`、`name` |\n"})
+        body = HEADER + "".join(f"| `{name}` | 340 件 | 座席を予約できない | 列では足りない |\n"
+                                for name in ("Seat", "Room", "Floor"))
+        status, output = self.check(body)
+        self.assertEqual(status, 1)
+        self.assertNotIn("Seat", output)
+        self.assertIn("Room", output)
+        self.assertIn("Floor", output)
+
+    def test_django_models_are_told_apart_from_other_classes(self) -> None:
+        self.commit({"library/models.py": BASE, "loans/models.py": """
+            from pydantic import BaseModel as PydanticModel
+            from rest_framework import serializers
+
+            from core.base import BaseModel
+
+
+            class Loan(BaseModel):
+                pass
+
+
+            class LoanSummary(PydanticModel):
+                total: int
+
+
+            class LoanSerializer(serializers.Serializer):
+                due = serializers.DateField()
+            """, "archive/models.py": BASE})
         status, output = self.check("")
         self.assertEqual(status, 1)
-        self.assertIn("Seat", output)
+        self.assertIn("Loan（", output)
+        self.assertIn("Book（archive/models.py）", output)
+        self.assertNotIn("LoanSummary", output)
+        self.assertNotIn("LoanSerializer", output)
+
+    def test_an_example_in_a_code_block_is_not_a_decision(self) -> None:
+        self.commit({"loans/models.py": BASE})
+        row = HEADER + "| `Book` | 要望（LIB-5） | 登録できない | 列では足りない |\n"
+        self.assertEqual(self.check(f"```markdown\n{row}```\n")[0], 1)
+        self.assertEqual(self.check(row)[0], 0)
 
     def test_moving_a_model_or_adding_an_abstract_base_needs_no_row(self) -> None:
         self.commit({"library/models.py": "", "library/models/book.py": BASE, "library/models/base.py": """

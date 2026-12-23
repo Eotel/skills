@@ -26,8 +26,10 @@ presenting the design.
    [references/record.md](references/record.md), and check them:
 
    ```sh
-   scripts/model_decisions.py check BODY.md --repo-dir CHECKOUT --base main
+   scripts/model_decisions.py check BODY.md --repo-dir CHECKOUT --base main --jev
    ```
+
+   `--jev` sends each row to TypeSafe. Keep personal names, amounts, and customer text out of it.
 
 Leave a model without evidence out of the first version when it can be added later without
 migrating existing data.

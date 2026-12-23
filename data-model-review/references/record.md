@@ -26,9 +26,9 @@ One row can cover several models when the same reasons hold for all of them.
 `models.py` and `models/`, and the first column of `モデル` / `Model` tables in `docs/data-models/`.
 Code checks that each one has a complete row with a citation.
 
-Jev (TypeSafe) then judges what code cannot: whether the evidence is a request, a count, or a use;
-whether the loss is concrete; and whether an alternative was weighed. It receives the model name and the
-three cells, and nothing else. The questions and thresholds are at the top of the script.
+With `--jev`, Jev (TypeSafe) then judges what code cannot: whether the evidence is a request, a count, or a use;
+whether the loss is concrete; and whether an alternative was weighed. The model name and the three
+cells leave the machine, so keep personal names, amounts, and customer text out of them. The questions and thresholds are at the top of the script.
 
 | Exit | Meaning |
 | --- | --- |
@@ -36,8 +36,8 @@ three cells, and nothing else. The questions and thresholds are at the top of th
 | 1 | A row is missing, incomplete, or clearly gives no reason |
 | 2 | The change could not be read, or Jev did not answer |
 
-The key comes from `TYPESAFE_API_KEY` or `~/.config/typesafe/api_key`. Without a key, or with
-`--no-jev`, only the checks in code run. Before changing a question or a threshold, read the
+The key comes from `TYPESAFE_API_KEY` or `~/.config/typesafe/api_key`. Without a key,
+only the checks in code run. Before changing a question or a threshold, read the
 [official TypeSafe skill](https://github.com/typesafe-ai/skills) and try the new wording on rows
 that should pass and rows that should fail.
 

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --no-project --no-config --python >=3.12
 """Check that a pull request body records why each data model it adds is needed.
 
 check: compare a checkout's HEAD with its merge-base. check-pr: read an open pull request with gh.
@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 import json
 import os
@@ -62,12 +62,16 @@ HEADERS = {"モデル": "model", "根拠": "evidence", "なくした場合": "if
            "model": "model", "evidence": "evidence", "if removed": "if_removed", "alternative": "alternative"}
 CELLS = {"evidence": "根拠", "if_removed": "なくした場合", "alternative": "ほかの形"}
 PLACEHOLDER = re.compile(r"[-–—\s.。]*|(?:なし|未定|不明|未記入|TBD|TODO|N/?A|none|unknown)[.。]?", re.I)
-CITATION = re.compile(r"\b[A-Z][A-Z0-9_]*-\d+\b|#\d+\b|https?://|\]\([^)]+\)|`[^`]*[./][^`]*`"
-                      r"|\d[\d,]*\s*(?:件|行|人|種類|か所|rows?\b|records?\b|users?\b|uses?\b)")
-CODE_NAME = re.compile(r"`([A-Z][A-Za-z0-9]+)`")
+CITATION = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9_]*-\d+(?![A-Za-z0-9])|#\d+|https?://|\]\([^)]+\)|`[^`]*[./][^`]*`"
+                      r"|\d[\d,]*\s*(?:件|行|人|種類|か所|(?:row|record|user|use)s?(?![a-z]))")
+CODE_NAME = re.compile(r"`(?:\w+\.)*([A-Z][A-Za-z0-9]+)`")
+PLAIN_NAME = re.compile(r"(?<![A-Za-z0-9_./`])[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*(?![A-Za-z0-9_./`])")
+FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[`~]*[ \t]*$|\Z)", re.M | re.S)
 LABELS = {"name", "label", "display_name", "名称", "表示名"}
 SKIPPED_PARTS = {"migrations", "tests", "test", "node_modules", ".venv"}
 FIELD = re.compile(r"(?:Field|ForeignKey|GenericRelation)$")
+DJANGO = ("django.db", "django.contrib")
+OTHER_MODELS = {"pydantic", "pydantic_settings", "sqlalchemy", "sqlmodel", "mongoengine", "peewee", "torch", "keras"}
 
 
 class Undecided(Exception):
@@ -78,6 +82,7 @@ class Undecided(Exception):
 class Model:
     name: str
     path: str
+    app: str
     labelled: bool = False
 
 
@@ -98,12 +103,46 @@ def is_design(path: str) -> bool:
     return path.endswith(".md") and "docs/data-models/" in f"/{path}"
 
 
+def app_of(path: str) -> str:
+    """The Django app's directory, so a model keeps its identity when it moves within the app."""
+    parts = PurePosixPath(path).parts[:-1]
+    return "/".join(parts[:parts.index("models")] if "models" in parts else parts)
+
+
 def last_name(node: ast.expr) -> str:
     if isinstance(node, ast.Subscript):
         node = node.value
     if isinstance(node, ast.Call):
         node = node.func
     return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
+
+
+def imported_names(tree: ast.Module) -> dict[str, str]:
+    """Each imported name with the dotted path it stands for."""
+    names: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names[alias.asname or alias.name.partition(".")[0]] = alias.name if alias.asname else (
+                    alias.name.partition(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{'.' * node.level}{node.module or ''}.{alias.name}"
+    return names
+
+
+def origin(node: ast.expr, imports: dict[str, str]) -> str:
+    """The dotted path an expression refers to, or "" when the file does not import it."""
+    if isinstance(node, ast.Subscript):
+        node = node.value
+    if isinstance(node, ast.Call):
+        node = node.func
+    tail: list[str] = []
+    while isinstance(node, ast.Attribute):
+        tail.insert(0, node.attr)
+        node = node.value
+    root = imports.get(node.id, "") if isinstance(node, ast.Name) else ""
+    return ".".join([root, *tail]) if root else ""
 
 
 def meta_flag(node: ast.ClassDef, flag: str) -> bool:
@@ -116,26 +155,32 @@ def meta_flag(node: ast.ClassDef, flag: str) -> bool:
 
 def python_models(path: str, source: str) -> list[Model]:
     """Concrete Django models a file declares; abstract bases and proxies add no table."""
-    if "django" not in source:
-        return []
     try:
-        classes = [node for node in ast.parse(source).body if isinstance(node, ast.ClassDef)]
+        tree = ast.parse(source)
     except SyntaxError as error:
         raise Undecided(f"cannot parse {path}: {error}") from error
+    imports = imported_names(tree)
+
+    def inherits(base: ast.expr) -> bool:
+        source_path = origin(base, imports)
+        return (last_name(base) in models if not source_path else
+                source_path.startswith(DJANGO) and source_path.endswith("Model")
+                or last_name(base).endswith("Model") and not source_path.startswith("django.")
+                and source_path.lstrip(".").partition(".")[0] not in OTHER_MODELS)
+
     models: dict[str, bool] = {}
     labels: dict[str, set[str]] = {}
-    for node in classes:
-        fields = {target.id
-                  for statement in node.body if isinstance(statement, (ast.Assign, ast.AnnAssign))
-                  if isinstance(statement.value, ast.Call) and FIELD.search(last_name(statement.value))
-                  for target in (statement.targets if isinstance(statement, ast.Assign) else [statement.target])
-                  if isinstance(target, ast.Name)}
-        bases = [last_name(base) for base in node.bases]
-        if not (fields or any(base in models or base.endswith("Model") for base in bases)):
+    for node in (statement for statement in tree.body if isinstance(statement, ast.ClassDef)):
+        columns = {target.id: origin(statement.value, imports).startswith(DJANGO)
+                   for statement in node.body if isinstance(statement, (ast.Assign, ast.AnnAssign))
+                   if isinstance(statement.value, ast.Call) and FIELD.search(last_name(statement.value))
+                   for target in (statement.targets if isinstance(statement, ast.Assign) else [statement.target])
+                   if isinstance(target, ast.Name)}
+        if not (any(columns.values()) or any(inherits(base) for base in node.bases)):
             continue
         models[node.name] = not (meta_flag(node, "abstract") or meta_flag(node, "proxy"))
-        labels[node.name] = fields.union(*(labels.get(base, set()) for base in bases))
-    return [Model(name, path, bool(LABELS & labels[name])) for name, concrete in models.items() if concrete]
+        labels[node.name] = set(columns).union(*(labels.get(last_name(base), set()) for base in node.bases))
+    return [Model(name, path, app_of(path), bool(LABELS & labels[name])) for name, concrete in models.items() if concrete]
 
 
 def cells(line: str) -> list[str]:
@@ -145,7 +190,7 @@ def cells(line: str) -> list[str]:
 def tables(markdown: str) -> Iterable[tuple[list[str], list[list[str]]]]:
     """Each pipe table's header and rows."""
     block: list[str] = []
-    for line in [*markdown.splitlines(), ""]:
+    for line in [*FENCE.sub("", markdown).splitlines(), ""]:
         if line.lstrip().startswith("|"):
             block.append(line)
             continue
@@ -154,15 +199,19 @@ def tables(markdown: str) -> Iterable[tuple[list[str], list[list[str]]]]:
         block = []
 
 
+def named_models(cell: str) -> list[str]:
+    return CODE_NAME.findall(cell) or PLAIN_NAME.findall(cell)
+
+
 def design_models(path: str, text: str) -> list[Model]:
     found: dict[str, Model] = {}
     for header, rows in tables(text):
         if header[0].lower() not in {"モデル", "model"}:
             continue
         for row in rows:
-            if match := CODE_NAME.search(row[0]):
-                columns = set(re.split(r"[、,]\s*", row[1])) if len(row) > 1 else set()
-                found.setdefault(match[1], Model(match[1], path, bool(LABELS & columns)))
+            columns = set(re.split(r"[、,\s]+", row[1].replace("`", ""))) if len(row) > 1 else set()
+            for name in named_models(row[0]):
+                found.setdefault(name, Model(name, path, "docs", bool(LABELS & columns)))
     return list(found.values())
 
 
@@ -171,16 +220,18 @@ def read_models(path: str, text: str) -> list[Model]:
 
 
 def added_models(changes: Iterable[tuple[str, str, str]]) -> list[Model]:
-    """Models present after the change and absent before it; moving one between files adds nothing."""
-    before: set[str] = set()
-    after: dict[str, Model] = {}
+    """Models an app or the design has after the change and did not have before it, one per name."""
+    before: set[tuple[str, str]] = set()
+    after: list[Model] = []
     for path, old, new in changes:
-        before.update(model.name for model in read_models(path, old))
-        for model in read_models(path, new):
-            known = after.get(model.name)
-            after[model.name] = Model(model.name, known.path if known else path,
-                                      model.labelled or bool(known and known.labelled))
-    return sorted((model for name, model in after.items() if name not in before), key=lambda model: model.name)
+        before.update((model.app, model.name) for model in read_models(path, old))
+        after += read_models(path, new)
+    added: dict[str, Model] = {}
+    for model in after:
+        if (model.app, model.name) not in before:
+            known = added.get(model.name, model)
+            added[model.name] = replace(known, labelled=known.labelled or model.labelled)
+    return sorted(added.values(), key=lambda model: model.name)
 
 
 def decisions(body: str) -> dict[str, dict[str, str]]:
@@ -191,7 +242,7 @@ def decisions(body: str) -> dict[str, dict[str, str]]:
             continue
         for row in rows:
             record = {key: value for key, value in zip(keys, row) if key}
-            for name in CODE_NAME.findall(record["model"]):
+            for name in named_models(record["model"]):
                 found[name] = {key: record.get(key, "") for key in CELLS}
     return found
 
@@ -346,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     remote.add_argument("number", type=int)
     remote.add_argument("--mine", action="store_true", help="pass a pull request that someone else opened")
     for command in (local, remote):
-        command.add_argument("--no-jev", action="store_true", help="run only the checks in code")
+        command.add_argument("--jev", action="store_true", help="also send each complete row to TypeSafe for judgment")
     args = parser.parse_args(argv)
     try:
         if args.command == "check":
@@ -358,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
             print("ok: 追加するモデルはない")
             return 0
         judge = None
-        if not args.no_jev:
+        if args.jev:
             if key := jev_key():
                 judge = partial(ask_jev, key=key)
             else:
