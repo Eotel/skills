@@ -2470,6 +2470,7 @@ class NextStepFactTests(unittest.TestCase):
                 {"path": "/w/ui", "repo": "taihei-masters-ui", "class": "working", "linked_pr": None}]
         gits = {"/w/sp": {"branch": "sp-87", "head": "aaa", "dirty": 0, "unpushed": 0,
                           "github": "spin-dd/taihei-service-project"}}
+        origins = {"/w/m": "spin-dd/taihei-coresys-masters", "/w/ui": "spin-dd/taihei-masters-ui"}
 
         def scan_with(masters_732: str, verdicts: dict) -> dict:
             github = FakeGitHub({"spin-dd/taihei-coresys-masters": [pr_node(731, state="MERGED"),
@@ -2477,14 +2478,14 @@ class NextStepFactTests(unittest.TestCase):
                                  "spin-dd/taihei-masters-ui": [pr_node(125, state="MERGED"),
                                                                 pr_node(126, state="MERGED")]})
             with tempfile.TemporaryDirectory() as cache, patch.object(scan.subprocess, "run", side_effect=github):
-                return scan.add_next_step_facts(rows, git_lookup=gits.get, verdicts=verdicts,
+                return scan.add_next_step_facts(rows, git_lookup=gits.get, verdicts=verdicts, origin_lookup=origins.get,
                                                 pr_lookup=partial(scan.gh_prs, cache_dir=Path(cache)))[0]
 
         # The scan joins the inbox reports, which the verdict's read includes, after these facts.
         inbox = {"done": {"at": "2026-10-28T01:00:00Z", "host": "mbp", "text": "done"}}
         verdicts = {"/w/sp": {"read": scan.read_key({**scan_with("OPEN", {}), "inbox": inbox}), "class": "blocked",
                               "waits_on": "hdknr（masters#731→#732 のレビュー）、三浦さん（masters-ui#125→#126 の merge）"}}
-        self.assertEqual(scan.waited_items("masters#731 and #732", "spin-dd/x", {"taihei-coresys-masters"}),
+        self.assertEqual(scan.waited_items("masters#731 and #732", "spin-dd/x", {"spin-dd/taihei-coresys-masters"}),
                          [("spin-dd/taihei-coresys-masters", 731), ("spin-dd/taihei-coresys-masters", 732)])
         waiting = {**scan_with("OPEN", verdicts), "inbox": inbox}
         self.assertEqual((scan.review_queue([waiting], verdicts), scan.with_verdicts([waiting], verdicts)[0]["verdict"]["class"]),
@@ -2496,6 +2497,24 @@ class NextStepFactTests(unittest.TestCase):
         self.assertEqual(closed["reasons"], ["everything the saved verdict waits on closed: "
                                              "spin-dd/taihei-coresys-masters#731, spin-dd/taihei-coresys-masters#732, "
                                              "spin-dd/taihei-masters-ui#125, spin-dd/taihei-masters-ui#126"])
+
+    def test_a_waited_repository_is_read_from_the_organization_its_checkout_belongs_to(self) -> None:
+        origins = {"/w/harness": "Eotel/harness", "/w/skills": "Eotel/skills", "/w/team-skills": "spin-dd/skills"}
+        rows = [{"path": "/w/cvm", "repo": "taihei-cvm-server", "class": "stalled", "linked_pr": None, "reasons": []},
+                *({"path": path, "repo": slug.partition("/")[2], "class": "working", "linked_pr": None}
+                  for path, slug in origins.items())]
+        asked: dict[str, list] = {}
+
+        def prs(slug: str, refs: list) -> dict:
+            asked[slug] = [ref.number for ref in refs if isinstance(ref, scan.Item)]
+            return {}
+
+        scan.add_next_step_facts(
+            rows, git_lookup=lambda path: {"github": "spin-dd/taihei-cvm-server"}, pr_lookup=prs,
+            origin_lookup=origins.get,
+            verdicts={"/w/cvm": {"waits_on": "harness#209 の配布、skills#371、orca-board#30、cvm-server#4095"}})
+
+        self.assertEqual(asked, {"Eotel/harness": [209], "spin-dd/taihei-cvm-server": [4095]})
 
     def test_a_codex_screen_reply_takes_the_time_of_the_report_sent_just_before_its_turn_ended(self) -> None:
         # A Codex tab redrew on later days, so its 11:53 turn end was read on 11/14 and 11/15; its lane sent done
