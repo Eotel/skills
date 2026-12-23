@@ -1339,7 +1339,7 @@ def main(argv: list[str] | None = None) -> int:
                 emit(f"定時の送達記録 | {Path(hourly_delivery.__file__)} --dir {directory}")
             except (OSError, ValueError, KeyError, TypeError) as error:
                 emit(f"定時の送達記録を確認できません（{error}）")
-        preview_tasks = {"stale-asks", "pr-followups", "backlog-watch"}
+        preview_tasks = {"project-exceptions", "stale-asks", "pr-followups", "backlog-watch"}
         for result in sorted(results, key=lambda item: item["name"] not in preview_tasks):
             print_read(result, now, emit)
         if scan["exit_code"] == 0:
