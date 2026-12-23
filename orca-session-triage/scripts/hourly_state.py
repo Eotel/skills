@@ -42,7 +42,7 @@ import uuid
 
 import answer_evidence
 import ask_state
-from commitment_store import CommitmentWriteError, read_document, write_destination, writing
+from commitment_store import CommitmentWriteError, linked_workspaces, read_document, write_destination, writing
 from harness_github import use_harness_account
 import hourly_runs
 import hourly_runtime
@@ -138,6 +138,8 @@ class WorktreeHost(Protocol):
 
     def live_owners(self) -> frozenset[str]: ...
 
+    def identities(self, workspace: str) -> frozenset[str]: ...
+
 
 @dataclass(frozen=True)
 class OrcaHost:
@@ -149,6 +151,9 @@ class OrcaHost:
 
     def live_owners(self) -> frozenset[str]:
         return frozenset()
+
+    def identities(self, workspace: str) -> frozenset[str]:
+        return frozenset((workspace,))
 
 
 @dataclass(frozen=True)
@@ -164,6 +169,10 @@ class SavedScan:
         return frozenset(scan_sessions.row_identity(row) for row in self.rows
                          if any(term.get("agent") for term in row.get("terminals") or [])
                          and ((row.get("verdict") or {}).get("class") or row.get("class")) != "finished")
+
+    def identities(self, workspace: str) -> frozenset[str]:
+        """The rows a workspace name, repository/name, or path selects."""
+        return frozenset(map(scan_sessions.row_identity, scan_sessions.matching_rows(self.rows, workspace)))
 
 
 @dataclass(frozen=True)
@@ -312,12 +321,14 @@ def import_issues(data: dict, intake: Intake) -> None:
             request["owner"] = owner
 
 
-def owner_report(data: dict, live: frozenset[str], intake: Intake | None) -> dict[str, list[dict]]:
-    """Open requests without a live owner; apart from them, those whose GitHub issue is no longer open."""
+def owner_report(data: dict, live: frozenset[str], intake: Intake | None,
+                 linked: frozenset[str] = frozenset()) -> dict[str, list[dict]]:
+    """Open requests neither owned by a live lane nor `linked` to one; apart from them, those whose GitHub issue is
+    no longer open."""
     open_requests = [(key, request, intake.no_longer_open(request) if intake else None)
                      for key, request in data["requests"].items() if request["closed_at"] is None]
     needs_owner = [{"id": key, **request} for key, request, gone in open_requests
-                   if gone is None and request["owner"] not in live]
+                   if gone is None and request["owner"] not in live and key not in linked]
     if intake:
         live_checkouts = [checkout for checkout in intake.checkouts if checkout.identity in live]
         triage_labels = {
@@ -3539,6 +3550,7 @@ def main(argv: list[str] | None = None) -> int:
                                         since_basis(key, since, selected_rows))
         path.parent.mkdir(parents=True, exist_ok=True)
         live: frozenset[str] = frozenset()
+        linked: frozenset[str] = frozenset()
         intake: Intake | None = None
         if args.action == "requests-needing-owner":
             # A saved scan predates the verdicts orca-row-classify wrote after it; take them as scan --from does.
@@ -3546,6 +3558,8 @@ def main(argv: list[str] | None = None) -> int:
                 scan_sessions.saved_rows(args.from_file), scan_sessions.absorb_verdicts(args.verdicts, write=False)))
                 if args.from_file else OrcaHost(args.orca))
             live = frozenset(owner_name(value) for value in args.live_owner) | host.live_owners()
+            linked = frozenset(key for key, workspace in linked_workspaces(path).items()
+                               if live & host.identities(workspace))
             intake = issue_intake(path, host)
         given = ((args.file.read_text(encoding="utf-8") if args.file else sys.stdin.read())
                  if args.action in ("asked-many", "answered-many", "presented-many") else "")
@@ -3580,7 +3594,7 @@ def main(argv: list[str] | None = None) -> int:
                 active = {**data, "questions": active_question_records(data["questions"], inbox_entries(), bindings=bindings)}
                 result = [item for item in ask_state.asking(active, None, bindings) if item["id"] not in resolved]
             elif args.action == "requests-needing-owner":
-                result = owner_report(data, live, intake)
+                result = owner_report(data, live, intake, linked)
             elif args.action == "pending":
                 workspaces = [*answer_evidence.asking_worktrees(args), worktree()]
                 args.asked_in.extend(Path(item["asked_in"]) for item in data["questions"].values()

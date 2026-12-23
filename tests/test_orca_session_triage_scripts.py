@@ -11515,6 +11515,30 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual([request["source"]["url"] if request.get("source") else request["owner"]
                           for request in report["needs_owner"]], ["/w/done", "mbp16::/w/shell", url + "2"])
 
+    def test_a_request_linked_on_the_board_to_a_live_workspace_has_an_owner(self) -> None:
+        text = self.source("request.txt", "直してほしい")
+        rows = [{"path": f"/w/app/{name}", "environment": None, "repo": "app", "class": kind, "linked_pr": None,
+                 "terminals": [{"handle": name, "agent": "claude"}]}
+                for name, kind in (("live", "waiting"), ("over", "finished"))]
+        scan_json = self.root / "scan.json"
+        scan_json.write_text(json.dumps(rows))
+        workspaces = ("app/live", "app/over", "app/gone", None)
+        requests = {workspace: self.call("request-open", "--original-file", text, "--symptom-file", text)[1]["id"]
+                    for workspace in workspaces}
+        board = self.root / "board.sqlite3"
+        with closing(sqlite3.connect(board)) as db, db:
+            db.execute("CREATE TABLE commitment (source TEXT, source_id TEXT, state TEXT, data TEXT)")
+            db.executemany("INSERT INTO commitment VALUES ('hourly-state.requests', ?, 'open', ?)",
+                           [(key, json.dumps({"link": {"workspace": workspace}} if workspace else {}))
+                            for workspace, key in requests.items()])
+
+        with patch.dict(os.environ, {"ORCA_BOARD_DB": str(board)}):
+            code, report = self.call("requests-needing-owner", "--from", str(scan_json))
+
+        self.assertEqual(code, 0)
+        self.assertEqual({request["id"] for request in report["needs_owner"]},
+                         {requests[workspace] for workspace in ("app/over", "app/gone", None)})
+
     def test_issue_worker_checks_the_repository_qualified_attachment(self) -> None:
         checkout = hourly_state.checkout_of({
             "path": "/w/fork-app", "environment": "mac", "git": {"github": "fork/app"},
