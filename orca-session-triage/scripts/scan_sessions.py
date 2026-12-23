@@ -385,13 +385,15 @@ JST = timezone(timedelta(hours=9))
 def last_lines(path: Path, count: int) -> list[bytes]:
     with path.open("rb") as handle:
         start = handle.seek(0, os.SEEK_END)
-        tail = b""
-        while start > 0 and tail.count(b"\n") <= count:
+        chunks: list[bytes] = []
+        newlines = 0
+        while start > 0 and newlines <= count:
             size = min(TAIL_CHUNK, start)
             start -= size
             handle.seek(start)
-            tail = handle.read(size) + tail
-    return tail.splitlines()[-count:]
+            chunks.append(handle.read(size))
+            newlines += chunks[-1].count(b"\n")
+    return b"".join(reversed(chunks)).splitlines()[-count:]
 
 
 def last_entry_at(path: Path) -> datetime | None:

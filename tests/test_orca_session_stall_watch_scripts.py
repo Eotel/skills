@@ -620,6 +620,7 @@ class RecoveryTests(unittest.TestCase):
             def run() -> list[str]:
                 parsed.clear()
                 killed_before_close = SummaryCache(root / "summaries.sqlite3")
+                self.addCleanup(killed_before_close.close)
                 fresh = stall.refreshed([row("quiet"), row("talking")], NOW, killed_before_close)
                 return [lane["claude"]["final_text"] for lane in fresh]
 

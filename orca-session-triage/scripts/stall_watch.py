@@ -13,8 +13,8 @@ run      reads the newest saved scan (~/.cache/orca-session-triage/reads/*/scan.
          ~/.local/share/eotel-harness/current/bin/orca_board_commitments.py check when that command exists. Every signal is kept in
          ~/.cache/orca-session-triage/work-checks.json, and one already there (same work, signal, and fingerprint)
          is never sent again. A transcript or rollout unchanged since an earlier run is not parsed again: its summary
-         is kept in ~/.cache/orca-session-triage/transcript-summaries.sqlite3. --dry-run prints the ask and records
-         no signal.
+         is kept in ~/.cache/orca-session-triage/transcript-summaries.sqlite3. --dry-run prints the ask and writes
+         nothing.
 replay   judges a saved scan at a past moment from the records as they stood then (inbox, answers, sends, holds),
          with no process, forge, or GitHub read, and prints one line per signal. It writes nothing.
 stopped-at prints, per worktree path, when its agent last did anything and how that was measured (lanes-idle).
@@ -71,7 +71,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -1370,7 +1370,7 @@ def run(args: argparse.Namespace) -> int:
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"stall_watch: 記録を読めません: {exc}", file=sys.stderr)
         return 1
-    with closing(SummaryCache(SUMMARIES)) as summaries:
+    with nullcontext() if args.dry_run else closing(SummaryCache(SUMMARIES)) as summaries:
         fresh = refreshed(rows, now, summaries)
     checks = load_checks()
     cache = {item["watcher_pr"]: "MERGED" for item in checks if item.get("watcher_pr")}
@@ -1437,7 +1437,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command", required=True)
     run_parser = commands.add_parser("run", help="judge the newest scan and send new signals")
     run_parser.add_argument("--scan", help="a saved scan.json instead of the newest one")
-    run_parser.add_argument("--dry-run", action="store_true", help="print the ask and record no signal")
+    run_parser.add_argument("--dry-run", action="store_true", help="print the ask and write nothing")
     replay_parser = commands.add_parser("replay", help="judge a saved scan at a past moment and print the signals")
     replay_parser.add_argument("--scan", required=True)
     replay_parser.add_argument("--now", required=True, help="the moment, as ISO 8601 with an offset")
