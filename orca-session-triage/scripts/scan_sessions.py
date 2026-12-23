@@ -1186,11 +1186,13 @@ def unwrapped_screen_lines(screen: dict) -> list[str]:
     return unwrapped
 
 
-AGY_WORKING_STATUS = "esc to cancel"
+AGY_WORKING_FOOTER = re.compile(r"\s*esc to cancel\b")
+AGY_FOOTER_LINES = 3
 
 
-def agy_working_line(line: str) -> bool:
-    return AGY_WORKING_STATUS in line.lower()
+def shows_agy_working_footer(lines: list[str]) -> bool:
+    footer = [line for line in lines if line.strip()][-AGY_FOOTER_LINES:]
+    return any(AGY_WORKING_FOOTER.match(line) for line in footer)
 
 
 def agy_limit_notice(lines: list[str]) -> str | None:
@@ -1198,7 +1200,7 @@ def agy_limit_notice(lines: list[str]) -> str | None:
         line = line.strip()
         if AGY_LIMIT.match(line):
             return line
-        if line.startswith(("●", "○", "•", "⏺")) or agy_working_line(line):
+        if line.startswith(("●", "○", "•", "⏺")) or "esc to cancel" in line.lower():
             break
     return None
 

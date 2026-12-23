@@ -81,6 +81,8 @@ REPORT_ARTIFACT_FIELDS = {
     "waiting": (("確認待ちの理由", "reason"), ("次の担当", "next_owner"), ("途中報告案", "interim_report")),
 }
 REPORT_GENERATION_DELAY_LABELS = {"failed": "生成の失敗理由", "deferred": "生成の繰越理由"}
+REPORT_TEXT_MISSING = "最終報告への"
+GENERATION_UNCHECKED = "最新の入力に対する生成・検査"
 
 
 @dataclass(frozen=True)
@@ -451,21 +453,25 @@ def _report_contains_text(report_text: str, required_text: object) -> bool:
     return all(line in normalized_report for line in substantive_lines)
 
 
+def lacks_report_text(evaluation: ItemEvaluation) -> bool:
+    return any(reason.startswith(REPORT_TEXT_MISSING) or reason == GENERATION_UNCHECKED for reason in evaluation.missing)
+
+
 def validate_report_content(key: str, artifact: object, key_blocks: Mapping[str, str]) -> list[str]:
     if not isinstance(artifact, dict):
         return []
     block = key_blocks.get(key, "")
     kind = artifact.get("kind")
     if kind == "reply_draft":
-        return [] if _report_contains_text(block, artifact.get("draft")) else ["最終報告への回答案の記載"]
+        return [] if _report_contains_text(block, artifact.get("draft")) else [f"{REPORT_TEXT_MISSING}回答案の記載"]
     if kind == "waiting":
         missing: list[str] = []
         if not _report_contains_text(block, artifact.get("reason")):
-            missing.append("最終報告への確認待ちの理由の記載")
+            missing.append(f"{REPORT_TEXT_MISSING}確認待ちの理由の記載")
         if not _report_contains_text(block, artifact.get("next_owner")):
-            missing.append("最終報告への次の担当の記載")
+            missing.append(f"{REPORT_TEXT_MISSING}次の担当の記載")
         if not _report_contains_text(block, artifact.get("interim_report")):
-            missing.append("最終報告への途中報告案の記載")
+            missing.append(f"{REPORT_TEXT_MISSING}途中報告案の記載")
         return missing
     return []
 
@@ -684,7 +690,7 @@ def evaluate_item(
     generation_delayed = generation.get("status") in ("failed", "deferred")
     missing = [*artifact_missing, *presentation_missing]
     if generation_delayed and isinstance(artifact, dict) and artifact.get("recorded_by") == GENERATED_DRAFT_AUTHOR:
-        missing.append("最新の入力に対する生成・検査")
+        missing.append(GENERATION_UNCHECKED)
     generation_delay_reported = (
         generation_delayed
         and key_blocks is not None and _report_contains_text(key_blocks.get(key, ""), generation.get("reason"))
@@ -1111,12 +1117,12 @@ def render_report_section(
         item = queue_items.get(key, {})
         summary = rows.get(key, item)
         lines.append(f"- **{key}** {summary.get('kind') or ''}".rstrip())
-        for label, field in REPORT_ROW_FIELDS:
-            if summary.get(field) != "-":
-                lines += _report_field_lines(label, summary.get(field))
         if key in excluded_reasons:
             lines += _report_field_lines("決定", excluded_reasons[key])
             continue
+        for label, field in REPORT_ROW_FIELDS:
+            if summary.get(field) != "-":
+                lines += _report_field_lines(label, summary.get(field))
         raw_artifact = item.get("artifact")
         artifact: dict[str, Any] = raw_artifact if isinstance(raw_artifact, dict) else {}
         for label, field in REPORT_ARTIFACT_FIELDS.get(str(artifact.get("kind")), ()):

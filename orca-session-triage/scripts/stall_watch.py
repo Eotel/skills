@@ -58,7 +58,8 @@ When the agent last did anything: Claude's newest transcript entry (the newest c
 newest assistant message in its rollout, Antigravity's newest transcript entry (the conversations whose workspace_uris
 in ~/.gemini/antigravity-cli/conversation_summaries.db name the worktree), else the board's done time for the agent,
 else the lane's last report; never Orca's lastOutputAt, which a status line redraws every 30 seconds. An Antigravity
-tab of a lane with no such transcript on this Mac counts as working now while its screen shows the working line.
+tab of a lane with no such transcript on this Mac counts as working now while the footer of its screen starts with
+"esc to cancel"; on another Mac, so does a tab with no agent name in a lane where no tab has one.
 
 Exit status: 0 the check finished, 1 a record could not be read or the inbox write failed, 2 bad arguments.
 """
@@ -377,7 +378,7 @@ def newest_antigravity_entry_at(transcript: Path) -> datetime | None:
 
 def shows_antigravity_working(screen: dict) -> bool:
     lines = scan.unwrapped_screen_lines(screen)
-    return scan.agy_limit_notice(lines) is None and any(scan.agy_working_line(line) for line in lines)
+    return scan.agy_limit_notice(lines) is None and scan.shows_agy_working_footer(lines)
 
 
 def moved_since(act: Activity, moment: datetime) -> bool:
@@ -1176,7 +1177,7 @@ def newest_scan() -> Path | None:
 
 def refreshed(rows: list[dict], now: datetime) -> list[dict]:
     """This Mac's rows with their transcripts, rollouts, background jobs, and API stop read again; an Antigravity
-    tab of a row with no Antigravity transcript here has its screen read for the working line."""
+    tab of a row with no Antigravity transcript here has its screen read for the working footer."""
     local = [row for row in rows if not row.get("environment") and row.get("path")]
     paths = [row["path"] for row in local]
     projects = HOME / ".claude/projects"
@@ -1198,8 +1199,10 @@ def refreshed(rows: list[dict], now: datetime) -> list[dict]:
     def unmatched_antigravity_tabs(row: Mapping) -> list[str]:
         if not row.get("environment") and row.get("path") in antigravity:
             return []
-        return [term["handle"] for term in row.get("terminals") or []
-                if term.get("agent") == "antigravity" and term.get("handle")]
+        terminals = [term for term in row.get("terminals") or [] if term.get("handle")]
+        unnamed_lane = bool(row.get("environment")) and not any(term.get("agent") for term in terminals)
+        return [term["handle"] for term in terminals
+                if term.get("agent") == "antigravity" or unnamed_lane and not term.get("agent")]
 
     unmatched_tabs = [{"handle": tab, "_environment": row.get("environment")}
                       for row in rows for tab in unmatched_antigravity_tabs(row)]

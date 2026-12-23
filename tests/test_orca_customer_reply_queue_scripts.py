@@ -796,10 +796,21 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                         *shlex.split(command[0])[1:], "--decisions", str(decisions_log),
                     ]), 0)
                 report = f"## 定時の最終報告\n\n{out.getvalue()}\n## GitHub\n- 異常なし\n"
+                self.assertIn("- **DEMO-3** 返信\n  - 決定: 除外: こちらで返信する\n- **DEMO-4**", report)
                 self.assertIsNone(stop_check.customer_reply_reason(
                     {"session_id": "s-render", "cwd": "/w/triage", "last_assistant_message": report},
                     orca, root / "s-render",
                 ), report)
+
+                document = json.loads(queue_path.read_text(encoding="utf-8"))
+                next(item for item in document["queue"] if item["key"] == "DEMO-2")["presentation"] = None
+                queue_path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+                unpresented = stop_check.customer_reply_reason(
+                    {"session_id": "s-render", "cwd": "/w/triage", "last_assistant_message": report},
+                    orca, root / "s-render",
+                )
+                self.assertIn("DEMO-2（不足: 三浦さんへの提示記録）", unpresented or "")
+                self.assertNotIn("render --file", unpresented or "")
 
 
 if __name__ == "__main__":
