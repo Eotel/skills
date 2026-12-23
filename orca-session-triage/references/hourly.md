@@ -429,9 +429,9 @@ exceptions of every registered project: requests with no issue (`unfiled`),
 started work with no movement for 48 hours (`stale`), and trackers that
 disagree with a done report (`mismatch`). The standard output gives the total
 and each count that rose since the last successful read. Put both in the
-hourly report. For a count that rose, `project-status <project>` lists the
-rows, each with the command that resolves it. Resolve what the lead can before
-asking the user. `unmatched` holds the requests with no project.
+hourly report. For a count that rose, run `project-status <project> --json`:
+each row under `起票漏れ`, `stale`, and `完了の食い違い` has the command that
+resolves it in `fix`. Resolve what the lead can before asking the user. `unmatched` holds the requests with no project.
 
 ### ask と tracker 差分の送達記録
 

@@ -13176,7 +13176,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(sum(name == "topic" for name, _ in calls), 1)
             self.assertEqual(results["scan"]["retry"]["exit_code"], 0)
             self.assertEqual(results["stale-asks"]["exit_code"], 0)
-            for name in ("tracker-gaps", "asana99-status", "backlog-watch"):
+            for name in ("tracker-gaps", "asana99-status", "backlog-watch", "project-exceptions"):
                 self.assertEqual(results[name]["compared_to"], str(old.resolve()))
             self.assertCountEqual(results["backlog-watch"]["changes"]["new"],
                                   ["返信 NEW-1 New issue", "相手に頼んだのに自分が担当 未確認（requested_actions が無い）"])
@@ -13191,6 +13191,8 @@ class HourlyReadTests(unittest.TestCase):
             self.assertIn("DEMO-10 期限間近 2026-11-21（あと3日）", out.getvalue())
             self.assertIn("DEMO-10 期限変更 2026-11-19 → 2026-11-21（Aki 2026-11-18T10:00:00+09:00）", out.getvalue())
             self.assertIn("例外 9 件（前回 7 件）", out.getvalue())
+            self.assertIn("demo mismatch +2", out.getvalue())
+            self.assertIn("案件なし +1", out.getvalue())
             self.assertEqual(results["project-exceptions"]["changes"]["increased"],
                              {"demo mismatch": 2, "案件なし": 1})
             owners = results["requests-needing-owner"]
