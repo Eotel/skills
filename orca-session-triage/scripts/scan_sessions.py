@@ -1186,12 +1186,20 @@ def unwrapped_screen_lines(screen: dict) -> list[str]:
     return unwrapped
 
 
+# The status line Antigravity shows while its turn runs ("Thinking… (3s · esc to cancel)").
+AGY_WORKING = "esc to cancel"
+
+
+def agy_working_line(line: str) -> bool:
+    return AGY_WORKING in line.lower()
+
+
 def agy_limit_notice(lines: list[str]) -> str | None:
     for line in reversed(lines):
         line = line.strip()
         if AGY_LIMIT.match(line):
             return line
-        if line.startswith(("●", "○", "•", "⏺")) or "esc to cancel" in line.lower():
+        if line.startswith(("●", "○", "•", "⏺")) or agy_working_line(line):
             break
     return None
 
