@@ -1146,7 +1146,7 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
     reasons: list[str] = []
     if not queue_evaluation.backlog_ok or queue_evaluation.report_blockers:
         report_evaluation = customer_reply_queue.QueueEvaluation(
-            tuple(item for item in queue_evaluation.items if not item.generation_delay_reported),
+            tuple(item for item in queue_evaluation.items if not item.excused_by_reported_delay),
             backlog_ok=queue_evaluation.backlog_ok,
         )
         reasons.append(customer_reply_queue.format_pending_message(report_evaluation, path))

@@ -97,6 +97,7 @@ MIURA_OWNER = re.compile(r"三浦|miura", re.IGNORECASE)
 LEAD_OWNER = re.compile(r"指揮|triage-lead", re.IGNORECASE)
 ANSWERED_WAITS_ON_MIURA = "決定済み・実行待ちの依頼の次の担当（三浦さんではなく実行する担当）"
 HANDOFF_REQUIRED = "指揮あての ask の ID（--lead-ask）か、起動した担当の作業場名（--lane）"
+UNASSIGNED_EXECUTOR = "指揮（実行する担当の割り当て）"
 HANDOFF_NOT_FOUND = {
     "lead_ask": "指揮あての ask（{ref}）を受信箱で確認できません",
     "worktree": "起動した担当の作業場（{ref}）を Orca で確認できません",
@@ -115,6 +116,11 @@ class ItemEvaluation:
     excluded_reason: str | None = None
     generation_delay_reported: bool = False
     generation_delayed: bool = False
+    undecided: bool = False
+
+    @property
+    def excused_by_reported_delay(self) -> bool:
+        return self.generation_delay_reported and not self.undecided
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,7 +161,7 @@ class QueueEvaluation:
 
     @property
     def report_blockers(self) -> tuple[ItemEvaluation, ...]:
-        return tuple(item for item in self.pending if not item.generation_delay_reported)
+        return tuple(item for item in self.pending if not item.excused_by_reported_delay)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -545,7 +551,12 @@ def lead_ask_exists(ref: str) -> bool:
         return False
     withdrawn = inbox_read.withdrawal_times(entries)
     return any(item.get("kind") == "ask" and isinstance(item.get("id"), str) and inbox_read.names(item["id"], ref)
-               and item["id"] not in withdrawn for item in entries)
+               and item["id"] not in withdrawn and not _addressed_to_miura_only(item) for item in entries)
+
+
+def _addressed_to_miura_only(ask: Mapping[str, Any]) -> bool:
+    waits_on = str(ask.get("waits_on") or "")
+    return bool(MIURA_OWNER.search(waits_on)) and not LEAD_OWNER.search(waits_on)
 
 
 def _orca_worktrees(orca: str) -> Iterator[dict[str, Any]]:
@@ -783,7 +794,8 @@ def evaluate_item(
     )
     generation = item.get("generation") or {}
     generation_delayed = generation.get("status") in ("failed", "deferred")
-    missing = [*artifact_missing, *presentation_missing, *decision_missing(item, artifact, handoff_exists)]
+    decision_gaps = decision_missing(item, artifact, handoff_exists)
+    missing = [*artifact_missing, *presentation_missing, *decision_gaps]
     if generation_delayed and isinstance(artifact, dict) and artifact.get("recorded_by") == GENERATED_DRAFT_AUTHOR:
         missing.append("最新の入力に対する生成・検査")
     generation_delay_reported = (
@@ -799,6 +811,7 @@ def evaluate_item(
         presentation_channel=channel,
         generation_delay_reported=generation_delay_reported,
         generation_delayed=generation_delayed,
+        undecided=bool(decision_gaps),
     )
 
 
@@ -1125,7 +1138,8 @@ def record_answer(
     if not is_substantive_text(answer.get("text")):
         raise ValueError("三浦さんの回答の原文を指定してください")
     answered_at = answer.get("answered_at") or stamp
-    if scan_sessions.parse_time(answered_at) is None:
+    answered = scan_sessions.parse_time(answered_at)
+    if answered is None:
         raise ValueError(f"不正な時刻です: {answered_at}")
     with retro.locked(target_path.with_suffix(".lock")):
         document = _read_queue_document(target_path)
@@ -1133,8 +1147,17 @@ def record_answer(
         target = next((item for item in queue if item.get("key") == key), None)
         if target is None:
             raise KeyError(f"{key} は顧客依頼キューにありません")
+        request_at = item_request_time(target)[0]
+        if request_at is not None and answered < request_at:
+            raise ValueError(f"{key}: 回答の時刻（{answered_at}）が顧客の依頼より前です。"
+                             "新しい依頼への回答を三浦さんに確認してください")
+        executor = (answer.get("executor") or "").strip()
         target["miura_answer"] = {"text": answer["text"].strip(), "answered_at": answered_at,
-                                  "executor": (answer.get("executor") or "").strip(), "recorded_at": stamp}
+                                  "executor": executor, "recorded_at": stamp}
+        artifact = target.get("artifact")
+        if isinstance(artifact, dict) and _waits_on_miura(artifact):
+            target["artifact"] = {**artifact, "next_owner": executor or UNASSIGNED_EXECUTOR, "recorded_at": stamp}
+            target["presentation"] = None
         target["updated_at"] = stamp
         _refresh_document(document, decisions, orca=orca)
         retro.atomic_text(target_path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")

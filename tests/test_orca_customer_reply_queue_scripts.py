@@ -720,6 +720,14 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             code, _ = run_cli("answer", "--file", str(first_path), *shared, "--text", "この内容で返信してください。",
                               "--answered-at", "2026-12-22T09:46:00+09:00", "--executor", "repo/lane-1")
             self.assertEqual(code, 0)
+            code, stale = run_cli("answer", "--file", str(first_path), *shared, "--text", "前の依頼への回答です。",
+                                  "--answered-at", "2026-12-21T10:00:00+09:00")
+            self.assertEqual(code, 1)
+            self.assertIn("依頼より前", stale)
+            rendered_first = run_cli("render", "--file", str(first_path), "--decisions", str(decisions_log))[1]
+            self.assertIn("  - 次の担当: repo/lane-1", rendered_first)
+            self.assertNotIn("次の担当: 三浦さん", rendered_first)
+            self.assertEqual(run_cli("present", "--file", str(first_path), *shared, "--channel", "report")[0], 0)
 
             second_path = root / "run-2" / "customer-reply-candidates.json"
             second_path.parent.mkdir()
@@ -731,6 +739,8 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("  - 三浦さんの回答（決定済み・実行待ち）: この内容で返信してください。", rendered)
             self.assertIn("  - 実行する担当: repo/lane-1", rendered)
+            self.assertNotIn("次の担当: 三浦さん", rendered)
+            self.assertEqual(run_cli("present", "--file", str(second_path), *shared, "--channel", "report")[0], 0)
 
             code, refusal = run_cli("record", "--file", str(second_path), *shared, *waiting_on_miura)
             self.assertEqual(code, 1)
@@ -753,8 +763,10 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             decisions_log = root / "lead-decisions.jsonl"
             decisions_log.write_text("", encoding="utf-8")
             inbox = root / "triage-inbox.jsonl"
-            inbox.write_text(json.dumps({"id": "aaaaaaaa-1111", "kind": "ask", "text": "確認の担当を立ててください"},
-                                        ensure_ascii=False) + "\n", encoding="utf-8")
+            inbox.write_text("".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in (
+                {"id": "aaaaaaaa-1111", "kind": "ask", "text": "確認の担当を立ててください"},
+                {"id": "cccccccc-3333", "kind": "ask", "waits_on": "三浦さん", "text": "返信してよいですか"},
+            )), encoding="utf-8")
             orca = fake_worktree_orca(root, [{"repo": "repo", "path": "/w/repo/lane-9"}])
             queue_path = root / "customer-reply-candidates.json"
             queue_path.write_text(json.dumps(customer_reply_queue.build_document(
@@ -773,12 +785,13 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                 self.assertIn("--lane", refusal)
 
                 outcomes = {}
-                for handoff in (("--lead-ask", "aaaaaaaa"), ("--lead-ask", "bbbbbbbb"),
+                for handoff in (("--lead-ask", "aaaaaaaa"), ("--lead-ask", "bbbbbbbb"), ("--lead-ask", "cccccccc"),
                                 ("--lane", "repo/lane-9"), ("--lane", "repo/lane-0")):
                     self.assertEqual(run_cli(*record, *handoff)[0], 0)
                     outcomes[handoff] = run_cli(*check)[0]
 
             self.assertEqual(outcomes, {("--lead-ask", "aaaaaaaa"): 0, ("--lead-ask", "bbbbbbbb"): 1,
+                                        ("--lead-ask", "cccccccc"): 1,
                                         ("--lane", "repo/lane-9"): 0, ("--lane", "repo/lane-0"): 1})
 
     def test_the_stop_hook_rechecks_a_new_answer_and_a_hand_off_to_a_missing_lane(self) -> None:
@@ -792,9 +805,11 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             folder = reads / "20261222T000244Z-hand"
             folder.mkdir(parents=True)
             queue_path = folder / "customer-reply-candidates.json"
-            queue_path.write_text(json.dumps(customer_reply_queue.build_document(
-                pane=pane, rows=[reply_row("DEMO-1", "comment-1")], now=started, run_dir=folder.name,
-                run_started=started), ensure_ascii=False), encoding="utf-8")
+            document = customer_reply_queue.build_document(
+                pane=pane, rows=[reply_row("DEMO-1", "comment-1"), reply_row("DEMO-2", "comment-2")], now=started,
+                run_dir=folder.name, run_started=started)
+            document["queue"][1]["generation"] = {"status": "deferred", "reason": "生成の上限のため次の回に繰り越します。"}
+            queue_path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
             decisions_log = root / "lead-decisions.jsonl"
             decisions_log.write_text("", encoding="utf-8")
             shown = {"channel": "ask_user_question"}
@@ -804,25 +819,32 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                  "interim_report": "確認を進めております。"},
                 presentation=shown, now=recorded_at,
             )
-            hook = {"session_id": "s-hand", "cwd": "/w/triage", "last_assistant_message": "### 顧客への未返信\n- DEMO-1"}
+
+            def stop_reason() -> str:
+                report = run_cli("render", "--file", str(queue_path), "--decisions", str(decisions_log))[1]
+                hook = {"session_id": "s-hand", "cwd": "/w/triage", "last_assistant_message": report}
+                return stop_check.customer_reply_reason(hook, orca, root / "s-hand") or ""
 
             with (patch.dict(os.environ, {"ORCA_PANE_KEY": pane, "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
                   patch.object(hourly_state, "DEFAULT_READS", reads),
                   patch.object(stop_check.lead_decisions, "DEFAULT_LOG", decisions_log)):
-                self.assertIsNone(stop_check.customer_reply_reason(hook, orca, root / "s-hand"))
+                self.assertEqual(stop_reason(), "")
 
                 customer_reply_queue.record_answer(queue_path, "DEMO-1", {"text": "この内容で返信してください。"},
                                                    now=recorded_at)
-                self.assertIn("--lead-ask", stop_check.customer_reply_reason(hook, orca, root / "s-hand") or "")
+                self.assertIn("--lead-ask", stop_reason())
 
                 customer_reply_queue.record_presentation(queue_path, ["DEMO-1"], shown, now=recorded_at,
                                                          handoff={"worktree": "repo/lane-0"})
-                self.assertIn("Orca で確認できません",
-                              stop_check.customer_reply_reason(hook, orca, root / "s-hand") or "")
+                self.assertIn("Orca で確認できません", stop_reason())
 
                 customer_reply_queue.record_presentation(queue_path, ["DEMO-1"], shown, now=recorded_at,
                                                          handoff={"worktree": "repo/lane-9"})
-                self.assertIsNone(stop_check.customer_reply_reason(hook, orca, root / "s-hand"))
+                self.assertEqual(stop_reason(), "")
+
+                customer_reply_queue.record_answer(queue_path, "DEMO-2", {"text": "繰り越さず返信してください。"},
+                                                   now=recorded_at)
+                self.assertIn("DEMO-2（不足", stop_reason())
 
     def test_recovered_orca_run_started_matches_between_cli_and_stop_hook(self) -> None:
         orca_started = datetime(2026, 12, 22, 0, 0, 0, tzinfo=timezone.utc)   # 09:00 JST
