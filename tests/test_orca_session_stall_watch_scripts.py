@@ -904,8 +904,12 @@ class RunTests(unittest.TestCase):
         return asked
 
     def test_a_signal_the_board_did_not_take_is_sent_to_it_again_without_another_ask(self) -> None:
-        asked = [self.run_with_board(NOW + timedelta(minutes=15 * number), fails) for number, fails in enumerate((
-            {"answer_undelivered": "timeout"}, {"answer_undelivered": "refused"}, {}, {}))]
+        asked = [self.run_with_board(NOW, {"answer_undelivered": "timeout"})]
+        with (self.dir / "answers.jsonl").open("a") as answers:
+            answers.write(json.dumps({"id": json.loads(self.inbox.read_text().splitlines()[-1])["id"],
+                                      "ts": "2026-11-16T10:50:00+09:00", "how": "send"}) + "\n")
+        asked += [self.run_with_board(NOW + timedelta(minutes=15 * number), fails) for number, fails in enumerate((
+            {"answer_undelivered": "refused"}, {}, {}), 1)]
 
         self.assertEqual(asked, [["answer_undelivered", "idle_after_report"], ["answer_undelivered"],
                                  ["answer_undelivered"], []])

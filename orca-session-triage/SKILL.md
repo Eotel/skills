@@ -300,7 +300,8 @@ Before assigning new work or sending additional instructions to a lane, apply
   `stall-watch`; each is kept in `~/.cache/orca-session-triage/work-checks.json`
   and, when the board offers `orca_board_commitments.py check`, in its
   work_check table, and is never sent to the lead twice. One the board did not
-  take goes to the board again on later runs while it stands. A stopped lane's signal names its
+  take goes to the board again on later runs while it stands and nobody closed
+  its ask. A stopped lane's signal names its
   recovery by cause, and a work recovered twice gets replanning instead
   (`references/next-step.md`, Recovering a stopped lane). The lead recovers
   the lane as the signal says (`send … --ask <id>` or `spawn-lane`) or closes
