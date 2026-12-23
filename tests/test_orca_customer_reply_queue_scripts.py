@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -705,6 +707,99 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             synced = json.loads(queue_path.read_text(encoding="utf-8"))
             self.assertEqual(synced["run_started_source"], "orca")
             self.assertEqual(synced["run_started_at"], orca_started.isoformat())
+
+    def test_rejection_names_the_render_command_whose_output_passes_the_stop_hook(self) -> None:
+        started = datetime(2026, 12, 22, 0, 2, 0, tzinfo=timezone.utc)
+        recorded_at = datetime(2026, 12, 22, 0, 10, 0, tzinfo=timezone.utc)
+        pane = "hourly-render-pane"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            orca = fake_orca(root, pane, started)
+            reads = root / "reads"
+            folder = reads / "20261222T000244Z-render"
+            folder.mkdir(parents=True)
+            queue_path = folder / "customer-reply-candidates.json"
+            decisions_log = root / "lead-decisions.jsonl"
+            decisions_log.write_text(
+                json.dumps({"id": "d-render", "decision": "customer-reply-exclude:backlog:DEMO-3",
+                            "answer": "除外: こちらで返信する", "decided_at": "2026-12-21T09:00:00+00:00"},
+                           ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            decisions = customer_reply_queue.load_decisions(decisions_log)
+            doc = customer_reply_queue.build_document(
+                pane=pane,
+                rows=[
+                    *({"key": f"DEMO-{number}", "kind": "返信", "request": "2026/12/21 16:24（16時間）",
+                       "request_id": f"comment-{number}", "request_at": "2026-12-21T16:24:00+09:00",
+                       "request_at_precision": "minute", "owner": "repo/lane-2", "answer": "-"}
+                      for number in range(1, 6)),
+                    {"key": "DEMO-6", "kind": "担当確認", "request": "2026/12/21 17:42（15時間20分）",
+                     "owner": "担当なし", "answer": "-"},
+                    {"key": "DEMO-7", "kind": "担当なし（起票から 16 時間）",
+                     "request": "起票 2026/12/21 16:53（16時間）", "owner": "担当なし", "answer": "-"},
+                ],
+                now=started,
+                run_dir=folder.name,
+                decisions=decisions,
+                run_started=started,
+            )
+            delays = {
+                "DEMO-4": {"status": "failed", "reason": "Codex の生成または返信案の検査がタイムアウトしました。"},
+                "DEMO-5": {"status": "deferred", "reason": "この回の Codex 起動件数の上限に達しました。"},
+            }
+            for item in doc["queue"]:
+                if item["key"] in delays:
+                    item["generation"] = delays[item["key"]]
+            queue_path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            customer_reply_queue.record_artifact(
+                queue_path,
+                "DEMO-1",
+                {"kind": "reply_draft",
+                 "draft": "ご担当者様\n\nDEMO-2 の件と合わせてご連絡します。\n## 添付資料\n"
+                          "- 仕様書を 1 件添付しました。\n**ご確認をお願いします。**"},
+                decisions=decisions,
+                presentation={"channel": "report"},
+                now=recorded_at,
+            )
+            customer_reply_queue.record_artifact(
+                queue_path,
+                "DEMO-2",
+                {"kind": "waiting", "reason": "ステージング検証の結果待ちです。", "next_owner": "repo/lane-2",
+                 "interim_report": "現在ステージング環境で確認を進めております。\n結果が出次第ご連絡いたします。"},
+                decisions=decisions,
+                presentation={"channel": "report"},
+                now=recorded_at,
+            )
+            paraphrased = (
+                "## 顧客への未返信\n"
+                "- DEMO-1: 仕様書を添付した旨の回答案を作成済み\n"
+                "- DEMO-2: ステージングの結果待ち。次は lane-2\n"
+                "- DEMO-3: 除外済み\n"
+                "- DEMO-4・DEMO-5: 返信案の生成を次回に繰越\n"
+                "- DEMO-6: 担当確認\n"
+                "- DEMO-7: 担当なし\n"
+            )
+
+            with (patch.dict(os.environ, {"ORCA_PANE_KEY": pane, "ORCA_WORKTREE_ID": "repo1::/w/triage"}),
+                  patch.object(hourly_state, "DEFAULT_READS", reads),
+                  patch.object(stop_check.lead_decisions, "DEFAULT_LOG", decisions_log)):
+                blocked = stop_check.customer_reply_reason(
+                    {"session_id": "s-render", "cwd": "/w/triage", "last_assistant_message": paraphrased},
+                    orca, root / "s-render",
+                )
+                command = re.search(r"\S*customer_reply_queue\.py render --file \S+", blocked or "")
+                if command is None:
+                    self.fail(blocked)
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(customer_reply_queue.main([
+                        *shlex.split(command[0])[1:], "--decisions", str(decisions_log),
+                    ]), 0)
+                report = f"## 定時の最終報告\n\n{out.getvalue()}\n## GitHub\n- 異常なし\n"
+                self.assertIsNone(stop_check.customer_reply_reason(
+                    {"session_id": "s-render", "cwd": "/w/triage", "last_assistant_message": report},
+                    orca, root / "s-render",
+                ), report)
 
 
 if __name__ == "__main__":

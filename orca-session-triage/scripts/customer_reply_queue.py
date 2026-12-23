@@ -14,6 +14,9 @@ Extends `customer-reply-candidates.json` with a `queue` of customer reply items
 
 `hourly_read.py`, `stop_check.py`, and this CLI all share `evaluate_document`
 so enumeration without artifacts or presentation is judged as `未処理 N 件`.
+`render` prints the `顧客への未返信` section for the final report: every key,
+with each queue item's saved strings laid out so that the report check finds
+them as written.
 """
 
 from __future__ import annotations
@@ -71,6 +74,13 @@ PLACEHOLDER_TEXT = frozenset((
 INVALID_NEXT_OWNERS = PLACEHOLDER_TEXT | frozenset(("担当なし", "担当者なし", "未割り当て"))
 MAX_PREVIOUS_PRESENTATIONS = 10
 GENERATED_DRAFT_AUTHOR = "customer-reply-draft"
+REPORT_SECTION_HEADING = "## 顧客への未返信"
+REPORT_ROW_FIELDS = (("依頼", "request"), ("担当", "owner"), ("記録済みの回答", "answer"))
+REPORT_ARTIFACT_FIELDS = {
+    "reply_draft": (("回答案", "draft"),),
+    "waiting": (("確認待ちの理由", "reason"), ("次の担当", "next_owner"), ("途中報告案", "interim_report")),
+}
+REPORT_GENERATION_DELAY_LABELS = {"failed": "生成の失敗理由", "deferred": "生成の繰越理由"}
 
 
 @dataclass(frozen=True)
@@ -1067,8 +1077,73 @@ def format_pending_message(evaluation: QueueEvaluation, queue_path: Path | None 
     )
 
 
+def _report_field_lines(label: str, saved: object) -> list[str]:
+    lines = saved.splitlines() if isinstance(saved, str) else []
+    if not any(line.strip() for line in lines):
+        return []
+    if len(lines) == 1:
+        return [f"  - {label}: {lines[0].strip()}"]
+    return [f"  - {label}:", *(f"    > {line}".rstrip() for line in lines)]
+
+
+def render_report_section(
+    document: Mapping[str, Any],
+    *,
+    decisions: Mapping[str, lead_decisions.Decision] | None = None,
+    orca: str | None = None,
+) -> str:
+    queue_items = {str(item["key"]): item for item in queue_items_from_document(document)}
+    excluded_reasons = {
+        item.key: item.excluded_reason
+        for item in evaluate_document(document, decisions=decisions, orca=orca).excluded
+    }
+    raw_rows = document.get("rows")
+    rows = {
+        row["key"]: row
+        for row in (raw_rows if isinstance(raw_rows, list) else [])
+        if isinstance(row, dict) and isinstance(row.get("key"), str)
+    }
+    raw_keys = document.get("keys")
+    listed_keys = [key for key in (raw_keys if isinstance(raw_keys, list) else []) if isinstance(key, str)]
+    keys = list(dict.fromkeys((*rows, *queue_items, *listed_keys)))
+    lines = [REPORT_SECTION_HEADING, "", *([] if keys else ["なし"])]
+    for key in keys:
+        item = queue_items.get(key, {})
+        summary = rows.get(key, item)
+        lines.append(f"- **{key}** {summary.get('kind') or ''}".rstrip())
+        for label, field in REPORT_ROW_FIELDS:
+            if summary.get(field) != "-":
+                lines += _report_field_lines(label, summary.get(field))
+        if key in excluded_reasons:
+            lines += _report_field_lines("決定", excluded_reasons[key])
+            continue
+        raw_artifact = item.get("artifact")
+        artifact: dict[str, Any] = raw_artifact if isinstance(raw_artifact, dict) else {}
+        for label, field in REPORT_ARTIFACT_FIELDS.get(str(artifact.get("kind")), ()):
+            lines += _report_field_lines(label, artifact.get(field))
+        raw_generation = item.get("generation")
+        generation: dict[str, Any] = raw_generation if isinstance(raw_generation, dict) else {}
+        lines += _report_field_lines("確認事項", generation.get("human_check"))
+        if delay_label := REPORT_GENERATION_DELAY_LABELS.get(str(generation.get("status"))):
+            lines += _report_field_lines(delay_label, generation.get("reason"))
+    return "\n".join(lines) + "\n"
+
+
+def render_command(queue_path: Path) -> str:
+    return f"{shlex.quote(str(Path(__file__).resolve()))} render --file {shlex.quote(str(queue_path))}"
+
+
 def default_queue_file() -> Path:
     return hourly_state.DEFAULT_READS.expanduser() / "current" / "customer-reply-candidates.json"
+
+
+def _read_queue_document(queue_path: Path) -> dict[str, Any]:
+    document = json.loads(queue_path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError(f"JSON オブジェクトではありません: {queue_path}")
+    if not document.get("run_dir"):
+        document["run_dir"] = queue_path.parent.name
+    return document
 
 
 def _read_text_arg(inline: str | None, file_path: Path | None, label: str) -> str:
@@ -1124,17 +1199,20 @@ def main(argv: list[str] | None = None) -> int:
     pres_p.add_argument("--ref", default="")
     pres_p.add_argument("--summary", default="")
 
+    render_p = sub.add_parser(
+        "render", help="print the 顧客への未返信 section of the final report with the saved strings of every item",
+    )
+    render_p.add_argument("--file", type=Path, default=default_queue_file())
+    render_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
+    render_p.add_argument("--orca", default=default_orca)
+
     args = parser.parse_args(argv)
     decisions = load_decisions(args.decisions)
 
     try:
         queue_path = _resolve_existing_queue_path(args.file)
         if args.command == "check":
-            document = json.loads(queue_path.read_text(encoding="utf-8"))
-            if not isinstance(document, dict):
-                raise ValueError(f"JSON オブジェクトではありません: {queue_path}")
-            if not document.get("run_dir"):
-                document["run_dir"] = queue_path.parent.name
+            document = _read_queue_document(queue_path)
             run_started = scan_sessions.parse_time(args.run_started) if args.run_started else None
             if args.run_started and run_started is None:
                 raise ValueError(f"不正な時刻です: {args.run_started}")
@@ -1153,11 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if evaluation.is_done else 1
 
         if args.command == "list":
-            document = json.loads(queue_path.read_text(encoding="utf-8"))
-            if not isinstance(document, dict):
-                raise ValueError(f"JSON オブジェクトではありません: {queue_path}")
-            if not document.get("run_dir"):
-                document["run_dir"] = queue_path.parent.name
+            document = _read_queue_document(queue_path)
             boundary = effective_run_started(document, orca=args.orca)
             items = queue_items_from_document(document)
             enriched: list[dict[str, Any]] = []
@@ -1217,6 +1291,11 @@ def main(argv: list[str] | None = None) -> int:
             updated = record_presentation(queue_path, args.key, presentation, decisions=decisions, orca=args.orca)
             evaluation = evaluate_document(updated, decisions=decisions, orca=args.orca)
             print(format_pending_message(evaluation, queue_path))
+            return 0
+
+        if args.command == "render":
+            document = _read_queue_document(queue_path)
+            print(render_report_section(document, decisions=decisions, orca=args.orca), end="")
             return 0
     except (OSError, ValueError, KeyError) as error:
         print(f"customer_reply_queue: {error}", file=sys.stderr)
