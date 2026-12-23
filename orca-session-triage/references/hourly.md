@@ -286,8 +286,8 @@ notice, for example) is never an item in the presented records.
 At the start, run
 `~/.claude/skills/orca-session-triage/scripts/hourly_read.py`.
 It runs cleanup, lead-state, open-asks, unanswered decisions, pending hourly
-state, the last handoff, scan, backlog-watch, Asana status, topic checks, and
-tracker gaps in parallel. After a successful scan it runs stale-asks,
+state, the last handoff, scan, backlog-watch, Asana status, topic checks,
+tracker gaps, and project exceptions in parallel. After a successful scan it runs stale-asks,
 requests-needing-owner, and pr-followups against that scan. Each invocation
 prints its unique directory under `~/.cache/orca-session-triage/reads`
 and writes `results.json` there; its last line prints that path and shape.
@@ -423,6 +423,15 @@ With a Harness release whose `project-status --gaps --json` returns
 to three days away, and deadline changes made by someone else in the last
 24 hours. Use these alerts in the hourly report. Route tracker fixes from
 the `gaps` rows.
+
+`project-exceptions.json` (`project-status --portfolio --json`) holds the
+exceptions of every registered project: requests with no issue (`unfiled`),
+started work with no movement for 48 hours (`stale`), and trackers that
+disagree with a done report (`mismatch`). The standard output gives the total
+and each count that rose since the last successful read. Put both in the
+hourly report. For a count that rose, `project-status <project>` lists the
+rows, each with the command that resolves it. Resolve what the lead can before
+asking the user. `unmatched` holds the requests with no project.
 
 ### ask と tracker 差分の送達記録
 

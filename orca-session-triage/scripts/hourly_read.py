@@ -17,6 +17,7 @@ safety checks.
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
@@ -66,7 +67,7 @@ SUMMARY_BYTES = 20_000
 PREVIEW_ROWS = 10
 PREVIEW_WIDTH = 200
 PREVIEW_BYTES = 5000
-COMPARE = ("tracker-gaps", "asana99-status", "backlog-watch", "requests-needing-owner")
+COMPARE = ("tracker-gaps", "asana99-status", "backlog-watch", "requests-needing-owner", "project-exceptions")
 BACKLOG_ITEM = re.compile(r"^(?:(?:返信|返信不要|渡し忘れ|担当確認|判定済み) [A-Z][A-Z0-9_]+-\d+\b|相手に頼んだのに自分が担当 未確認)")
 BACKLOG_ELAPSED = re.compile(r" \| (?:\d+時間)?\d+分 \| ")
 BACKLOG_PR_ELAPSED = re.compile(
@@ -256,7 +257,7 @@ def earlier_artifacts(history: list[tuple[Path, dict[str, dict]]], name: str,
             sorted(candidates, key=lambda item: item[0], reverse=True)]
 
 
-def comparison_data(path: Path, name: str) -> dict[str, dict | str]:
+def comparison_data(path: Path, name: str) -> dict[str, dict | str | int]:
     text = path.read_text(encoding="utf-8")
     if name == "backlog-watch":
         return {BACKLOG_PR_ELAPSED.sub(r"\1", BACKLOG_ELAPSED.sub(" | ", line, count=1)): line
@@ -264,6 +265,10 @@ def comparison_data(path: Path, name: str) -> dict[str, dict | str]:
     data = json.loads(text)
     if name == "requests-needing-owner":
         return {row["id"]: row for row in data["needs_owner"]}
+    if name == "project-exceptions":
+        return {"合計": data["exceptions"], "案件なし": len(data["unmatched"]),
+                **{f"{project['name']} {kind}": project["counts"][kind]
+                   for project in data["projects"] for kind in ("unfiled", "stale", "mismatch")}}
     rows = data.get("gaps", []) if isinstance(data, dict) else data
     if name == "tracker-gaps":
         return {row["key"]: row for row in rows}
@@ -383,6 +388,10 @@ def compare_reads(results: list[dict], history: list[tuple[Path, dict[str, dict]
                     source["triage_since"] = (earlier.get("triage_since") if same_case else None) or detected_at
             json_output.emit(document, path)
             result["changes"] = {"new": new, "closed_issues": [item["id"] for item in document["closed_issues"]]}
+        elif name == "project-exceptions":
+            total, before = current.pop("合計"), previous.pop("合計", None)
+            result["changes"] = {"total": total, "previous": before,
+                                 "increased": dict(Counter(current) - Counter(previous)) if previous else {}}
         else:
             result["changes"] = {"new": new, "gone": gone, "changed": changed}
         if name == "backlog-watch":
@@ -616,7 +625,12 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
                 if labels := source.get("triage_labels"):
                     emit(f"  指揮のトリアージ {source['url']} ({', '.join(labels)})")
         emit(f"{name}: compared to {result.get('compared_to') or '前回の成功記録なし'}")
-        if name == "backlog-watch":
+        if name == "project-exceptions":
+            before = "" if changes["previous"] is None else f"（前回 {changes['previous']} 件）"
+            emit(f"  例外 {changes['total']} 件{before}")
+            for key, count in changes["increased"].items():
+                emit(f"  {key} +{count}")
+        elif name == "backlog-watch":
             lines = [f"  {kind}: {row}" for kind, rows in changes.items() for row in rows]
             print_preview(name, lines, Path(result["stdout"]).with_name("results.json"), emit)
         else:
@@ -824,6 +838,7 @@ def tasks_for(args: argparse.Namespace, directory: Path) -> list[ReadTask]:
         ReadTask("asana99-status", [str(tools / "asana99_status.py"), str(asana_file), "--diff"], True, asana_file),
         ReadTask("topic-check", [str(tools / "topic"), "check", "--all", "--drift"]),
         ReadTask("tracker-gaps", [str(tools / "project-status"), "--gaps", "--json"], True),
+        ReadTask("project-exceptions", [str(tools / "project-status"), "--portfolio", "--json"], True),
     ]
 
 
