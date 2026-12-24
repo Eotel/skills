@@ -288,7 +288,8 @@ At the start, run
 `~/.claude/skills/orca-session-triage/scripts/hourly_read.py`.
 It runs cleanup, lead-state, open-asks, unanswered decisions, pending hourly
 state, the last handoff, scan, backlog-watch, Asana status, topic checks,
-tracker gaps, and project exceptions in parallel. After a successful scan it runs stale-asks,
+tracker gaps, project exceptions, and the screen issues waiting on a server
+(`ui-server-waits`) in parallel. After a successful scan it runs stale-asks,
 requests-needing-owner, and pr-followups against that scan. Each invocation
 prints its unique directory under `~/.cache/orca-session-triage/reads`
 and writes `results.json` there; its last line prints that path and shape.
@@ -669,6 +670,14 @@ until the lead observes that its recorded symptom is gone. Then:
 - Send the `tracker-gaps.json` rows in `gaps` to their `workspace` with `send` (on its
   `host`), one message per workspace quoting each row's `text` and `fix`. When
   another lead is appointed, put the rows in the handoff instead.
+- For each `new` key of `ui-server-waits` (`画面の Issue <- サーバーの Issue・PR`), read both and decide
+  whether the screen work waits on that open server item; a mere mention is no wait. For a wait, put the
+  screen Issue, the server item, the reason, and the next date in the report, and tell the server item's
+  lane with `send` (or the lead in the handoff) that a screen waits. Start a lane when the specification
+  is settled and nobody owns the server item. For each `gone` key whose screen Issue is still open, check
+  that the server change runs on devel and whether a comment there already says so. If none does, put a draft
+  naming the fields or APIs the screen can use in the lead's handoff; the lead decides who posts it.
+  `~/.claude/skills/orca-session-triage/scripts/ui_server_waits.py --owner OWNER` lists every current row.
 - Every run, process the "次の一手" rows in asana99_status.py output with the
   asana-pr-review skill, even when its value differences were already judged.
   List 「レビューの番」 rows as PRs waiting for Miura. The shipping workflow
