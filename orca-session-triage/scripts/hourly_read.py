@@ -68,7 +68,8 @@ SUMMARY_BYTES = 20_000
 PREVIEW_ROWS = 10
 PREVIEW_WIDTH = 200
 PREVIEW_BYTES = 5000
-COMPARE = ("tracker-gaps", "asana99-status", "backlog-watch", "requests-needing-owner", "project-exceptions")
+COMPARE = ("tracker-gaps", "asana99-status", "backlog-watch", "requests-needing-owner", "project-exceptions",
+           "ui-server-waits")
 BACKLOG_ITEM = re.compile(r"^(?:(?:返信|返信不要|渡し忘れ|担当確認|判定済み) [A-Z][A-Z0-9_]+-\d+\b|相手に頼んだのに自分が担当 未確認)")
 BACKLOG_ELAPSED = re.compile(r" \| (?:\d+時間)?\d+分 \| ")
 BACKLOG_PR_ELAPSED = re.compile(
@@ -79,7 +80,7 @@ BACKLOG_READ_FAILURE = re.compile(r"backlog API.{0,30}(?:fail|失敗|取得で�
                                  r"failed to read.{0,30}backlog", re.IGNORECASE)
 ISSUE_LINK = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
 GH_READS = {"scan", "backlog-watch", "asana99-status", "topic-check", "requests-needing-owner", "pr-followups",
-            "close-finished", "rm-check-batch"}
+            "close-finished", "rm-check-batch", "ui-server-waits"}
 REPLY_ROW = re.compile(r"^(返信|担当確認) ([A-Z][A-Z0-9_]*-\d+)\b")
 BACKLOG_KEY = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
 CURRENT_DEADLINE = re.compile(r"^期限(?:超過|は今日|間近) (\d{4}-\d{2}-\d{2})\b")
@@ -271,7 +272,7 @@ def comparison_data(path: Path, name: str) -> dict[str, dict | str | int]:
                 **{f"{project['name']} {kind}": project["counts"][kind]
                    for project in data["projects"] for kind in ("unfiled", "stale", "mismatch")}}
     rows = data.get("gaps", []) if isinstance(data, dict) else data
-    if name == "tracker-gaps":
+    if name in ("tracker-gaps", "ui-server-waits"):
         return {row["key"]: row for row in rows}
     return {str(row.get("url") or row.get("task")): row for row in rows}
 
@@ -825,6 +826,7 @@ def tasks_for(args: argparse.Namespace, directory: Path) -> list[ReadTask]:
     lead_file = directory / "lead-state.partial.json"
     asks_file = directory / "open-asks.partial.json"
     asana_file = directory / "asana99-status.partial.json"
+    waits_file = directory / "ui-server-waits.partial.json"
     return [
         ReadTask("cleanup-hourly-tabs", [str(scripts / "cleanup_hourly_tabs.py"),
                  "--workspace", args.workspace, *state, *orca]),
@@ -843,6 +845,8 @@ def tasks_for(args: argparse.Namespace, directory: Path) -> list[ReadTask]:
         ReadTask("tracker-gaps", [str(tools / "project-status"), "--gaps", "--json"], True),
         ReadTask("project-exceptions", [str(tools / "project-status"), "--portfolio", "--json"], True),
         ReadTask("disk-writes", [str(tools / "disk-writes")]),
+        ReadTask("ui-server-waits", [str(scripts / "ui_server_waits.py"), "--owner", args.ui_owner,
+                 "--out", str(waits_file)], True, waits_file),
     ]
 
 
@@ -1172,6 +1176,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"))
     parser.add_argument("--bin-dir", type=Path, default=Path("~/.local/share/eotel-harness/current/bin"),
                         help="installed backlog-watch, asana99_status.py, topic and project-status commands")
+    parser.add_argument("--ui-owner", default=os.environ.get("TRIAGE_UI_OWNER") or "spin-dd",
+                        help="GitHub owner whose screen repositories ui-server-waits reads (default: %(default)s)")
     parser.add_argument("--timeout", type=float, default=600,
                         help="seconds per read command (default: %(default)s)")
     parser.add_argument("--force", action="store_true",
