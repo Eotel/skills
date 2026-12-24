@@ -13184,13 +13184,15 @@ class HourlyReadTests(unittest.TestCase):
             former = {"gaps": [{"key": "backlog:OLD-1", "missing": ["due date"]}]}
             (old / "tracker-gaps.json").write_text(json.dumps(former))
             (old / "asana99-status.json").write_text(json.dumps([{"url": "https://example.test/pr/1"}]))
+            (old / "ui-server-waits.json").write_text(json.dumps([{"key": "screen#1 <- server#2"}, {"key": "screen#3 <- server#4"}]))
             (old / "backlog-watch.stdout").write_text(
                 "返信 OLD-1 Prior issue\n渡し忘れ OLD-2 Asked issue | 依頼「ご確認ください」\n返信 DEMO-7 Same issue | comment-42 | 5分 | - | PR Eotel/skills#7 レビュー待ち 1時間 → priority\n返信 DEMO-8 Draft | PR Eotel/skills#8 下書き 1時間 | issue Eotel/skills#9 OPEN\n")
             (old / "project-exceptions.json").write_text(json.dumps({"exceptions": 7, "projects": [
                 {"name": "demo", "counts": {"overdue": 1, "unfiled": 2, "stale": 5, "mismatch": 0}}], "unmatched": []}))
             old_results = [{"name": name, "exit_code": 0, "read_at": 100.0, "result": str(old / f"{name}.json"),
                             "stdout": str(old / f"{name}.stdout")}
-                           for name in ("tracker-gaps", "asana99-status", "backlog-watch", "project-exceptions")]
+                           for name in ("tracker-gaps", "asana99-status", "backlog-watch", "project-exceptions",
+                                        "ui-server-waits")]
             (old / "results.json").write_text(json.dumps(old_results))
             (failed / "results.json").write_text(json.dumps([{"name": "tracker-gaps", "exit_code": 124}]))
             (earlier / "tracker-gaps.json").write_text(json.dumps({"gaps": []}))
@@ -13236,6 +13238,8 @@ class HourlyReadTests(unittest.TestCase):
                                                          "期限変更 2026-11-19 → 2026-11-21（Aki 2026-11-18T10:00:00+09:00）"]},
                         ],
                     }
+                elif command == "ui_server_waits.py":
+                    result = [{"key": "screen#3 <- server#4"}, {"key": "screen#5 <- server#6"}]
                 elif command == "asana99_status.py":
                     result = [{"url": "https://example.test/pr/2"}]
                     Path(args[1]).write_text(json.dumps(result))
@@ -13261,7 +13265,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(sum(name == "topic" for name, _ in calls), 1)
             self.assertEqual(results["scan"]["retry"]["exit_code"], 0)
             self.assertEqual(results["stale-asks"]["exit_code"], 0)
-            for name in ("tracker-gaps", "asana99-status", "backlog-watch", "project-exceptions"):
+            for name in ("tracker-gaps", "asana99-status", "backlog-watch", "project-exceptions", "ui-server-waits"):
                 self.assertEqual(results[name]["compared_to"], str(old.resolve()))
             self.assertCountEqual(results["backlog-watch"]["changes"]["new"],
                                   ["返信 NEW-1 New issue", "相手に頼んだのに自分が担当 未確認（requested_actions が無い）"])
@@ -13276,6 +13280,8 @@ class HourlyReadTests(unittest.TestCase):
             self.assertIn("DEMO-10 期限間近 2026-11-21（あと3日）", out.getvalue())
             self.assertIn("DEMO-10 期限変更 2026-11-19 → 2026-11-21（Aki 2026-11-18T10:00:00+09:00）", out.getvalue())
             self.assertIn("最終報告に書く案件の例外: 9 件（前回 7 件）、増加 案件なし +1・demo mismatch +2", out.getvalue())
+            self.assertEqual(results["ui-server-waits"]["changes"],
+                             {"new": ["screen#5 <- server#6"], "gone": ["screen#1 <- server#2"], "changed": []})
             self.assertEqual(results["project-exceptions"]["changes"]["increased"],
                              {"demo mismatch": 2, "案件なし": 1})
             owners = results["requests-needing-owner"]
@@ -13290,7 +13296,7 @@ class HourlyReadTests(unittest.TestCase):
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
-            initial = Barrier(8, timeout=5)
+            initial = Barrier(9, timeout=5)
             seen = []
             def run(args: list[str], *, stdout: TextIO, stderr: TextIO,
                     text: bool, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -13342,12 +13348,12 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(code, 1)
             run_dir = (directory / "current").resolve()
             result = json.loads((run_dir / "results.json").read_text())
-            self.assertEqual(len(seen), 17)
+            self.assertEqual(len(seen), 18)
             self.assertEqual({item["name"]: item["exit_code"] for item in result}, {
                 "gh-api-user": 0, "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
                 "pending": 0, "handoff-last": 0, "scan": 0, "backlog-watch": 124,
                 "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "project-exceptions": 0, "stale-asks": 0,
-                "requests-needing-owner": 0, "pr-followups": 0, "close-finished": None})
+                "ui-server-waits": 0, "requests-needing-owner": 0, "pr-followups": 0, "close-finished": None})
             warning = "gh の API ユーザーが another-account"
             self.assertEqual(out.getvalue().splitlines()[0], warning)
             by_name = {row["name"]: row for row in result}
