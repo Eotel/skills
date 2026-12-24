@@ -682,6 +682,9 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
             display.setdefault(worktree, label)
         for line in display.values():
             emit(line)
+    if name == "disk-writes" and result["exit_code"] == 0:
+        for line in Path(result["stdout"]).read_text(encoding="utf-8").splitlines():
+            emit(line)
     if name == "close-finished" and result.get("stdout"):
         lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
         worktrees = [line for line in lines if ": WORKTREE " in line]
@@ -839,6 +842,7 @@ def tasks_for(args: argparse.Namespace, directory: Path) -> list[ReadTask]:
         ReadTask("topic-check", [str(tools / "topic"), "check", "--all", "--drift"]),
         ReadTask("tracker-gaps", [str(tools / "project-status"), "--gaps", "--json"], True),
         ReadTask("project-exceptions", [str(tools / "project-status"), "--portfolio", "--json"], True),
+        ReadTask("disk-writes", [str(tools / "disk-writes")]),
     ]
 
 

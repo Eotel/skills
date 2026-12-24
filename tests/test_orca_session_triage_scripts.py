@@ -13302,7 +13302,7 @@ class HourlyReadTests(unittest.TestCase):
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
-            initial = Barrier(8, timeout=5)
+            initial = Barrier(9, timeout=5)
             seen = []
             def run(args: list[str], *, stdout: TextIO, stderr: TextIO,
                     text: bool, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -13331,6 +13331,9 @@ class HourlyReadTests(unittest.TestCase):
                     Path(args[1]).write_text("[]")
                 else:
                     stdout.write("[]\n")
+                if Path(args[0]).name == "disk-writes":
+                    stdout.seek(0)
+                    stdout.write("要報告: 今日の書き込み 2,038 GB\n  961 GB com.stablyai.orca\n")
                 if "--portfolio" in args:
                     stdout.seek(0)
                     stdout.write('{"exceptions":0,"projects":[],"unmatched":[]}\n')
@@ -13354,11 +13357,12 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(code, 1)
             run_dir = (directory / "current").resolve()
             result = json.loads((run_dir / "results.json").read_text())
-            self.assertEqual(len(seen), 17)
+            self.assertEqual(len(seen), 18)
+            self.assertIn("要報告: 今日の書き込み 2,038 GB\n  961 GB com.stablyai.orca\n", out.getvalue())
             self.assertEqual({item["name"]: item["exit_code"] for item in result}, {
                 "gh-api-user": 0, "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
                 "pending": 0, "handoff-last": 0, "scan": 0, "backlog-watch": 124,
-                "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "project-exceptions": 0, "stale-asks": 0,
+                "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "project-exceptions": 0, "disk-writes": 0, "stale-asks": 0,
                 "requests-needing-owner": 0, "pr-followups": 0, "close-finished": None})
             warning = "gh の API ユーザーが another-account"
             self.assertEqual(out.getvalue().splitlines()[0], warning)

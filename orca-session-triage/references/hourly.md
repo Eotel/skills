@@ -438,6 +438,11 @@ no count rose. For a count that rose, run `project-status <project> --json`:
 each row under `起票漏れ`, `stale`, and `完了の食い違い` has the command that
 resolves it in `fix`. Resolve what the lead can before asking the user. `unmatched` holds the requests with no project.
 
+`disk-writes` prints what this Mac wrote to its SSD today, the SSD wear, and
+the apps that wrote the most. A line starting with `要報告` appears once, on
+the first run of a day over the limit. Copy that line and the app lines below
+it into the final report.
+
 ### ask と tracker 差分の送達記録
 
 定時の `hourly_read.py` は未回答の ask と tracker の `new`・`gone` を `hourly-delivery.json` に保存する。送達を確認できない tracker 差分は次回に引き継ぐ。最新の差分が同じ項目に発生した場合はその差分を扱う。
