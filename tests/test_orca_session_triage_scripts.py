@@ -12143,7 +12143,7 @@ class HourlyStateTests(unittest.TestCase):
                             "text": "伺い", "questions": [first, second]},
                            {"id": later, "ts": "2026-11-14T09:00:30Z", "kind": "ask", "worktree": "worker",
                             "text": named, **({"questions": [question]} if question else {})}]
-                found = hourly_state.inbox_read.reissues(asked, entries, *([number] if number else []))
+                found = hourly_state.inbox_read.reissues(asked, entries, {number} if number else ())
                 self.assertEqual([item.id for item in found], [later] if replaced else [])
 
     def test_asked_many_names_each_line_it_did_not_record_after_the_output_and_exits_2(self) -> None:

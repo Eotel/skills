@@ -44,7 +44,7 @@ the batch and lists them under `claimed`, unless `questions --by WORKTREE` names
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -912,23 +912,23 @@ class Reissue:
         return {"id": self.id, "ts": self.ts, "withdrew": list(self.withdrawn)}
 
 
-def asks_again(ask: dict, later: dict, number: int | None = None) -> bool:
-    """Whether a later ask that names this one repeats its question or header (of question `number` when given). An ask
+def asks_again(ask: dict, later: dict, numbers: Collection[int] = ()) -> bool:
+    """Whether a later ask that names this one repeats a question or header (of its questions `numbers`, else any). An ask
     without questions counts as repeated: its text cannot tell a new question from a mention. On 2026-12-24 an ask on
     another subject said "別の質問 c5213872 で伺っています", and the answer to c5213872 was held."""
-    def titles(entry: dict, part: int | None = None) -> set[tuple[str, str]]:
+    def titles(entry: dict, parts: Collection[int] = ()) -> set[tuple[str, str]]:
         return {(key, " ".join(str(question[key]).split()))
                 for index, question in enumerate(questions_of(entry), 1)
-                if isinstance(question, dict) and part in (None, index)
+                if isinstance(question, dict) and (not parts or index in parts)
                 for key in ("question", "header") if question.get(key)}
-    asked, asked_later = titles(ask, number), titles(later)
+    asked, asked_later = titles(ask, numbers), titles(later)
     return not asked or not asked_later or bool(asked & asked_later)
 
 
-def reissues(ask_id: str, entries: list[dict], number: int | None = None) -> list[Reissue]:
+def reissues(ask_id: str, entries: list[dict], numbers: Collection[int] = ()) -> list[Reissue]:
     """Asks of the same worktree and repository sent after the ask with this full id that withdraw it or one of its
-    questions (`triage-notify --withdraws`), or name its id in their text or questions and ask it again (asks_again,
-    of its question `number` when given), oldest first. A handoff, which names every ask it carries, is not one."""
+    questions (`triage-notify --withdraws`), or name its id in their text or questions and ask it again (asks_again),
+    oldest first. `numbers` limits both to those questions of the ask. A handoff, which names every ask it carries, is not one."""
     asked = next((item for item in entries if item.get("kind") == "ask" and item.get("id") == ask_id), None)
     since = asked_at(asked) if asked else None
     if asked is None or since is None:
@@ -943,8 +943,10 @@ def reissues(ask_id: str, entries: list[dict], number: int | None = None) -> lis
                           and names(ask_id, value.partition(":")[0]))
         named = answer_evidence.names_id(json.dumps([item.get("text"), item.get("questions")], ensure_ascii=False),
                                          ask_id)
-        if withdrawn or named and asks_again(asked, item, number):
-            found.append((at, Reissue(str(item["id"]), str(item.get("ts") or ""), withdrawn)))
+        reissue = Reissue(str(item["id"]), str(item.get("ts") or ""), withdrawn)
+        replaced = any(reissue.covers(number) for number in numbers) if numbers else withdrawn
+        if replaced or named and asks_again(asked, item, numbers):
+            found.append((at, reissue))
     return [reissue for _, reissue in sorted(found, key=itemgetter(0))]
 
 
