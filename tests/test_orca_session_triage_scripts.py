@@ -1475,6 +1475,7 @@ class ClassifyTests(unittest.TestCase):
                                              judge=judging({}), screens={(None, "term_claude"): {**frame, **extra}})
                 self.assertEqual(row["done_cards"][0]["draft"], draft)
                 self.assertEqual(row.get("draft_tabs", []), ["term_claude"] if draft else [])
+                self.assertEqual(bool(row["done_cards"][0]["draft_text"]), draft)
 
     def test_codex_footer_does_not_mark_a_finished_tab_as_having_a_draft(self) -> None:
         lane = {**worktree("/w/d"), "agents": [done_agent("codex", "tab1:leaf1")]}

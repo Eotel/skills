@@ -1728,7 +1728,7 @@ def done_cards(agents: list[dict], terms: list[dict], screens: Screens | None = 
             "done_at": iso_time(agent.get("stateStartedAt")), "interrupted": bool(agent.get("interrupted")),
             "prompt": agent.get("prompt") or "", "last_message": agent.get("lastAssistantMessage") or "",
             "screen_tail": screen_tail(screen) if screen else [], "draft": has_draft(screen) if screen else None,
-            "draft_text": draft_excerpt(screen) if screen else None,
+            "draft_text": (draft_excerpt(screen) if has_draft(screen) else "") if screen else None,
             "composer_empty": composer_empty(screen, agent.get("agentType")) if screen else None,
         }
 

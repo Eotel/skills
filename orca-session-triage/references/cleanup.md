@@ -391,7 +391,8 @@ when the screen was not read), whether the screen's input line is empty
 (`composer empty` / `has text`), Orca's copy of its last message, and the end
 of its screen. Orca's draft can be Claude's suggestion rather than the user's
 unsent text (on 2026-10-29 one came with `composer empty`): read its text. When
-Orca's screen read says `draftIsSuggestion: true`, the card's `draft` is false
+Orca's screen read says `draftIsSuggestion: true`, the card's `draft` is false,
+its `draft_text` is empty,
 and the suggestion does not keep the tab. Read
 the card's final message (the
 row's `final` in `--row`: the transcript's, or the card's `last_message` when
