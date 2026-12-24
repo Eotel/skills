@@ -6050,6 +6050,41 @@ class RmCheckTests(unittest.TestCase):
         self.assertEqual((confirmed["ok"], confirmed["held"], confirmed["regenerable"]),
                          (True, [], [".claude/.venv-missing"]))
 
+    def test_archive_scratch_backs_up_settings_privately_when_only_they_keep_the_worktree(self) -> None:
+        (self.wt / ".env").write_text("OPENAI_API_KEY=sk-only-here\n")
+        settings = Path(self.tmp.name) / "settings"
+        options = ("--archive-scratch", "--settings-archive-dir", str(settings),
+                   "--archive-dir", str(Path(self.tmp.name) / "archive"))
+        (self.wt / "local.sqlite3").write_bytes(b"SQLite format 3\x00")
+
+        code, held = self.run_main(*options)
+        self.assertEqual((code, held["archived"], (self.wt / ".env").exists()), (1, [], True))
+
+        (self.wt / "local.sqlite3").unlink()
+        code, result = self.run_main(*options)
+
+        copy = settings / self.main.name / self.wt.name / ".env"
+        self.assertEqual((code, result["ok"]), (0, True))
+        self.assertEqual(copy.read_text(), "OPENAI_API_KEY=sk-only-here\n")
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.wt / ".env").exists())
+
+    def test_ignored_build_outputs_do_not_keep_the_worktree(self) -> None:
+        (self.main / ".git/info/exclude").write_text(
+            ".astro/\n.build/\n.gitnexus/\ndist-site/\nApp.xcodeproj/\n.pre-commit-config.yaml\n")
+        (self.main / "project.yml").write_text("name: App\n")
+        git(self.main, "add", "project.yml")
+        git(self.main, "commit", "-q", "-m", "xcodegen")
+        git(self.wt, "merge", "-q", "--ff-only", "main")
+        for name in (".astro", ".build", ".gitnexus", "dist-site", "App.xcodeproj"):
+            (self.wt / name).mkdir()
+            (self.wt / name / "output").write_text("built\n")
+        (self.wt / ".pre-commit-config.yaml").symlink_to("/nix/store/abc-pre-commit-config.json")
+
+        code, result = self.run_main()
+
+        self.assertEqual((code, result["held"]), (0, []))
+
     def test_archive_scratch_moves_work_records_aside_and_lists_the_files_it_holds_for_a_decision(self) -> None:
         # 11/10: screenshots and design critiques stopped removals until each was moved by hand with --archive-path.
         (self.main / ".git/info/exclude").write_text("scripts/__screenshots__/\n.impeccable/\nlocal.sqlite3\n")
