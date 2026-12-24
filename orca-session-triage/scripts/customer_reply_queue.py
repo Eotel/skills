@@ -54,6 +54,7 @@ from typing import Any
 
 import hourly_runtime
 import hourly_state
+import implementation_evidence
 import inbox_read
 import lead_decisions
 import retro
@@ -119,7 +120,7 @@ JUDGMENT_REQUIRED = "最新のコメントと実装の状況を読んで作成�
 LANDED_NEEDS_DRAFT = ("依頼の後の実装（{refs}）に対する回答案。未反映か一部反映なら、確認待ちに "
                       "--devel-status '未反映: <根拠>' か '一部反映: <残り>'、"
                       "実装の後に三浦さんが保留と回答したなら '返信保留: <回答の原文>' を指定してください")
-LANDED_AFTER_DRAFT = "依頼の後の実装（{refs}）を反映した回答案（保存した回答案は merge より前のもの）"
+LANDED_AFTER_DRAFT = "依頼の後の実装（{refs}）を反映した回答案（保存した回答案は実装より前のもの）"
 DRAFT_NOT_ASKED = "回答案の伺い（board_ask・ask_user_question・backlog_prepare_report のどれか。報告への記載だけでは伺いになりません）"
 DEVEL_STATUS = re.compile(r"^(?:未反映|一部反映)[:：]\s*\S")
 REPLY_HELD = re.compile(r"^返信保留[:：]\s*\S")
@@ -616,7 +617,9 @@ def reply_missing(item: Mapping[str, Any], artifact: object) -> list[str]:
         return [JUDGMENT_REQUIRED] if generated and miura_answer_of(item) is None else []
     answered = draft_answered(item, artifact)
     drafted = scan_sessions.parse_time(artifact.get("recorded_at"))
-    newer = [str(row["ref"]) for row in landed if row.get("source") == "pull_request" and drafted
+    states_devel = implementation_evidence.DEVEL_LANDED.search(str(artifact.get("draft")))
+    newer = [str(row["ref"]) for row in landed if drafted
+             and (row.get("source") == "pull_request" or not states_devel)
              and (merged := scan_sessions.parse_time(row.get("at"))) and drafted < merged
              and not (answered and answered_after(item, row.get("at")))]
     return [LANDED_AFTER_DRAFT.format(refs="、".join(newer))] if newer else []
@@ -1560,7 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
     list_p = sub.add_parser("list", help="list customer reply queue items")
     list_p.add_argument("--file", type=Path, default=default_queue_file())
     list_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
-    list_p.add_argument("--status", choices=("pending", "processed", "excluded"))
+    list_p.add_argument("--status", choices=("pending", "asking", "tracking", "excluded"))
     list_p.add_argument("--orca", default=default_orca)
     list_p.add_argument("--json", action="store_true")
 

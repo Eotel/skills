@@ -255,10 +255,13 @@ class SameRunReplyTests(unittest.TestCase):
             "executor": "repo/lane-1",
         }
         customer_reply_queue.record_answer(path, "DEMO-1", answer, now=NOW)
-        landed = prepared(
-            self.root / "second", LANDING, previous=json.loads(path.read_text())
-        )
-        self.assertIn("merge より前", run_cli(landed, "check")[1])
+        report = {**LANDING, "ref": "lane-1", "source": "report"}
+        for name, landing in (("merged", LANDING), ("reported", report)):
+            with self.subTest(name):
+                landed = prepared(self.root / name, landing, previous=json.loads(path.read_text()))
+                self.assertIn("実装より前", run_cli(landed, "check")[1])
+                listed = run_cli(landed, "list", "--status", "asking")
+                self.assertEqual(listed[0], 0)
 
     def test_the_report_opens_with_what_miura_decides_and_keeps_handed_over_items_open(
         self,
