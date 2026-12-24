@@ -124,7 +124,8 @@ LANDED_AFTER_DRAFT = "依頼の後の実装（{refs}）を反映した回答案�
 DRAFT_NOT_ASKED = "回答案の伺い（board_ask・ask_user_question・backlog_prepare_report のどれか。報告への記載だけでは伺いになりません）"
 DEVEL_STATUS = re.compile(r"^(?:未反映|一部反映)[:：]\s*\S")
 REPLY_HELD = re.compile(r"^返信保留[:：]\s*\S")
-PRODUCTION_CLAIM = re.compile(r"本番(?:環境)?(?:に|へ)も?(?:の)?反映(?:しました|いたしました|済み|が完了)")
+PRODUCTION_CLAIM = re.compile(
+    r"本番(?:環境)?(?:(?:に|へ)も?の?)?反映(?:(?:は|が|を)?完了)?(?:済み?|(?:(?:いた|致)?しました|されました|です)(?!ら))")
 HandoffExists = Callable[[str, str], bool]
 
 
@@ -1501,6 +1502,8 @@ def report_layout_problems(document: Mapping[str, Any], evaluation: QueueEvaluat
     opening = section.partition(REPORT_SECTION_HEADING)[0]
     if misplaced := [key for key in keys.asks if key not in extract_key_blocks(opening)]:
         problems.append(f"冒頭の節に伺いの件がありません: {'、'.join(misplaced)}")
+    if mixed := [key for key in keys.open if key in extract_key_blocks(opening)]:
+        problems.append(f"未対応の件は「{REPORT_SECTION_HEADING}」の節に記載してください: {'、'.join(mixed)}")
     if listed := [key for key in keys.counted if key in extract_key_blocks(section)]:
         problems.append(f"除外済みと担当の整理の件は件数だけにしてください: {'、'.join(listed)}")
     if keys.counts_line not in report:

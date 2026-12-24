@@ -187,23 +187,23 @@ class SameRunReplyTests(unittest.TestCase):
             0,
         )
 
-        code, refusal = run_cli(
-            path,
-            "record",
-            "--key",
-            "DEMO-1",
-            "--draft",
-            "テスト花子様\n\n本番環境に反映しました。",
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("開発環境に反映しました", refusal)
+        for claim in (
+            "本番環境に反映しました。",
+            "本番への反映は完了しました。",
+            "本番反映しました。",
+        ):
+            code, refusal = run_cli(
+                path, "record", "--key", "DEMO-1", "--draft", f"テスト花子様\n\n{claim}"
+            )
+            self.assertEqual(code, 1, claim)
+            self.assertIn("開発環境に反映しました", refusal)
 
         draft = (
             "record",
             "--key",
             "DEMO-1",
             "--draft",
-            "テスト花子様\n\n開発環境に反映しました。",
+            "テスト花子様\n\n開発環境に反映しました。本番への反映が完了しましたらご連絡します。",
         )
         self.assertEqual(run_cli(path, *draft, "--present-channel", "report")[0], 1)
         self.assertEqual(
@@ -374,11 +374,18 @@ class SameRunReplyTests(unittest.TestCase):
         for name, text in (
             ("rendered", report),
             ("preface", "## 走査の結果\n異常なし\n\n" + report),
+            ("open item in opening", opening + rest.partition("\n")[2].partition("## ")[0]
+             + "## 顧客への未返信" + rest),
             ("without draft", report.replace("確認しました。", "回答案あり")),
         ):
             saved.write_text(text, encoding="utf-8")
             outcomes[name] = run_cli(path, "check", "--report-file", str(saved))[0]
-        self.assertEqual(outcomes, {"rendered": 0, "preface": 1, "without draft": 1})
+        self.assertEqual(outcomes, {
+                "rendered": 0,
+                "preface": 1,
+                "open item in opening": 1,
+                "without draft": 1,
+            })
 
 
 class ImplementationEvidenceTests(unittest.TestCase):
