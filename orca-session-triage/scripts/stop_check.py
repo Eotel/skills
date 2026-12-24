@@ -1135,10 +1135,10 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         pass
     report = final_report(hook_input)
-    required = set(keys)
+    first_pass = bool(data.get("asks_first")) and not any(
+        token.partition(":")[0] == read_name for token in passed)
     section, scope = customer_reply_section(report)
     reported = reported_keys(section, keys)
-    missing = required - reported
     try:
         decisions = lead_decisions.latest(lead_decisions.records(lead_decisions.DEFAULT_LOG.expanduser()))
     except (OSError, ValueError):
@@ -1148,8 +1148,11 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
         customer_reply_queue.sync_run_started(path, run_started)
     queue_evaluation = customer_reply_queue.evaluate_document(
         data, decisions=decisions, run_started=run_started, report_text=report,
-        handoff_exists=customer_reply_queue.live_handoff_lookup(orca),
+        handoff_exists=customer_reply_queue.live_handoff_lookup(orca), verify_text=first_pass,
     )
+    required = (set(customer_reply_queue.report_keys(data, queue_evaluation).listed)
+                if data.get("asks_first") else set(keys))
+    missing = required - reported
     if missing:
         for key in sorted(required):
             decision = decisions.get(f"customer-reply-exclude:backlog:{key}")
@@ -1168,8 +1171,10 @@ def customer_reply_reason(hook_input: dict, orca: str, session: Path | None = No
         reasons.append("最終報告を1つの発言として書き直してください。"
                        f"「顧客への未返信」に必要な全{len(required)}件: {'、'.join(sorted(required))}。"
                        f"今回の不足: {'、'.join(sorted(missing))}。照合した範囲: {scope}。")
-    if missing or any(map(customer_reply_queue.lacks_report_text, queue_evaluation.report_blockers)):
-        reasons.append("「顧客への未返信」には、キューの保存文（回答案、確認待ちの理由・次の担当・途中報告案、"
+    layout = customer_reply_queue.report_layout_problems(data, queue_evaluation, report) if first_pass else []
+    reasons += layout
+    if missing or layout or any(map(customer_reply_queue.lacks_report_text, queue_evaluation.report_blockers)):
+        reasons.append("最終報告の冒頭には、キューの保存文（回答案、確認待ちの理由・次の担当・途中報告案、"
                        "生成の失敗・繰越の理由）と同じ文字列が必要です。要約や言い換えをせず、"
                        "次のコマンドの出力をそのまま最終発言に記載してください: "
                        + customer_reply_queue.render_command(path))

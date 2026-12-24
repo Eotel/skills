@@ -184,7 +184,7 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                             "record", *common, *waiting, owner, "--present-channel", allowed, "--present-ref", "ask-1",
                         ])
                         self.assertEqual(code, 0)
-                        self.assertEqual(json.loads(queue_path.read_bytes())["queue"][0]["status"], "processed")
+                        self.assertEqual(json.loads(queue_path.read_bytes())["queue"][0]["status"], "asking")
                 before = queue_path.read_bytes()
                 for channel in ("report", "backlog_prepare_report"):
                     for command in (
@@ -312,7 +312,7 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                 queue_path,
                 "DEMO-1",
                 {"kind": "reply_draft", "draft": "ご担当者様\nPR #1039 を merge しました。"},
-                presentation={"channel": "report"},
+                presentation={"channel": "board_ask", "ref": "ask-1"},
                 now=recorded_at,
             )
             customer_reply_queue.record_artifact(
@@ -389,14 +389,16 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
 
                 # Including each key's actual draft/waiting details in its own block passes both CLI and Stop hook.
                 full_report = (
-                    "### 顧客への未返信\n\n"
+                    "## 三浦さんの伺いが要る件（1 件）\n\n"
                     "- **DEMO-1**\n"
                     "  > ご担当者様\n"
-                    "  > PR #1039 を merge しました。\n"
+                    "  > PR #1039 を merge しました。\n\n"
+                    "## 顧客への未返信（未対応 1 件）\n\n"
                     "- **DEMO-2**\n"
                     "  - 理由: ステージング検証の結果待ちです。\n"
                     "  - 次の担当: repo/lane-2\n"
-                    "  - 途中報告案: 現在ステージング環境で確認を進めております。\n"
+                    "  - 途中報告案: 現在ステージング環境で確認を進めております。\n\n"
+                    "除外済み 0 件・担当の整理 0 件\n"
                 )
                 full_file = root / "full.md"
                 full_file.write_text(full_report, encoding="utf-8")
@@ -422,7 +424,7 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                 customer_reply_queue.record_artifact(
                     queue_path,
                     "DEMO-1",
-                    {"kind": "reply_draft", "draft": "ご担当者様\n修正版を本番へ反映しました。"},
+                    {"kind": "reply_draft", "draft": "ご担当者様\n修正版を開発環境に反映しました。"},
                     now=updated_at,
                 )
                 after_update = stop_check.customer_reply_reason(
@@ -695,7 +697,7 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertTrue(payload["done"])
             self.assertEqual(payload["summary"], {
-                "backlog_ok": True, "total": 2, "pending": 0, "processed": 2, "excluded": 0,
+                "backlog_ok": True, "total": 2, "pending": 0, "asking": 1, "tracking": 1, "excluded": 0,
             })
 
 
@@ -894,8 +896,9 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                     ])
                 self.assertEqual(cli_code, 0)
                 self.assertEqual(json.loads(out.getvalue())["summary"]["excluded"], 1)
+                report = run_cli("render", "--file", str(queue_path), "--decisions", str(decisions_log), "--orca", orca)[1]
                 self.assertIsNone(stop_check.customer_reply_reason(
-                    {"session_id": "s-rec", "cwd": "/w/triage", "last_assistant_message": "### 顧客への未返信\n- DEMO-1"},
+                    {"session_id": "s-rec", "cwd": "/w/triage", "last_assistant_message": report},
                     orca, root / "s-rec",
                 ))
             synced = json.loads(queue_path.read_text(encoding="utf-8"))
@@ -953,7 +956,7 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                  "draft": "ご担当者様\n\nDEMO-2 の件と合わせてご連絡します。\n## 添付資料\n"
                           "- 仕様書を 1 件添付しました。\n**ご確認をお願いします。**"},
                 decisions=decisions,
-                presentation={"channel": "report"},
+                presentation={"channel": "board_ask", "ref": "ask-1"},
                 now=recorded_at,
             )
             customer_reply_queue.record_artifact(
@@ -989,8 +992,8 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                     self.assertEqual(customer_reply_queue.main([
                         *shlex.split(command[0])[1:], "--decisions", str(decisions_log),
                     ]), 0)
-                report = f"## 定時の最終報告\n\n{out.getvalue()}\n## GitHub\n- 異常なし\n"
-                self.assertIn("- **DEMO-3** 返信\n  - 決定: 除外: こちらで返信する\n- **DEMO-4**", report)
+                report = f"{out.getvalue()}\n## GitHub\n- 異常なし\n"
+                self.assertIn("除外済み 1 件・担当の整理 2 件", report)
                 without_delay_reasons = "\n".join(line for line in report.splitlines() if "生成の" not in line)
                 self.assertIn("render --file", stop_check.customer_reply_reason(
                     {"session_id": "s-render", "cwd": "/w/triage", "last_assistant_message": without_delay_reasons},

@@ -14,9 +14,15 @@ Extends `customer-reply-candidates.json` with a `queue` of customer reply items
 
 `hourly_read.py`, `stop_check.py`, and this CLI all share `evaluate_document`
 so enumeration without artifacts or presentation is judged as `未処理 N 件`.
-`render` prints the `顧客への未返信` section for the final report: every key,
-with each queue item's saved strings laid out so that the report check finds
-them as written.
+`render` prints the opening of the final report: first what waits on Miura (reply
+drafts and the inbox asks addressed to Miura), then the items still open, then only
+the counts of excluded items and assignee cleanup. `report_layout_problems` holds
+the report to that order.
+
+An item is never "done" while the customer has no reply: a complete item is `asking`
+(Miura decides) or `tracking` (handed over, waiting for someone's result). When a merge
+or a lane's devel report followed the request (`implementation.landings`), the item needs a reply draft, or a wait that says what devel lacks
+or that Miura put the reply off after the change.
 
 `answer` saves Miura's answer to an item (`miura_answer`: `text`,
 `answered_at`, `executor`). The answer and the item's `handoff` carry to later
@@ -52,7 +58,7 @@ import lead_decisions
 import retro
 import scan_sessions
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ARTIFACT_REQUIRED_KINDS = frozenset(("返信",))
 PRESENTATION_CHANNELS = frozenset((
     "ask_user_question",
@@ -62,6 +68,7 @@ PRESENTATION_CHANNELS = frozenset((
 ))
 CHANNELS_REQUIRING_REF = frozenset(("board_ask", "backlog_prepare_report"))
 DECISION_CHANNELS = frozenset(("board_ask", "ask_user_question"))
+DRAFT_CHANNELS = DECISION_CHANNELS | {"backlog_prepare_report"}
 EXCLUDE_ANSWER = re.compile(r"^除外[:：]\s*\S")
 REQUEST_STAMP = re.compile(r"(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})")
 TRAILING_ELAPSED = re.compile(r"（(?:\d+時間)?\d+分）$")
@@ -85,10 +92,15 @@ INVALID_NEXT_OWNERS = PLACEHOLDER_TEXT | frozenset(("担当なし", "担当者�
 MAX_PREVIOUS_PRESENTATIONS = 10
 GENERATED_DRAFT_AUTHOR = "customer-reply-draft"
 REPORT_SECTION_HEADING = "## 顧客への未返信"
+REPORT_ASKS_HEADING = "## 三浦さんの伺いが要る件"
+REPORT_COUNTS_HEADING = "## 件数だけの件"
+REPORT_SECTION_WORDS = ("未返信", "三浦さんの伺いが要る件")
+ASK_LINE_LIMIT = 160
 REPORT_ROW_FIELDS = (("依頼", "request"), ("担当", "owner"), ("記録済みの回答", "answer"))
 REPORT_ARTIFACT_FIELDS = {
     "reply_draft": (("回答案", "draft"),),
-    "waiting": (("確認待ちの理由", "reason"), ("次の担当", "next_owner"), ("途中報告案", "interim_report")),
+    "waiting": (("確認待ちの理由", "reason"), ("次の担当", "next_owner"), ("途中報告案", "interim_report"),
+                ("devel の状況", "devel_status")),
 }
 REPORT_GENERATION_DELAY_LABELS = {"failed": "生成の失敗理由", "deferred": "生成の繰越理由"}
 REPORT_TEXT_MISSING = "最終報告への"
@@ -102,6 +114,15 @@ HANDOFF_NOT_FOUND = {
     "lead_ask": "指揮あての ask（{ref}）を受信箱で確認できません",
     "worktree": "起動した担当の作業場（{ref}）を Orca で確認できません",
 }
+JUDGMENT_REQUIRED = "最新のコメントと実装の状況を読んで作成した回答案か、確認待ちの具体的な理由（自動の定型文は不可）"
+LANDED_NEEDS_DRAFT = ("依頼の後の実装（{refs}）に対する回答案。未反映か一部反映なら、確認待ちに "
+                      "--devel-status '未反映: <根拠>' か '一部反映: <残り>'、"
+                      "実装の後に三浦さんが保留と回答したなら '返信保留: <回答の原文>' を指定してください")
+LANDED_AFTER_DRAFT = "依頼の後の実装（{refs}）を反映した回答案（保存した回答案は merge より前のもの）"
+DRAFT_NOT_ASKED = "回答案の伺い（board_ask・ask_user_question・backlog_prepare_report のどれか。報告への記載だけでは伺いになりません）"
+DEVEL_STATUS = re.compile(r"^(?:未反映|一部反映)[:：]\s*\S")
+REPLY_HELD = re.compile(r"^返信保留[:：]\s*\S")
+PRODUCTION_CLAIM = re.compile(r"本番(?:環境)?(?:に|へ)も?(?:の)?反映(?:しました|いたしました|済み|が完了)")
 HandoffExists = Callable[[str, str], bool]
 
 
@@ -109,7 +130,7 @@ HandoffExists = Callable[[str, str], bool]
 class ItemEvaluation:
     key: str
     kind: str
-    status: str  # "processed" | "pending" | "excluded"
+    status: str  # "asking" | "tracking" | "pending" | "excluded"
     missing: tuple[str, ...]
     artifact_kind: str | None
     presentation_channel: str | None
@@ -148,8 +169,12 @@ class QueueEvaluation:
         return tuple(item for item in self.items if item.status == "pending")
 
     @property
-    def processed(self) -> tuple[ItemEvaluation, ...]:
-        return tuple(item for item in self.items if item.status == "processed")
+    def asking(self) -> tuple[ItemEvaluation, ...]:
+        return tuple(item for item in self.items if item.status == "asking")
+
+    @property
+    def tracking(self) -> tuple[ItemEvaluation, ...]:
+        return tuple(item for item in self.items if item.status == "tracking")
 
     @property
     def excluded(self) -> tuple[ItemEvaluation, ...]:
@@ -168,7 +193,8 @@ class QueueEvaluation:
             "backlog_ok": self.backlog_ok,
             "total": self.total,
             "pending": len(self.pending),
-            "processed": len(self.processed),
+            "asking": len(self.asking),
+            "tracking": len(self.tracking),
             "excluded": len(self.excluded),
         }
 
@@ -193,11 +219,15 @@ def section_heading(line: str) -> tuple[int, str] | None:
     return None
 
 
+def starts_report_section(title: str) -> bool:
+    return any(word in title for word in REPORT_SECTION_WORDS)
+
+
 def customer_reply_section(report: str) -> tuple[str, str]:
     """The lines under the 未返信 headings, and a description of that range for the refusal."""
     lines = report.splitlines()
     headings = [section_heading(line) for line in lines]
-    if not any(heading and "未返信" in heading[1] for heading in headings):
+    if not any(heading and starts_report_section(heading[1]) for heading in headings):
         return report, "最終報告の全文（「未返信」を含む見出しが無いため）"
     sections: list[list[str]] = []
     closed_by: list[str | None] = []
@@ -210,7 +240,7 @@ def customer_reply_section(report: str) -> tuple[str, str]:
             if not inside:
                 active_level = None
                 closed_by[-1] = line.strip()
-        if active_level is None and heading is not None and "未返信" in heading[1]:
+        if active_level is None and heading is not None and starts_report_section(heading[1]):
             active_level = heading[0]
             sections.append([])
             closed_by.append(None)
@@ -402,6 +432,8 @@ def artifact_digest(artifact: object) -> str | None:
             "next_owner": _compact(artifact.get("next_owner")),
             "interim_report": _compact(artifact.get("interim_report")),
         }
+        if devel_status := _compact(artifact.get("devel_status")):
+            payload["devel_status"] = devel_status
     else:
         return None
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -430,6 +462,7 @@ def passed_state_token(read_name: str, document: Mapping[str, Any]) -> str:
             "excluded_decision": excluded.get("decision"),
             "excluded_at": excluded.get("decided_at"),
             "generation_reason": (item.get("generation") or {}).get("reason"),
+            "landings": landings_of(item),
             "miura_answer": miura_answer_of(item),
             "handoff": handoff_of(item),
         })
@@ -542,8 +575,61 @@ def needs_handoff(item: Mapping[str, Any], artifact: object) -> bool:
     return _waits_on(artifact, LEAD_OWNER) or (answer is not None and not is_valid_next_owner(answer.get("executor")))
 
 
+def landings_of(item: Mapping[str, Any]) -> list[dict[str, Any]]:
+    implementation = item.get("implementation")
+    landings = implementation.get("landings") if isinstance(implementation, dict) else None
+    return [row for row in landings if isinstance(row, dict)] if isinstance(landings, list) else []
+
+
+def answered_after(item: Mapping[str, Any], moment: object) -> bool:
+    answered = scan_sessions.parse_time((miura_answer_of(item) or {}).get("answered_at"))
+    at = scan_sessions.parse_time(moment if isinstance(moment, str) else None)
+    return answered is not None and at is not None and answered >= at
+
+
+def draft_answered(item: Mapping[str, Any], artifact: Mapping[str, Any]) -> bool:
+    """Miura answered this draft; an earlier answer is an instruction to write it, not a decision on its words."""
+    return answered_after(item, artifact.get("recorded_at"))
+
+
+def asks_miura(item: Mapping[str, Any]) -> bool:
+    artifact = item.get("artifact")
+    if _waits_on_miura(artifact):
+        return True
+    return (isinstance(artifact, dict) and artifact.get("kind") == "reply_draft"
+            and not draft_answered(item, artifact))
+
+
+def reply_missing(item: Mapping[str, Any], artifact: object) -> list[str]:
+    """What keeps the item from being answered in this run instead of being put off."""
+    landed = landings_of(item)
+    refs = "、".join(dict.fromkeys(str(row.get("ref")) for row in landed))
+    if not isinstance(artifact, dict):
+        return [LANDED_NEEDS_DRAFT.format(refs=refs)] if landed else []
+    if artifact.get("kind") == "waiting":
+        status = str(artifact.get("devel_status") or "")
+        held = REPLY_HELD.match(status) and all(answered_after(item, row.get("at")) for row in landed)
+        if landed and not (DEVEL_STATUS.match(status) or held):
+            return [LANDED_NEEDS_DRAFT.format(refs=refs)]
+        generated = artifact.get("recorded_by") == GENERATED_DRAFT_AUTHOR
+        return [JUDGMENT_REQUIRED] if generated and miura_answer_of(item) is None else []
+    if draft_answered(item, artifact):
+        return []
+    drafted = scan_sessions.parse_time(artifact.get("recorded_at"))
+    newer = [str(row["ref"]) for row in landed if row.get("source") == "pull_request" and drafted
+             and (merged := scan_sessions.parse_time(row.get("at"))) and drafted < merged]
+    return [LANDED_AFTER_DRAFT.format(refs="、".join(newer))] if newer else []
+
+
+def draft_not_asked(item: Mapping[str, Any], artifact: object, channel: object) -> list[str]:
+    if not isinstance(artifact, dict) or artifact.get("kind") != "reply_draft" or draft_answered(item, artifact):
+        return []
+    return [DRAFT_NOT_ASKED] if channel == "report" else []
+
+
 def decision_missing(item: Mapping[str, Any], artifact: object, handoff_exists: HandoffExists | None) -> list[str]:
     missing = [ANSWERED_WAITS_ON_MIURA] if miura_answer_of(item) and _waits_on_miura(artifact) else []
+    missing += reply_missing(item, artifact)
     if needs_handoff(item, artifact):
         handoff = handoff_of(item)
         if handoff is None:
@@ -731,6 +817,7 @@ def _row_to_queue_item(row: Mapping[str, Any], now_iso: str) -> dict[str, Any]:
         "owner": str(row.get("owner") or "-"),
         "answer": str(row.get("answer") or "-"),
         "related_prs": row.get("related_prs", []),
+        "related_issues": row.get("related_issues", []),
         "status": "pending",
         "artifact": None,
         "presentation": None,
@@ -765,6 +852,7 @@ def evaluate_item(
     run_started: datetime | None = None,
     key_blocks: Mapping[str, str] | None = None,
     handoff_exists: HandoffExists | None = None,
+    verify_text: bool = False,
 ) -> ItemEvaluation:
     key = str(item["key"])
     kind = str(item.get("kind") or "返信")
@@ -803,7 +891,9 @@ def evaluate_item(
     )
     generation = item.get("generation") or {}
     generation_delayed = generation.get("status") in ("failed", "deferred")
-    decision_gaps = decision_missing(item, artifact, handoff_exists)
+    decision_gaps = [*decision_missing(item, artifact, handoff_exists), *draft_not_asked(item, artifact, channel)]
+    if verify_text and key_blocks is not None and channel != "report":
+        presentation_missing = [*presentation_missing, *validate_report_content(key, artifact, key_blocks)]
     missing = [*artifact_missing, *presentation_missing, *decision_gaps]
     if generation_delayed and isinstance(artifact, dict) and artifact.get("recorded_by") == GENERATED_DRAFT_AUTHOR:
         missing.append("最新の入力に対する生成・検査")
@@ -814,13 +904,13 @@ def evaluate_item(
     return ItemEvaluation(
         key=key,
         kind=kind,
-        status="processed" if not missing else "pending",
+        status="pending" if missing else "asking" if asks_miura(item) else "tracking",
         missing=tuple(missing),
         artifact_kind=artifact_kind,
         presentation_channel=channel,
         generation_delay_reported=generation_delay_reported,
         generation_delayed=generation_delayed,
-        undecided=bool(decision_gaps),
+        undecided=bool(decision_gaps) or bool(generation.get("input_digest")),
     )
 
 
@@ -832,6 +922,7 @@ def evaluate_document(
     report_text: str | None = None,
     orca: str | None = None,
     handoff_exists: HandoffExists | None = None,
+    verify_text: bool = False,
 ) -> QueueEvaluation:
     backlog_ok = document.get("backlog_ok") is not False
     boundary = effective_run_started(document, run_started, orca=orca)
@@ -843,7 +934,7 @@ def evaluate_document(
     return QueueEvaluation(
         tuple(
             evaluate_item(item, decisions=decisions, run_started=boundary, key_blocks=key_blocks,
-                          handoff_exists=handoff_exists)
+                          handoff_exists=handoff_exists, verify_text=verify_text)
             for item in items
         ),
         backlog_ok=backlog_ok,
@@ -861,7 +952,7 @@ def _carry_previous(
         return
     if isinstance(previous_item.get("first_seen_at"), str) and previous_item["first_seen_at"]:
         current["first_seen_at"] = previous_item["first_seen_at"]
-    for field in ("generation", "last_validated", "miura_answer", "handoff"):
+    for field in ("generation", "last_validated", "miura_answer", "handoff", "implementation"):
         if isinstance(previous_item.get(field), dict):
             current[field] = dict(previous_item[field])
     artifact = previous_item.get("artifact")
@@ -940,6 +1031,7 @@ def build_document(
         queue.append(item)
     document: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "asks_first": True,
         "pane": pane,
         "generated_at": now_iso,
         "run_started_at": run_started_iso,
@@ -1061,6 +1153,10 @@ def record_artifact(
     _, missing_artifact = validate_artifact(artifact)
     if missing_artifact:
         raise ValueError("成果物が不足しています: " + "・".join(missing_artifact))
+    if (artifact.get("kind") == "reply_draft" and PRODUCTION_CLAIM.search(str(artifact.get("draft")))
+            and not is_substantive_text(artifact.get("production_evidence"))):
+        raise ValueError("回答案に本番への反映が書かれています。devel への反映の時点では「開発環境に反映しました」と記載してください。"
+                         "本番への反映を確認済みなら --production-evidence に確認した記録を指定してください")
     new_digest = artifact_digest(artifact)
     candidate_presentation: dict[str, Any] | None = None
     if presentation is not None:
@@ -1088,9 +1184,10 @@ def record_artifact(
         target = next((item for item in queue if item.get("key") == key), None)
         if target is None:
             raise KeyError(f"{key} は顧客依頼キューにありません")
-        _require_decision_fields(target, artifact, handoff, stamp)
+        _require_decision_fields(target, artifact, handoff, stamp, (candidate_presentation or {}).get("channel"))
         stored_artifact = {
             **artifact,
+            "input_digest": (target.get("generation") or {}).get("input_digest", ""),
             "digest": new_digest,
             "recorded_at": artifact.get("recorded_at") or stamp,
         }
@@ -1124,11 +1221,11 @@ def record_artifact(
 
 
 def _require_decision_fields(
-    target: dict[str, Any], artifact: object, handoff: Mapping[str, str] | None, stamp: str,
+    target: dict[str, Any], artifact: object, handoff: Mapping[str, str] | None, stamp: str, channel: object,
 ) -> None:
     if handoff is not None:
         target["handoff"] = {**handoff, "recorded_at": stamp}
-    missing = decision_missing(target, artifact, None)
+    missing = [*decision_missing(target, artifact, None), *draft_not_asked(target, artifact, channel)]
     if missing:
         raise ValueError(f"{target['key']}: 不足: " + "・".join(missing))
 
@@ -1210,7 +1307,7 @@ def record_presentation(
             _, missing_artifact = validate_artifact(artifact)
             if missing_artifact:
                 raise ValueError(f"{key}: 先に成果物を記録してから提示記録を保存してください（不足: {'・'.join(missing_artifact)}）")
-            _require_decision_fields(target, artifact, handoff, stamp)
+            _require_decision_fields(target, artifact, handoff, stamp, candidate["channel"])
             digest = artifact_digest(artifact)
             request_at, _ = item_request_time(target)
             stored = {**candidate, "run_dir": run_dir, "artifact_digest": digest}
@@ -1231,6 +1328,11 @@ def record_presentation(
         return document
 
 
+def queue_breakdown(evaluation: QueueEvaluation) -> str:
+    return (f"三浦さんの伺い {len(evaluation.asking)} 件・結果待ち {len(evaluation.tracking)} 件"
+            f"・除外 {len(evaluation.excluded)} 件")
+
+
 def format_pending_message(evaluation: QueueEvaluation, queue_path: Path | None = None) -> str:
     script = str(Path(__file__).resolve())
     file_arg = f" --file {shlex.quote(str(queue_path))}" if queue_path is not None else ""
@@ -1241,16 +1343,16 @@ def format_pending_message(evaluation: QueueEvaluation, queue_path: Path | None 
             f"確認: {shlex.quote(script)} check{file_arg}"
         )
     pending = evaluation.pending
+    breakdown = queue_breakdown(evaluation)
     if not pending:
         return (
-            f"顧客依頼キュー: 未処理 0 件"
-            f"（処理済み {len(evaluation.processed)} 件・除外 {len(evaluation.excluded)} 件）。"
+            f"顧客依頼キュー: 未処理 0 件（{breakdown}）。"
         )
     details = " / ".join(f"{item.key}（不足: {'・'.join(item.missing)}）" for item in pending)
     return (
         f"顧客依頼キューに未処理 {len(pending)} 件があります"
-        f"（処理済み {len(evaluation.processed)} 件・除外 {len(evaluation.excluded)} 件）。"
-        "課題キーの列挙だけでは処理済みになりません。"
+        f"（{breakdown}）。"
+        "課題キーの列挙と指揮への引き継ぎだけでは、この回の処理は完了しません。"
         "依頼ごとに回答案（または確認待ちの理由・次の担当・途中報告案）と三浦さんへの提示記録を保存してください。"
         f"未処理: {details}。"
         f"確認: {shlex.quote(script)} check{file_arg}"
@@ -1266,53 +1368,140 @@ def _report_field_lines(label: str, saved: object) -> list[str]:
     return [f"  - {label}:", *(f"    > {line}".rstrip() for line in lines)]
 
 
+def _document_rows(document: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    raw_rows = document.get("rows")
+    return {row["key"]: row for row in (raw_rows if isinstance(raw_rows, list) else [])
+            if isinstance(row, dict) and isinstance(row.get("key"), str)}
+
+
+@dataclass(frozen=True)
+class ReportKeys:
+    asks: tuple[str, ...]
+    open: tuple[str, ...]
+    excluded: tuple[str, ...]
+    cleanup: tuple[str, ...]
+
+    @property
+    def listed(self) -> tuple[str, ...]:
+        return (*self.asks, *self.open)
+
+    @property
+    def counted(self) -> tuple[str, ...]:
+        return (*self.excluded, *self.cleanup)
+
+    @property
+    def counts_line(self) -> str:
+        return f"除外済み {len(self.excluded)} 件・担当の整理 {len(self.cleanup)} 件"
+
+
+def report_keys(document: Mapping[str, Any], evaluation: QueueEvaluation) -> ReportKeys:
+    items = {str(item["key"]): item for item in queue_items_from_document(document)}
+    excluded = tuple(item.key for item in evaluation.excluded)
+    asks = tuple(key for key, item in items.items() if key not in excluded and asks_miura(item))
+    raw_keys = document.get("keys")
+    rows = _document_rows(document)
+    others = [key for key in (*rows, *(raw_keys if isinstance(raw_keys, list) else ())) if key not in items]
+    due = tuple(dict.fromkeys(key for key in others if base_kind(str(rows.get(key, {}).get("kind"))) == "期限"))
+    return ReportKeys(
+        asks=asks,
+        open=(*(key for key in items if key not in excluded and key not in asks), *due),
+        excluded=excluded,
+        cleanup=tuple(dict.fromkeys(key for key in others if key not in due)),
+    )
+
+
+def miura_ask_lines(skip: frozenset[str]) -> list[str]:
+    """One line per open inbox ask addressed to Miura, except those already shown with a queue item."""
+    try:
+        entries = inbox_read.inbox_entries(inbox_read.paths()[0])
+    except FileNotFoundError:
+        return []
+    answered = inbox_read.answered_ids(inbox_read.answers_path()) | frozenset(inbox_read.withdrawal_times(entries))
+    lines = []
+    for ask in inbox_read.open_asks(entries, answered):
+        report = ask.report
+        if (not (_addressed_to_miura_only(report) or inbox_read.backlog_confirmation(report))
+                or any(inbox_read.names(report["id"], ref) for ref in skip)):
+            continue
+        asked = [str(question["question"]) for number in ask.open_questions
+                 if isinstance(question := inbox_read.questions_of(report)[number - 1], dict) and question.get("question")]
+        text = " / ".join(asked) or str(report.get("text") or "-").strip().partition("\n")[0]
+        at = ask.at.astimezone(lead_decisions.JST).strftime("%m/%d %H:%M") if ask.at else "-"
+        lines.append(f"- 伺い `{report['id'][:8]}` {report.get('worktree') or '-'}（{at}）: {' '.join(text.split())[:ASK_LINE_LIMIT]}")
+    return lines
+
+
+def _item_lines(key: str, item: Mapping[str, Any], summary: Mapping[str, Any]) -> list[str]:
+    lines = [f"- **{key}** {summary.get('kind') or ''}".rstrip()]
+    for label, field in REPORT_ROW_FIELDS:
+        if summary.get(field) != "-":
+            lines += _report_field_lines(label, summary.get(field))
+    for landing in landings_of(item):
+        lines += _report_field_lines("依頼の後の実装", f"{landing.get('ref')} {landing.get('text') or ''}".rstrip())
+    if answer := miura_answer_of(item):
+        lines += _report_field_lines("三浦さんの回答（決定済み・実行待ち）", answer["text"])
+        lines += _report_field_lines("回答の時刻", answer.get("answered_at"))
+        lines += _report_field_lines("実行する担当", answer.get("executor"))
+    if handoff := handoff_of(item):
+        lines += _report_field_lines(REPORT_HANDOFF_LABELS[handoff[0]], handoff[1])
+    raw_presentation = item.get("presentation")
+    presentation: dict[str, Any] = raw_presentation if isinstance(raw_presentation, dict) else {}
+    if presentation.get("channel") in DRAFT_CHANNELS:
+        lines += _report_field_lines("伺いの ID", presentation.get("ref"))
+    raw_artifact = item.get("artifact")
+    artifact: dict[str, Any] = raw_artifact if isinstance(raw_artifact, dict) else {}
+    for label, field in REPORT_ARTIFACT_FIELDS.get(str(artifact.get("kind")), ()):
+        lines += _report_field_lines(label, artifact.get(field))
+    raw_generation = item.get("generation")
+    generation: dict[str, Any] = raw_generation if isinstance(raw_generation, dict) else {}
+    lines += _report_field_lines("確認事項", generation.get("human_check"))
+    if delay_label := REPORT_GENERATION_DELAY_LABELS.get(str(generation.get("status"))):
+        lines += _report_field_lines(delay_label, generation.get("reason"))
+    return lines
+
+
 def render_report_section(
     document: Mapping[str, Any],
     *,
     decisions: Mapping[str, lead_decisions.Decision] | None = None,
     orca: str | None = None,
 ) -> str:
-    queue_items = {str(item["key"]): item for item in queue_items_from_document(document)}
-    excluded_reasons = {
-        item.key: item.excluded_reason
-        for item in evaluate_document(document, decisions=decisions, orca=orca).excluded
-    }
-    raw_rows = document.get("rows")
-    rows = {
-        row["key"]: row
-        for row in (raw_rows if isinstance(raw_rows, list) else [])
-        if isinstance(row, dict) and isinstance(row.get("key"), str)
-    }
-    raw_keys = document.get("keys")
-    listed_keys = [key for key in (raw_keys if isinstance(raw_keys, list) else []) if isinstance(key, str)]
-    keys = list(dict.fromkeys((*rows, *queue_items, *listed_keys)))
-    lines = [REPORT_SECTION_HEADING, "", *([] if keys else ["なし"])]
-    for key in keys:
-        item = queue_items.get(key, {})
-        summary = rows.get(key, item)
-        lines.append(f"- **{key}** {summary.get('kind') or ''}".rstrip())
-        if key in excluded_reasons:
-            lines += _report_field_lines("決定", excluded_reasons[key])
-            continue
-        for label, field in REPORT_ROW_FIELDS:
-            if summary.get(field) != "-":
-                lines += _report_field_lines(label, summary.get(field))
-        if answer := miura_answer_of(item):
-            lines += _report_field_lines("三浦さんの回答（決定済み・実行待ち）", answer["text"])
-            lines += _report_field_lines("回答の時刻", answer.get("answered_at"))
-            lines += _report_field_lines("実行する担当", answer.get("executor"))
-        if handoff := handoff_of(item):
-            lines += _report_field_lines(REPORT_HANDOFF_LABELS[handoff[0]], handoff[1])
-        raw_artifact = item.get("artifact")
-        artifact: dict[str, Any] = raw_artifact if isinstance(raw_artifact, dict) else {}
-        for label, field in REPORT_ARTIFACT_FIELDS.get(str(artifact.get("kind")), ()):
-            lines += _report_field_lines(label, artifact.get(field))
-        raw_generation = item.get("generation")
-        generation: dict[str, Any] = raw_generation if isinstance(raw_generation, dict) else {}
-        lines += _report_field_lines("確認事項", generation.get("human_check"))
-        if delay_label := REPORT_GENERATION_DELAY_LABELS.get(str(generation.get("status"))):
-            lines += _report_field_lines(delay_label, generation.get("reason"))
-    return "\n".join(lines) + "\n"
+    items = {str(item["key"]): item for item in queue_items_from_document(document)}
+    rows = _document_rows(document)
+    keys = report_keys(document, evaluate_document(document, decisions=decisions, orca=orca))
+
+    def blocks(names: tuple[str, ...]) -> list[str]:
+        return [line for key in names for line in _item_lines(key, items.get(key, {}), rows.get(key, items.get(key, {})))]
+
+    shown = frozenset(str(presentation["ref"]) for key in keys.asks
+                      if isinstance(presentation := items[key].get("presentation"), dict) and presentation.get("ref"))
+    asks = miura_ask_lines(shown)
+    return "\n".join([
+        f"{REPORT_ASKS_HEADING}（{len(keys.asks) + len(asks)} 件）", "", *(blocks(keys.asks) + asks or ["なし"]), "",
+        f"{REPORT_SECTION_HEADING}（未対応 {len(keys.open)} 件。返信するまで毎回掲載）", "",
+        *(blocks(keys.open) or ["なし"]), "",
+        REPORT_COUNTS_HEADING, "", keys.counts_line,
+    ]) + "\n"
+
+
+def report_layout_problems(document: Mapping[str, Any], evaluation: QueueEvaluation, report: str) -> list[str]:
+    if not document.get("asks_first"):
+        return []
+    keys = report_keys(document, evaluation)
+    lines = report.strip().splitlines()
+    first = section_heading(lines[0]) if lines else None
+    problems = []
+    if first is None or not first[1].startswith(REPORT_ASKS_HEADING.removeprefix("## ")):
+        problems.append(f"報告の先頭は「{REPORT_ASKS_HEADING}」の節にしてください。走査の結果などはその後に記載します")
+    section, _ = customer_reply_section(report)
+    opening = section.partition(REPORT_SECTION_HEADING)[0]
+    if misplaced := [key for key in keys.asks if key not in extract_key_blocks(opening)]:
+        problems.append(f"冒頭の節に伺いの件がありません: {'、'.join(misplaced)}")
+    if listed := [key for key in keys.counted if key in extract_key_blocks(section)]:
+        problems.append(f"除外済みと担当の整理の件は件数だけにしてください: {'、'.join(listed)}")
+    if keys.counts_line not in report:
+        problems.append(f"件数の行「{keys.counts_line}」がありません")
+    return problems
 
 
 def render_command(queue_path: Path) -> str:
@@ -1386,6 +1575,9 @@ def main(argv: list[str] | None = None) -> int:
     rec_p.add_argument("--next-owner")
     rec_p.add_argument("--interim-report")
     rec_p.add_argument("--interim-report-file", type=Path)
+    rec_p.add_argument("--devel-status", help="'未反映: <根拠>' or '一部反映: <残り>' when something landed after the request, "
+                       "or '返信保留: <回答の原文>' when Miura put the reply off after that")
+    rec_p.add_argument("--production-evidence", help="the record that confirms a production release the draft states")
     rec_p.add_argument("--present-channel", choices=sorted(PRESENTATION_CHANNELS))
     rec_p.add_argument("--present-ref", default="")
     rec_p.add_argument("--present-summary", default="")
@@ -1413,7 +1605,7 @@ def main(argv: list[str] | None = None) -> int:
     answer_p.add_argument("--executor", default="", help="the lane or person who carries the answer out")
 
     render_p = sub.add_parser(
-        "render", help="print the 顧客への未返信 section of the final report with the saved strings of every item",
+        "render", help="print the opening sections of the final report with the saved strings of every open item",
     )
     render_p.add_argument("--file", type=Path, default=default_queue_file())
     render_p.add_argument("--decisions", type=Path, help="lead-decisions.jsonl path")
@@ -1437,12 +1629,14 @@ def main(argv: list[str] | None = None) -> int:
                 report_text=report_text,
                 orca=args.orca,
                 handoff_exists=live_handoff_lookup(args.orca),
+                verify_text=bool(document.get("asks_first")),
             )
+            problems = report_layout_problems(document, evaluation, report_text) if report_text is not None else []
             if args.json:
                 print(json.dumps(evaluation.to_dict(), ensure_ascii=False, indent=2))
             else:
-                print(format_pending_message(evaluation, queue_path))
-            return 0 if evaluation.is_done else 1
+                print("\n".join([format_pending_message(evaluation, queue_path), *problems]))
+            return 0 if evaluation.is_done and not problems else 1
 
         if args.command == "list":
             document = _read_queue_document(queue_path)
@@ -1474,6 +1668,8 @@ def main(argv: list[str] | None = None) -> int:
             if has_draft:
                 draft = _read_text_arg(args.draft, args.draft_file, "--draft")
                 artifact: dict[str, Any] = {"kind": "reply_draft", "draft": draft.strip(), "recorded_by": args.by}
+                if args.production_evidence:
+                    artifact["production_evidence"] = args.production_evidence.strip()
             else:
                 interim = _read_text_arg(args.interim_report, args.interim_report_file, "--interim-report")
                 artifact = {
@@ -1483,6 +1679,8 @@ def main(argv: list[str] | None = None) -> int:
                     "interim_report": interim.strip(),
                     "recorded_by": args.by,
                 }
+                if args.devel_status:
+                    artifact["devel_status"] = args.devel_status.strip()
             presentation: dict[str, Any] | None = None
             if args.present_channel:
                 presentation = {

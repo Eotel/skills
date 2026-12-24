@@ -39,6 +39,7 @@ from typing import TextIO
 
 import customer_reply_draft
 import customer_reply_queue
+import implementation_evidence
 from harness_github import use_harness_account
 import hourly_delivery
 import hourly_runtime
@@ -91,7 +92,9 @@ TIME_ELAPSED_SEGMENT = re.compile(r" \| (\d{4}/\d{2}/\d{2} \d{2}:\d{2})(?: [^|]*
 STATUS_OWNER_SEGMENT = re.compile(r" \| ([^|]+で自分が担当)(?: \| (.*))?$")
 NON_OWNER_PARTS = ("報告 ", "PR ", "issue ", "答え ", "担当へ未送達", "話題を取れなかった")
 RELATED_PR = re.compile(r"(?:^| \| )PR ([\w.-]+/[\w.-]+#\d+) (merge 済み|クローズ済み|レビュー待ち|下書き|承認済み|修正依頼|open)")
+RELATED_ISSUES = re.compile(r"(?:^| \| )issue ([^|]+)")
 CUSTOMER_ANSWER_LIMIT = 60
+PENDING_LIMIT = 10
 
 
 @dataclass(frozen=True)
@@ -480,6 +483,8 @@ def backlog_reply_row(kind: str, key: str, line: str) -> dict:
         "owner": owner,
         "answer": answer,
         "related_prs": [{"ref": match[1], "state": match[2]} for match in RELATED_PR.finditer(tail)],
+        "related_issues": [ref for match in RELATED_ISSUES.finditer(tail)
+                           for ref in implementation_evidence.github_refs(match[1])],
     }
 
 
@@ -563,16 +568,25 @@ def report_customer_replies(reads: dict[str, dict], directory: Path, now: dateti
     breakdown = "・".join(f"{kind} {counts[kind]}" for kind in CANDIDATE_KINDS)
     queue_status = (
         f"顧客依頼キュー 未処理 {len(evaluation.pending)} 件"
-        f"（処理済み {len(evaluation.processed)}・除外 {len(evaluation.excluded)}）"
+        f"（{customer_reply_queue.queue_breakdown(evaluation)}）"
         if evaluation.backlog_ok
         else "顧客依頼キュー 未確認（backlog-watch 失敗）"
     )
-    emit(f"最終報告の『顧客への未返信』に書く課題キー 全 {len(ordered)} 件（{breakdown}）。"
-         f"担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する"
+    report_keys = customer_reply_queue.report_keys(queue_document, evaluation)
+    emit(f"顧客の依頼 全 {len(ordered)} 件（{breakdown}）。最終報告は render の出力で始め、"
+         f"{len(report_keys.listed)} 件を課題キーごとに、残りを件数（{report_keys.counts_line}）で記載する。"
+         f"Stop hook が最終報告と照合する"
          f" | {queue_status}"
          f" | {destination}")
     for item in ordered:
         emit(f"  {item['key']} | {item['kind']} | {item['request']} | {item['owner']} | {item['answer']}")
+    if evaluation.pending:
+        landed = {item["key"] for item in queue_document["queue"] if customer_reply_queue.landings_of(item)}
+        names = [f"{item.key}{'（依頼後の実装あり）' if item.key in landed else ''}"
+                 for item in sorted(evaluation.pending, key=lambda item: item.key not in landed)]
+        emit(f"  この回に回答案か確認待ちを作成: {'、'.join(names[:PENDING_LIMIT])}"
+             f"{f' ほか {len(names) - PENDING_LIMIT} 件' if len(names) > PENDING_LIMIT else ''}"
+             " | 不足は customer_reply_queue.py check、入力は customer-reply-inputs/<KEY>.json")
 
 
 def print_topic_drift(outputs: dict[Path, list[str]], emit: Callable[[str], None]) -> None:
