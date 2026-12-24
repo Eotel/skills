@@ -167,8 +167,7 @@ class AskStateTests(unittest.TestCase):
         reworded = {**second, "question": f"ask {self.ASK[:8]}:2 の日付は変更しますか？"}
         cases = {"named": (second, {"questions": [second]}),
                  "reworded when shown": (reworded, {"questions": [second]}),
-                 "withdrawn": (second, {"questions": [second], "withdraws": [f"{self.ASK}:2"]}),
-                 "withdrawn without questions": (second, {"withdraws": [f"{self.ASK}:2"]})}
+                 "withdrawn": (second, {"questions": [second], "withdraws": [f"{self.ASK}:2"]})}
         for name, (shown, link) in cases.items():
             with self.subTest(name):
                 for path in (self.answers, self.claims, self.state):

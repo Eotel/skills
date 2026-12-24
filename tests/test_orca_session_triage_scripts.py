@@ -12136,13 +12136,14 @@ class HourlyStateTests(unittest.TestCase):
             "same header": ({"question": "もう一度伺います。いつですか？", "header": "公開の時期", "context": named}, None, True),
             "the other question of the ask": ({**second, "context": named}, 1, False),
             "no questions": (None, None, True),
+            "no questions, and it withdrew only the other question": (None, 1, True),
         }
         for name, (question, number, replaced) in cases.items():
             with self.subTest(name):
                 entries = [{"id": asked, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
                             "text": "伺い", "questions": [first, second]},
                            {"id": later, "ts": "2026-11-14T09:00:30Z", "kind": "ask", "worktree": "worker",
-                            "text": named, **({"questions": [question]} if question else {})}]
+                            "text": named, **({"questions": [question]} if question else {"withdraws": [f"{asked}:2"]})}]
                 found = hourly_state.inbox_read.reissues(asked, entries, {number} if number else ())
                 self.assertEqual([item.id for item in found], [later] if replaced else [])
 

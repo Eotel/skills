@@ -928,8 +928,8 @@ def asks_again(ask: dict, later: dict, numbers: Collection[int] = ()) -> bool:
 def reissues(ask_id: str, entries: list[dict], numbers: Collection[int] = ()) -> list[Reissue]:
     """Asks of the same worktree and repository sent after the ask with this full id that withdraw it or one of its
     questions (`triage-notify --withdraws`), or name its id in their text or questions and ask it again (asks_again),
-    oldest first. `numbers` limits both to those questions of the ask, and an ask without questions replaces only
-    what it withdraws, if anything. A handoff, which names every ask it carries, is not one."""
+    oldest first. `numbers` limits both to those questions of the ask; an ask without questions that names it
+    replaces them all, since its text may change what the others ask. A handoff, which names every ask it carries, is not one."""
     asked = next((item for item in entries if item.get("kind") == "ask" and item.get("id") == ask_id), None)
     since = asked_at(asked) if asked else None
     if asked is None or since is None:
@@ -946,7 +946,7 @@ def reissues(ask_id: str, entries: list[dict], numbers: Collection[int] = ()) ->
                                          ask_id)
         reissue = Reissue(str(item["id"]), str(item.get("ts") or ""), withdrawn)
         replaced = any(reissue.covers(number) for number in numbers) if numbers else withdrawn
-        if replaced or named and (not withdrawn or questions_of(item)) and asks_again(asked, item, numbers):
+        if replaced or named and asks_again(asked, item, numbers):
             found.append((at, reissue))
     return [reissue for _, reissue in sorted(found, key=itemgetter(0))]
 
