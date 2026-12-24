@@ -191,6 +191,7 @@ class SameRunReplyTests(unittest.TestCase):
             "本番環境に反映しました。",
             "本番への反映は完了しました。",
             "本番反映しました。",
+            "本番環境に反映済です。",
             "本番への反映は完了しています。",
             "本番への反映が済んでいます。",
         ):
@@ -453,6 +454,7 @@ class ImplementationEvidenceTests(unittest.TestCase):
                     ("lane-4", "2026-01-01T15:15:00+00:00", f"example/server#7 は{text}")
                     for text in (
                         "devel への反映が完了していません。",
+                        "devel への反映は完了しておりません。",
                         "devel に反映完了予定です。",
                         "devel に反映しましたらご連絡します。",
                     )

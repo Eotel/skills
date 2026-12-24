@@ -22,10 +22,10 @@ GITHUB_REF = re.compile(
 )
 DEVEL_LANDED = re.compile(
     r"(?:devel|開発環境)[^\n。]{0,40}反映"
-    r"(?:(?:(?:いた|致)?しました|されました)(?!ら)|した(?!後|あと|ら|い|場合)|済|(?:が|を|は)?完了(?!後|予定|待ち|次第|した[後ら]|しましたら|して(?:い)?(?:ない|ません)))"
+    r"(?:(?:(?:いた|致)?しました|されました)(?!ら)|した(?!後|あと|ら|い|場合)|済|(?:が|を|は)?完了(?!後|予定|待ち|次第|した[後ら]|しましたら|して(?:い|おり)?(?:ない|ません)))"
 )
 BACKLOG_KEY = re.compile(r"(?<![A-Z0-9_])[A-Z][A-Z0-9_]*-\d+(?![\d-])")
-NOT_LANDED = re.compile(r"未反映|反映待ち|反映して(?:い)?(?:ない|ません)")
+NOT_LANDED = re.compile(r"未反映|反映待ち|(?:反映|完了)して(?:い|おり)?(?:ない|ません)")
 TRIAGE_WORKTREES = frozenset(("triage-hourly", "triage-lead"))
 WRITE_PERMISSIONS = frozenset(("ADMIN", "MAINTAIN", "WRITE"))
 MAX_REFS = 10
@@ -56,6 +56,10 @@ def github_refs(text: str) -> list[str]:
 def writable(repository: Mapping[str, Any]) -> bool:
     """A customer comment can name any public repository; only ours can prove our own work."""
     return repository.get("viewerPermission") in WRITE_PERMISSIONS
+
+
+def states_landing(text: str) -> bool:
+    return any(DEVEL_LANDED.search(line) and not NOT_LANDED.search(line) for line in text.splitlines())
 
 
 def names_requests(line: str) -> bool:
@@ -155,8 +159,7 @@ def reported_landings(
             (
                 line.strip()
                 for line in text.splitlines()
-                if DEVEL_LANDED.search(line)
-                and not NOT_LANDED.search(line)
+                if states_landing(line)
                 and (named.search(line) or not names_requests(line))
             ),
             None,

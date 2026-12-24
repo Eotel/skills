@@ -94,9 +94,11 @@ class BacklogTurnTests(unittest.TestCase):
                 self.assertNotIn("DEMO-2", error)
                 self.assertIn("所属一覧", send(root, change.format("DEMO-3"))[1])
                 self.assertEqual(send(root, change.format("DEMO-2"))[0], 0)
-                self.assertEqual(
-                    send(root, "次の課題を「連絡済」に変更してください: DEMO-1")[0], 1
-                )
+                for refused in (
+                    "次の課題を「連絡済」に変更してください: DEMO-1",
+                    "DEMO-1: 「連絡済」に変更するため、対応をお願いします。",
+                ):
+                    self.assertEqual(send(root, refused)[0], 1, refused)
                 for allowed in (
                     "変更しないでください",
                     "変更しました",

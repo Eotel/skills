@@ -125,7 +125,7 @@ DRAFT_NOT_ASKED = "回答案の伺い（board_ask・ask_user_question・backlog_
 DEVEL_STATUS = re.compile(r"^(?:未反映|一部反映)[:：]\s*\S")
 REPLY_HELD = re.compile(r"^返信保留[:：]\s*\S")
 PRODUCTION_CLAIM = re.compile(
-    r"本番(?:環境)?(?:(?:に|へ)も?の?)?反映(?:(?:は|が|を)?完了)?(?:[はがも]?済(?:み|んで)|(?:(?:いた|致)?しました|されました|です)(?!ら)|して(?:います|おります))")
+    r"本番(?:環境)?(?:(?:に|へ)も?の?)?反映(?:(?:は|が|を)?完了)?(?:[はがも]?済(?!んでい(?:ない|ません)|んでおりません)|(?:(?:いた|致)?しました|されました|です)(?!ら)|して(?:います|おります))")
 HandoffExists = Callable[[str, str], bool]
 
 
@@ -618,7 +618,7 @@ def reply_missing(item: Mapping[str, Any], artifact: object) -> list[str]:
         return [JUDGMENT_REQUIRED] if generated and miura_answer_of(item) is None else []
     answered = draft_answered(item, artifact)
     drafted = scan_sessions.parse_time(artifact.get("recorded_at"))
-    states_devel = implementation_evidence.DEVEL_LANDED.search(str(artifact.get("draft")))
+    states_devel = implementation_evidence.states_landing(str(artifact.get("draft")))
     newer = [str(row["ref"]) for row in landed if drafted
              and (row.get("source") == "pull_request" or not states_devel)
              and (merged := scan_sessions.parse_time(row.get("at"))) and drafted < merged
