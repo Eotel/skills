@@ -117,6 +117,21 @@ class CloseTabsTests(unittest.TestCase):
                 self.assertEqual(result, expected)
                 self.assertEqual(closed.call_count, int(expected))
 
+    def test_a_tab_showing_claudes_own_suggestion_closes_and_one_holding_a_draft_stays(self) -> None:
+        rows = json.loads(self.scan.read_text())
+        tabs = close_tabs.OrcaTabs("unused")
+        frame = {"source": "screen", "draft": "merge it once CI passes", "tail": ["─" * 40, "❯", "─" * 40]}
+        for extra, allowed in (({"draftIsSuggestion": True}, True), ({}, False)):
+            with (self.subTest(extra=extra), patch.object(tabs, "agent_changes", return_value=[]),
+                  patch.object(close_tabs.hourly_runtime, "orca_result",
+                               return_value={"runs": [], "nextCursor": None, "run": None}),
+                  patch.object(close_tabs.scan_sessions, "read_screens",
+                               return_value={(None, "term_agent"): {**frame, **extra}})):
+                ok, message = close_tabs.close_one(rows, "term_agent", tabs, self.projects, self.inbox,
+                                                   close_tabs.Caller(None, None, None), self.dir / "state.json",
+                                                   preview=True)
+            self.assertEqual(ok, allowed, message)
+
     def test_a_tab_whose_transcript_moved_after_the_scan_stays_open(self) -> None:
         self.write_transcript({"type": "assistant", "timestamp": "2026-10-28T05:12:58.000Z"},
                               {"type": "cost-state", "totalCostUSD": 1.0})

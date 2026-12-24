@@ -1285,8 +1285,8 @@ def codex_idle_screen_signature(terminal: dict, screen: dict | None) -> str | No
 
 
 def has_draft(screen: dict) -> bool:
-    """Whether Orca reports a nonempty `draft`, which can also be Claude's suggestion."""
-    return screen.get("draft") not in (None, "")
+    """Whether Orca reports a `draft` that may be typed text; Orca without `draftIsSuggestion` cannot tell."""
+    return screen.get("draft") not in (None, "") and screen.get("draftIsSuggestion") is not True
 
 
 # Enough of an unsent draft to tell Claude's suggestion from the user's instruction; the rest is the user's
@@ -1728,7 +1728,7 @@ def done_cards(agents: list[dict], terms: list[dict], screens: Screens | None = 
             "done_at": iso_time(agent.get("stateStartedAt")), "interrupted": bool(agent.get("interrupted")),
             "prompt": agent.get("prompt") or "", "last_message": agent.get("lastAssistantMessage") or "",
             "screen_tail": screen_tail(screen) if screen else [], "draft": has_draft(screen) if screen else None,
-            "draft_text": draft_excerpt(screen) if screen else None,
+            "draft_text": (draft_excerpt(screen) if has_draft(screen) else "") if screen else None,
             "composer_empty": composer_empty(screen, agent.get("agentType")) if screen else None,
         }
 
