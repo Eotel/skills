@@ -25,9 +25,9 @@ from scan_sessions import named_repository
 
 SCREEN = re.compile(r"-ui\d*$")
 REFERENCE = re.compile(
-    r"github\.com/(?P<url>[\w.-]+/[\w.-]+)/(?:pull|issues)/(?P<url_number>\d+)"
-    r"|(?<![\w./-])(?P<repo>[A-Za-z][\w.-]*(?:/[\w.-]+)?)(?: ?(?:PR|Issue))? ?"
-    r"(?P<numbers>#\d+(?:[ ・、,/と]*#\d+)*)",
+    r"(?:github\.com/(?P<url>[\w.-]+/[\w.-]+)/(?:pull|issues)/(?P<url_number>\d+)"
+    r"|(?<![\w./-])(?P<repo>[A-Za-z][\w.-]*(?:/[\w.-]+)?)(?: ?(?:PR|Issue))? ?#(?P<number>\d+))"
+    r"(?P<chained>(?:[ ・、,/と]*#\d+)*)",
     re.IGNORECASE,
 )
 GH_TIMEOUT = 60
@@ -66,11 +66,10 @@ def references(text: str, screen: str, known: Collection[str]) -> set[Item]:
             else named_repository(name, screen, known)
         )
         if repository and not SCREEN.search(repository):
-            numbers = (
-                [match["url_number"]]
-                if match["url"]
-                else re.findall(r"\d+", match["numbers"])
-            )
+            numbers = [
+                match["url_number"] or match["number"],
+                *re.findall(r"\d+", match["chained"]),
+            ]
             found.update(Item(repository, int(number)) for number in numbers)
     return found
 
@@ -85,13 +84,17 @@ def open_items(items: tuple[Item, ...]) -> dict[Item, dict]:
             f"{{issueOrPullRequest(number:{item.number}){{{fields}}}}}"
         )
     result = gh("api", "graphql", "-f", "query=query{" + " ".join(aliases) + "}")
-    data = (json.loads(result.stdout) if result.stdout.strip() else {}).get("data")
-    if not isinstance(data, dict):
-        raise ValueError(
-            f"GitHub GraphQL: {result.stderr.strip() or result.stdout.strip()}"
-        )
+    document = json.loads(result.stdout) if result.stdout.strip() else {}
+    data = document.get("data")
+    refused = [
+        error["message"]
+        for error in document.get("errors", [])
+        if error.get("type") != "NOT_FOUND" or "issueOrPullRequest" not in error.get("path", [])
+    ]
+    if refused or not isinstance(data, dict):
+        raise ValueError(f"GitHub GraphQL: {'; '.join(refused) or result.stderr.strip() or result.stdout.strip()}")
     states = {
-        item: (data.get(f"i{index}") or {}).get("issueOrPullRequest")
+        item: data[f"i{index}"]["issueOrPullRequest"]
         for index, item in enumerate(items)
     }
     return {

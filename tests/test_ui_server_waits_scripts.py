@@ -25,13 +25,19 @@ elif args[:2] == ["issue", "list"]:
     print(json.dumps(github["issues"].get(name, [])))
 elif args[:2] == ["api", "graphql"]:
     query = args[-1]
-    data = {}
+    data, errors = {}, []
     for alias, name, number in re.findall(r'(\\w+):repository\\(owner:"acme",name:"([^"]+)"\\){issueOrPullRequest\\(number:(\\d+)\\)', query):
         state = github["states"].get(f"{name}#{number}")
+        if state == "FORBIDDEN":
+            data[alias] = None
+            errors.append({"type": "FORBIDDEN", "path": [alias], "message": f"cannot read {name}"})
+            continue
         data[alias] = {"issueOrPullRequest": state and {
             "state": state, "title": f"{name} {number}", "url": f"https://github.com/acme/{name}/issues/{number}"}}
-    print(json.dumps({"data": data}))
-    sys.exit(any(not row["issueOrPullRequest"] for row in data.values()))
+        if not state:
+            errors.append({"type": "NOT_FOUND", "path": [alias, "issueOrPullRequest"], "message": "no such number"})
+    print(json.dumps({"data": data, "errors": errors}))
+    sys.exit(bool(errors))
 else:
     sys.exit(2)
 """
@@ -150,6 +156,24 @@ class UiServerWaitsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIsNone(rows)
         self.assertIn("acme/desk-ui", result.stderr)
+
+    def test_a_server_state_github_refuses_fails_instead_of_ending_the_wait(self) -> None:
+        result, rows = self.run_check({
+            "repos": ["shop-ui", "shop-server", "core-masters"],
+            "issues": {"shop-ui": [issue("shop-ui", 1, "shop-server#10 core-masters#13")]},
+            "states": {"shop-server#10": "OPEN", "core-masters#13": "FORBIDDEN"}})
+        self.assertEqual(result.returncode, 1)
+        self.assertIsNone(rows)
+        self.assertIn("cannot read core-masters", result.stderr)
+
+    def test_numbers_chained_to_a_url_belong_to_the_same_repository(self) -> None:
+        result, rows = self.run_check({
+            "repos": ["shop-ui", "shop-server"],
+            "issues": {"shop-ui": [issue("shop-ui", 1, "https://github.com/acme/shop-server/issues/10・#12")]},
+            "states": {"shop-server#10": "CLOSED", "shop-server#12": "OPEN"}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        assert rows is not None
+        self.assertEqual([row["key"] for row in rows], ["acme/shop-ui#1 <- acme/shop-server#12"])
 
 
 if __name__ == "__main__":
