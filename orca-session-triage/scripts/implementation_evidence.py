@@ -20,7 +20,11 @@ GITHUB_REF = re.compile(
     r"github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)|(?<![\w./-])([A-Za-z][\w.-]*/[\w.-]+)#(\d+)",
     re.ASCII,
 )
-DEVEL_LANDED = re.compile(r"(?:devel|開発環境)[^\n。]{0,40}反映")
+DEVEL_LANDED = re.compile(
+    r"(?:devel|開発環境)[^\n。]{0,40}反映"
+    r"(?:(?:いた|致)?しました|した(?!後|あと|ら|い|場合)|されました|済|(?:が|を)?完了(?!後|した[後ら]))"
+)
+BACKLOG_KEY = re.compile(r"(?<![A-Z0-9_])[A-Z][A-Z0-9_]*-\d+(?![\d-])")
 NOT_LANDED = re.compile(r"未反映|反映待ち|反映して(?:い)?(?:ない|ません)")
 TRIAGE_WORKTREES = frozenset(("triage-hourly", "triage-lead"))
 WRITE_PERMISSIONS = frozenset(("ADMIN", "MAINTAIN", "WRITE"))
@@ -52,6 +56,10 @@ def github_refs(text: str) -> list[str]:
 def writable(repository: Mapping[str, Any]) -> bool:
     """A customer comment can name any public repository; only ours can prove our own work."""
     return repository.get("viewerPermission") in WRITE_PERMISSIONS
+
+
+def names_requests(line: str) -> bool:
+    return bool(BACKLOG_KEY.search(line) or GITHUB_REF.search(line))
 
 
 def read_items(refs: list[str], timeout: float) -> dict[str, dict[str, Any] | None]:
@@ -147,7 +155,9 @@ def reported_landings(
             (
                 line.strip()
                 for line in text.splitlines()
-                if DEVEL_LANDED.search(line) and not NOT_LANDED.search(line)
+                if DEVEL_LANDED.search(line)
+                and not NOT_LANDED.search(line)
+                and (named.search(line) or not names_requests(line))
             ),
             None,
         )
