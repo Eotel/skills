@@ -21,7 +21,7 @@ ISSUE_KEY = re.compile(r"(?<![A-Z0-9_])([A-Z][A-Z0-9_]*)-\d+(?![\d-])")
 MARK_CONTACTED = re.compile(
     r"連絡済み?[^\n。、]{0,12}?[」』）)]?\s*(?:に|へ)\s*(?:変更|変え|更新|切り替え|設定|進め|して|する)(?P<rest>[^\n。]*)"
 )
-NOT_A_REQUEST = re.compile(r"^(?:は)?(?:済|し?(?:ない|ません|ず|不要|まし?た|た))")
+NOT_A_REQUEST = re.compile(r"^(?:は|する)?(?:済|(?:必要|予定|こと)(?:は|が)(?:ない|ありません)|して?は(?:いけ|なら)|は(?:いけ|なら)|し?(?:ない|ません|ず|不要|まし?た|た))")
 ITEM_START = re.compile(r"^\s*(?:[-*]|\d+[.)、]|#+)\s")
 
 
@@ -36,7 +36,7 @@ def keys_to_mark_contacted(body: str) -> list[str]:
             named = [
                 found[0] for found in ISSUE_KEY.finditer(line, position, match.start())
             ]
-            current = named or current
+            current = named or current or [found[0] for found in ISSUE_KEY.finditer(line, match.start())]
             position = match.end()
             if not NOT_A_REQUEST.match(match["rest"]):
                 keys += current

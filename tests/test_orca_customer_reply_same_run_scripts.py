@@ -191,6 +191,8 @@ class SameRunReplyTests(unittest.TestCase):
             "本番環境に反映しました。",
             "本番への反映は完了しました。",
             "本番反映しました。",
+            "本番への反映は完了しています。",
+            "本番への反映が済んでいます。",
         ):
             code, refusal = run_cli(
                 path, "record", "--key", "DEMO-1", "--draft", f"テスト花子様\n\n{claim}"
@@ -446,6 +448,14 @@ class ImplementationEvidenceTests(unittest.TestCase):
                     "lane-2",
                     "2026-01-01T15:10:00+00:00",
                     "example/server#7 を明日 devel に反映します。",
+                ),
+                *(
+                    ("lane-4", "2026-01-01T15:15:00+00:00", f"example/server#7 は{text}")
+                    for text in (
+                        "devel への反映が完了していません。",
+                        "devel に反映完了予定です。",
+                        "devel に反映しましたらご連絡します。",
+                    )
                 ),
                 (
                     "lane-3",

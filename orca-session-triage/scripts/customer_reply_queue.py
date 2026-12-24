@@ -125,7 +125,7 @@ DRAFT_NOT_ASKED = "回答案の伺い（board_ask・ask_user_question・backlog_
 DEVEL_STATUS = re.compile(r"^(?:未反映|一部反映)[:：]\s*\S")
 REPLY_HELD = re.compile(r"^返信保留[:：]\s*\S")
 PRODUCTION_CLAIM = re.compile(
-    r"本番(?:環境)?(?:(?:に|へ)も?の?)?反映(?:(?:は|が|を)?完了)?(?:済み?|(?:(?:いた|致)?しました|されました|です)(?!ら))")
+    r"本番(?:環境)?(?:(?:に|へ)も?の?)?反映(?:(?:は|が|を)?完了)?(?:[はがも]?済(?:み|んで)|(?:(?:いた|致)?しました|されました|です)(?!ら)|して(?:います|おります))")
 HandoffExists = Callable[[str, str], bool]
 
 
