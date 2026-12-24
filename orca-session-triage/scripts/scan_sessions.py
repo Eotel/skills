@@ -1285,8 +1285,8 @@ def codex_idle_screen_signature(terminal: dict, screen: dict | None) -> str | No
 
 
 def has_draft(screen: dict) -> bool:
-    """Whether Orca reports a nonempty `draft`, which can also be Claude's suggestion."""
-    return screen.get("draft") not in (None, "")
+    """Whether Orca reports a `draft` that may be typed text; Orca without `draftIsSuggestion` cannot tell."""
+    return screen.get("draft") not in (None, "") and screen.get("draftIsSuggestion") is not True
 
 
 # Enough of an unsent draft to tell Claude's suggestion from the user's instruction; the rest is the user's

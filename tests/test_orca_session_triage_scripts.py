@@ -1465,6 +1465,17 @@ class ClassifyTests(unittest.TestCase):
         screen["tail"][4:5] = ["❯", "  2 行目から書いた指示"]
         self.assertFalse(scan.composer_empty(screen))
 
+    def test_claudes_own_suggestion_is_not_a_draft_only_when_orca_says_so(self) -> None:
+        lane = {**worktree("/w/d"), "agents": [done_agent("claude", "tab1:leaf1")]}
+        tab = in_pane(terminal("/w/d", "claude", "term_claude"), "tab1:leaf1")
+        frame = {"source": "screen", "draft": "CI が通ったら merge して", "tail": ["─" * 40, "❯", "─" * 40]}
+        for extra, draft in (({"draftIsSuggestion": True}, False), ({}, True)):
+            with self.subTest(extra=extra):
+                [row] = scan.build_inventory([lane], [tab], self.projects, {}, "要判断", now=NOW,
+                                             judge=judging({}), screens={(None, "term_claude"): {**frame, **extra}})
+                self.assertEqual(row["done_cards"][0]["draft"], draft)
+                self.assertEqual(row.get("draft_tabs", []), ["term_claude"] if draft else [])
+
     def test_codex_footer_does_not_mark_a_finished_tab_as_having_a_draft(self) -> None:
         lane = {**worktree("/w/d"), "agents": [done_agent("codex", "tab1:leaf1")]}
         tab = in_pane(terminal("/w/d", "codex", "term_codex"), "tab1:leaf1")
