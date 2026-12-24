@@ -6069,6 +6069,18 @@ class RmCheckTests(unittest.TestCase):
         self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
         self.assertFalse((self.wt / ".env").exists())
 
+    def test_archive_scratch_backs_up_the_settings_inside_an_ignored_directory(self) -> None:
+        (self.main / ".git/info/exclude").write_text(".claude/\n")
+        (self.wt / ".claude").mkdir()
+        (self.wt / ".claude/settings.local.json").write_text("{}\n")
+        settings = Path(self.tmp.name) / "settings"
+
+        code, result = self.run_main("--archive-scratch", "--settings-archive-dir", str(settings),
+                                     "--archive-dir", str(Path(self.tmp.name) / "archive"))
+
+        copy = settings / self.main.name / self.wt.name / ".claude/settings.local.json"
+        self.assertEqual((code, result["ok"], copy.read_text()), (0, True, "{}\n"))
+
     def test_ignored_build_outputs_do_not_keep_the_worktree(self) -> None:
         (self.main / ".git/info/exclude").write_text(
             ".astro/\n.build/\n.gitnexus/\ndist-site/\nApp.xcodeproj/\n.pre-commit-config.yaml\n")

@@ -435,7 +435,8 @@ print(json.dumps(decision), flush=True)
         for held, expected in (([".env", "apps/web/.env.local"], head), ([".env", ".tmp/"], None)):
             result = {"worktree": row["path"], "ok": False, "blockers": [], "processes": [], "records": [],
                       "review": [f"{path} (not in main checkout)" for path in held],
-                      "held": [{"path": path, "kind": "setting"} for path in held],
+                      "held": [{"path": path, "kind": "setting",
+                                **({} if path == ".tmp/" else {"backup": [path]})} for path in held],
                       "reasons": ["判断が要るファイル"], "checkout": {"head": head, "unpushed": 0}}
             with self.subTest(held=held), patch.object(pr_cleanup, "run_check", return_value=result):
                 if expected:

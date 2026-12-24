@@ -519,6 +519,7 @@ class Held(TypedDict):
     reason: str
     decision: str
     content_summary: NotRequired[str]
+    backup: NotRequired[list[str]]
 
 
 def record_kind(worktree: Path, rel: str) -> str | None:
@@ -610,9 +611,13 @@ def held_file(source: Path, rel: str, in_main: bool, keys: list[str] | None) -> 
         kind = "unknown"
         reason = f"再生成する元も用途も分かりません（{where}）"
         decision = "中身を開き、何のファイルかを確かめて、残すか捨てるかを決めてください"
-    content = held_details(source)
-    return {"path": rel, "kind": kind, "reason": reason, "decision": decision,
-            "content_summary": content}
+    item: Held = {"path": rel, "kind": kind, "reason": reason, "decision": decision,
+                  "content_summary": held_details(source)}
+    # A directory ignored as a whole (.claude/) is backed up only when it holds nothing but settings.
+    if kind == "setting" and files and all(settings_file(file) for file in files):
+        item["backup"] = [(PurePosixPath(rel) / file.relative_to(source)).as_posix() if source.is_dir() else rel
+                          for file in files]
+    return item
 
 
 def held_clone_details(clone: Path, gitdir: Path, settings: list[str]) -> list[str]:
@@ -3056,8 +3061,7 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
     def movable_now(result: dict) -> tuple[str, ...]:
         """The scratch folders and named paths, and with --archive-scratch the work records this check found."""
         found = (item["path"].rstrip("/") for item in result["records"]) if args.archive_scratch else ()
-        settings = (item["path"] for item in result["held"]
-                    if args.archive_scratch and item["kind"] == "setting" and settings_file(root / item["path"]))
+        settings = (path for item in result["held"] if args.archive_scratch for path in item.get("backup", ()))
         plans = untracked_exec_plans(Path(worktree), base, pr) if args.archive_scratch else ()
         return (*movable, *found, *settings, *plans)
 
