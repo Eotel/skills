@@ -911,10 +911,11 @@ def noted_outward_answers(hook_input: dict[str, Any], entries: list[dict]) -> di
     return found
 
 
-def reissued_answers(hook_input: dict[str, Any], state: Path, entries: list[dict]) -> dict[str, list[str]]:
+def reissued_answers(hook_input: dict[str, Any], state: Path, state_dir: Path, entries: list[dict]) -> dict[str, list[str]]:
     """Each answered ask, or question of one (`<id>:<n>`), that later asks of the same lane withdrew or ask again by
     name, with the notices `ask X（question）→ Y`.
-    Its ask is the inbox ask that shows the question (as `inbox_read.py questions` prints it), or the ask of a
+    Its ask is the one the PreToolUse hook bound to the question, the inbox ask that shows the question (as
+    `inbox_read.py questions` prints it), or the ask of a
     question hourly_state.py recorded unanswered with the same wording or for this very call (call_records: a
     record of this session made just before it, which no earlier call took)."""
     response = hook_input.get("tool_response")
@@ -925,8 +926,15 @@ def reissued_answers(hook_input: dict[str, Any], state: Path, entries: list[dict
     asks = {(str(entry["id"]), frozenset({number})): shown for entry in entries
             if entry.get("kind") == "ask" and entry.get("id") and not inbox_read.backlog_confirmation(entry)
             for number, shown in enumerate(answer_evidence.questions_of(entry), 1) if shown in answered}
-    seen = {ask_id for ask_id, _ in asks}
     backlog_ids = {entry["id"] for entry in entries if inbox_read.backlog_confirmation(entry) and entry.get("id")}
+    path = binding_file(hook_input, state_dir)
+    binding = read_json(path) if path is not None and path.is_file() else None
+    questions = (hook_input.get("tool_input") or {}).get("questions") or response.get("questions") or []
+    for index, refs in (binding.get("parts") or {}).items() if isinstance(binding, dict) else ():
+        for ask_id, _, number in (ref.partition(":") for ref in refs):
+            if ask_id not in backlog_ids and int(index) < len(questions):
+                asks.setdefault((ask_id, frozenset({int(number)} if number else ())), questions[int(index)]["question"])
+    seen = {ask_id for ask_id, _ in asks}
     transcript, call = hook_input.get("transcript_path"), hook_input.get("tool_use_id")
     try:
         recorded = list(hourly_state.read(state)["questions"].values())
@@ -959,7 +967,7 @@ def record_valid_answers(hook_input: dict[str, Any], entries: list[dict]) -> dic
         reasons.append("外へ出す操作の選択肢に、メモが付いた答えがあります。" + " / ".join(noted.values()) +
                        "。担当へ許可として渡す前に、選択肢とメモの読みを 1 問で確かめてください。"
                        "確かめた答えは hourly_state.py answered --replace-reason-file で記録を置き換えます。")
-    reissued = reissued_answers(hook_input, Path(HOURLY_STATE).expanduser(), entries)
+    reissued = reissued_answers(hook_input, Path(HOURLY_STATE).expanduser(), state_dir, entries)
     if reissued:
         reasons.append("答えた問いの ask を、後から同じ担当の ask が取り下げたか、名指しして同じことを伺っています。"
                        + " / ".join(dict.fromkeys(reason for group in reissued.values() for reason in group)) +

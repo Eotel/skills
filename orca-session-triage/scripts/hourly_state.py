@@ -3334,8 +3334,8 @@ def main(argv: list[str] | None = None) -> int:
                                  + SAVED_SCAN_DEFAULT)
     answered = commands.add_parser(
         "answered", help="record the user's answer before acting on it; name the later asks of the lane that withdrew "
-                         "the question's ask, or name it while repeating the question or its header "
-                         "(reissued_by), to check the answer still fits")
+                         "the question's ask, or name it while repeating the question or its header, "
+                         "or without questions of their own (reissued_by), to check the answer still fits")
     which = answered.add_mutually_exclusive_group(required=True)
     which.add_argument("--id")
     which.add_argument("--decision", metavar="KEY",
