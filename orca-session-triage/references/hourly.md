@@ -872,6 +872,7 @@ Stop hook は同じ定時の回の `customer-reply-candidates.json` を照合す
 
 指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask`
 で引き継ぐ。ask と tracker 差分を引き継ぐ場合は `handoff.py send --delivery` を使用する。
+`handoff.py send` は、本文が「連絡済」への変更を求める課題の担当者の役割を backlog-watch の `handoff_status.py` で照合する。開発者の番の課題と、役割か状態を確認できない課題が残っていれば送信しない。
 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
 API エラーを確認し、指揮が停止中なら定時のタブから担当へ直接送信できる。
 その場合は同じ内容を `triage-notify --kind info` で指揮に通知する。
