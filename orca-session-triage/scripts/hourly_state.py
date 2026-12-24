@@ -2339,7 +2339,7 @@ def reissued_ask_ids(value: str, entries: list[dict[str, Any]],
     ask_id, _, number = value.partition(":")
     part = int(number) if number.isdigit() else None
     replacements: list[str] = []
-    for item in inbox_read.reissues(ask_id, entries):
+    for item in inbox_read.reissues(ask_id, entries, part):
         replacement = reports.get(item.id, {})
         if (not item.withdrawn or part is None or item.covers(part)
                 or answer_evidence.names_id(json.dumps([replacement.get("text"), replacement.get("questions")],
@@ -3010,8 +3010,8 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
 
 
 def reissue_notices(items: list[dict]) -> list[str]:
-    """Set `reissued_by` on each answered question whose ask later asks of its lane withdrew or name
-    (inbox_read.reissues), and name each: on 2026-11-11 an answer to an ask withdrawn and asked again with other
+    """Set `reissued_by` on each answered question whose ask later asks of its lane withdrew or ask
+    again by name (inbox_read.reissues), and name each: on 2026-11-11 an answer to an ask withdrawn and asked again with other
     choices was recorded and relayed as it stood. A failed read of the inbox is named; the answers stay recorded."""
     try:
         entries = inbox_entries()
@@ -3023,7 +3023,7 @@ def reissue_notices(items: list[dict]) -> list[str]:
             continue
         item["reissued_by"] = [reissue.view() for reissue in found]
         notices.extend(f"注意: 問い {item['id']} の ask {ask[0][:8]} を、後から同じ担当の ask {reissue.id[:8]}"
-                       f"（{reissue.ts}）が" + ("取り下げて出し直しています" if reissue.withdrawn else "名指ししています")
+                       f"（{reissue.ts}）が" + ("取り下げて出し直しています" if reissue.withdrawn else "名指しして同じことを伺っています")
                        + "。答えが今の問いに合うかを確かめてから担当へ送ってください" for reissue in found)
     return notices
 

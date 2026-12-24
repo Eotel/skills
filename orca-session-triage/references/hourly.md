@@ -260,7 +260,8 @@ lane as permission; the hook does not judge whether they disagree. Record the
 checked answer with `hourly_state.py answered --replace-reason-file`. The
 same hook names each answered question whose inbox ask (the one showing it, or
 the ask of an unanswered record with the same wording or made in this session
-just before this call) a later ask of the same lane withdrew or names. Read that ask's text
+just before this call) a later ask of the same lane withdrew, or names while
+repeating its question or header. Read that ask's text
 and choices and check the answer still fits before recording and relaying it.
 While the Mac's 1-minute load is above 300, a PreToolUse hook
 (`scripts/bash_timeout.py`) raises each Bash call's timeout to 600000 when it

@@ -12121,6 +12121,31 @@ class HourlyStateTests(unittest.TestCase):
                                                                 "withdrew": [old]}])
         self.assertIn("取り下げて出し直しています", err)
 
+    def test_a_later_ask_on_another_subject_that_names_the_ask_does_not_replace_it(self) -> None:
+        # 2026-12-24: a later ask said "別の質問 c5213872 で伺っています", and the answer to c5213872 was held.
+        asked = "c5213872-1234-4567-8888-123456789abc"
+        named = f"公開は、別の質問 {asked[:8]} で伺っています"
+        later = "d1234567-1234-4567-8888-123456789abc"
+        first = {"question": "公開しますか？", "header": "公開"}
+        second = {"question": "いつ公開しますか？", "header": "公開の時期"}
+        cases = {
+            "another subject": ({"question": "部品を修正しますか？", "header": "部品", "context": named}, None, False),
+            "its question as a header": ({"question": "部品を修正しますか？", "header": first["question"], "context": named},
+                                         None, False),
+            "same question": ({"question": first["question"], "header": "別の見出し", "context": named}, None, True),
+            "same header": ({"question": "もう一度伺います。いつですか？", "header": "公開の時期", "context": named}, None, True),
+            "the other question of the ask": ({**second, "context": named}, 1, False),
+            "no questions": (None, None, True),
+        }
+        for name, (question, number, replaced) in cases.items():
+            with self.subTest(name):
+                entries = [{"id": asked, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+                            "text": "伺い", "questions": [first, second]},
+                           {"id": later, "ts": "2026-11-14T09:00:30Z", "kind": "ask", "worktree": "worker",
+                            "text": named, **({"questions": [question]} if question else {})}]
+                found = hourly_state.inbox_read.reissues(asked, entries, *([number] if number else []))
+                self.assertEqual([item.id for item in found], [later] if replaced else [])
+
     def test_asked_many_names_each_line_it_did_not_record_after_the_output_and_exits_2(self) -> None:
         # 2026-11-10: the line naming a closed #170 was not recorded, and tail hid it.
         lane = self.lane()

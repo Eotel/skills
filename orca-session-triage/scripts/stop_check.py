@@ -20,8 +20,8 @@ kana or kanji in the questions, options and descriptions, and a handoff sent dur
 After AskUserQuestion, the PostToolUse hook tells Claude to check, in one question, how to read
 each answer whose chosen option sends something out (a post, merge, send, push, or production
 change) while the same question carries a note. It does not judge whether they disagree. It also
-names each answered question whose inbox ask a later ask of the same lane withdrew or names
-(inbox_read.reissues): the lane may have asked it again with other choices.
+names each answered question whose inbox ask a later ask of the same lane withdrew or asks
+again by name (inbox_read.reissues): the lane may have asked it again with other choices.
 """
 
 from __future__ import annotations
@@ -940,7 +940,7 @@ def reissued_answers(hook_input: dict[str, Any], state: Path, entries: list[dict
         for reissue in inbox_read.reissues(ask_id, entries):
             found.setdefault(ask_id, []).append(
                 f"ask {ask_id[:8]}（{hourly_state.excerpt(question)}）→ ask {reissue.id[:8]}（{reissue.ts}、"
-                + ("取り下げて出し直した" if reissue.withdrawn else "名指しした") + "）")
+                + ("取り下げて出し直した" if reissue.withdrawn else "名指しして同じことを伺った") + "）")
     return found
 
 

@@ -898,8 +898,8 @@ def record_inbox_answers(args: argparse.Namespace, ids: list[str], entries: list
 
 @dataclass(frozen=True)
 class Reissue:
-    """A later ask of the same lane that withdrew an ask (or some of its questions) or names its id: the lane may
-    have asked the question again, so an answer to the old ask may no longer fit."""
+    """A later ask of the same lane that withdrew an ask (or some of its questions) or names its id and asks the same:
+    the lane may have asked the question again, so an answer to the old ask may no longer fit."""
     id: str
     ts: str
     withdrawn: tuple[str, ...]  # what it withdrew of the ask with triage-notify --withdraws: "<id>" or "<id>:<n>"
@@ -912,10 +912,23 @@ class Reissue:
         return {"id": self.id, "ts": self.ts, "withdrew": list(self.withdrawn)}
 
 
-def reissues(ask_id: str, entries: list[dict]) -> list[Reissue]:
+def asks_again(ask: dict, later: dict, number: int | None = None) -> bool:
+    """Whether a later ask that names this one repeats its question or header (of question `number` when given). An ask
+    without questions counts as repeated: its text cannot tell a new question from a mention. On 2026-12-24 an ask on
+    another subject said "別の質問 c5213872 で伺っています", and the answer to c5213872 was held."""
+    def titles(entry: dict, part: int | None = None) -> set[tuple[str, str]]:
+        return {(key, " ".join(str(question[key]).split()))
+                for index, question in enumerate(questions_of(entry), 1)
+                if isinstance(question, dict) and part in (None, index)
+                for key in ("question", "header") if question.get(key)}
+    asked, asked_later = titles(ask, number), titles(later)
+    return not asked or not asked_later or bool(asked & asked_later)
+
+
+def reissues(ask_id: str, entries: list[dict], number: int | None = None) -> list[Reissue]:
     """Asks of the same worktree and repository sent after the ask with this full id that withdraw it or one of its
-    questions (`triage-notify --withdraws`), or name its id in their text or questions, oldest first. A handoff,
-    which names every ask it carries, is not one."""
+    questions (`triage-notify --withdraws`), or name its id in their text or questions and ask it again (asks_again,
+    of its question `number` when given), oldest first. A handoff, which names every ask it carries, is not one."""
     asked = next((item for item in entries if item.get("kind") == "ask" and item.get("id") == ask_id), None)
     since = asked_at(asked) if asked else None
     if asked is None or since is None:
@@ -930,7 +943,7 @@ def reissues(ask_id: str, entries: list[dict]) -> list[Reissue]:
                           and names(ask_id, value.partition(":")[0]))
         named = answer_evidence.names_id(json.dumps([item.get("text"), item.get("questions")], ensure_ascii=False),
                                          ask_id)
-        if withdrawn or named:
+        if withdrawn or named and asks_again(asked, item, number):
             found.append((at, Reissue(str(item["id"]), str(item.get("ts") or ""), withdrawn)))
     return [reissue for _, reissue in sorted(found, key=itemgetter(0))]
 
