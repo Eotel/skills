@@ -429,6 +429,22 @@ print(json.dumps(decision), flush=True)
                 pr_cleanup.verify_completion_basis(row, "Backlog返信は未完了", require_basis=True)
             pr_cleanup.verify_completion_basis(row, "完了: 対応済み", require_basis=True, inbox=inbox)
 
+    def test_the_preview_passes_settings_that_the_removal_backs_up(self) -> None:
+        row = {"path": "/w/lane", "scanned_at": "2026-12-24T00:00:00Z"}
+        head = "b" * 40
+        for held, expected in (([".env", "apps/web/.env.local"], head), ([".env", ".tmp/"], None)):
+            result = {"worktree": row["path"], "ok": False, "blockers": [], "processes": [], "records": [],
+                      "review": [f"{path} (not in main checkout)" for path in held],
+                      "held": [{"path": path, "kind": "setting",
+                                **({} if path == ".tmp/" else {"backup": [path]})} for path in held],
+                      "reasons": ["判断が要るファイル"], "checkout": {"head": head, "unpushed": 0}}
+            with self.subTest(held=held), patch.object(pr_cleanup, "run_check", return_value=result):
+                if expected:
+                    self.assertEqual(pr_cleanup.check_checkout(row, None, set(), None), expected)
+                else:
+                    with self.assertRaises(ValueError):
+                        pr_cleanup.check_checkout(row, None, set(), None)
+
     def test_no_pr_finished_worktree_archives_records_and_removes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -566,12 +582,12 @@ print(json.dumps(decision), flush=True)
             # Case 1: held file prevents copying .claude/reviews to main or moving .yomiyasu
             result_held = {"worktree": str(wt), "ok": False, "blockers": [], "processes": [], "containers": [],
                            "review": [".yomiyasu/ (not in main checkout)", ".claude/reviews/ (not in main checkout)",
-                                      ".claude/settings.local.json (not in main checkout)"],
+                                      "local.sqlite3 (not in main checkout)"],
                            "records": [{"path": ".yomiyasu/", "kind": "notes"},
                                        {"path": ".claude/reviews/", "kind": "reviews"}],
-                           "held": [{"path": ".claude/settings.local.json", "kind": "setting"}],
+                           "held": [{"path": "local.sqlite3", "kind": "data"}],
                            "reasons": ["work record to move with --archive-scratch: .yomiyasu/ (notes)",
-                                       "判断が要るファイル: .claude/settings.local.json"],
+                                       "判断が要るファイル: local.sqlite3"],
                            "checkout": {"head": head, "unpushed": 0}}
             with patch.object(pr_cleanup.subprocess, "run",
                               return_value=subprocess.CompletedProcess([], 1, json.dumps(result_held, indent=2) + "\n", "")):

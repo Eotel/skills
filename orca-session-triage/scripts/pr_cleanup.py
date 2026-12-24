@@ -277,7 +277,10 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
     held = result.get("held") or []
     record_paths = {item.get("path") for item in records if isinstance(item, dict) and item.get("path")}
     review_paths = {entry.rpartition(" (")[0] or entry for entry in review if isinstance(entry, str)}
-    only_records = bool(review) and not held and len(review_paths) == len(review) and review_paths.issubset(record_paths)
+    # The removal runs with --archive-scratch, which moves records aside and backs up these settings.
+    settings = {item.get("path") for item in held if isinstance(item, dict) and item.get("backup")}
+    only_records = (bool(review) and len(held) == len(settings) and len(review_paths) == len(review)
+                    and review_paths.issubset(record_paths | settings))
     review_blocks = bool(review) if archive_scratch else (bool(review) and not only_records)
     if blockers or review_blocks or result.get("containers") or result.get("automation_blocker"):
         reasons = blockers or [

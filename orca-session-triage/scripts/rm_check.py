@@ -47,12 +47,18 @@ from worktree_notes import NotesUnavailable, OrcaNotes, WorktreeNotes, keep_note
 CACHE_PARTS = {
     "node_modules", ".venv", ".devenv", ".direnv", "__pycache__", ".pytest_cache", ".ruff_cache",
     ".mypy_cache", ".svelte-kit", "apm_modules", ".import_linter_cache", ".moon", "dist", "build",
-    "coverage", ".coverage", "test-results", ".cache",
+    "coverage", ".coverage", "test-results", ".cache", ".astro", ".build", ".gitnexus",
 }
 # Playwright's HTML reporter writes to playwright-report/ or the outputFolder a config names after it, and its
 # blob reporter to blob-report/.
 CACHE_PREFIXES = ("playwright-report", "blob-report")
 CACHE_SUFFIXES = (".pyc", ".mo", ".tsbuildinfo")
+# Sites and packages a build writes under dist-<target>/.
+BUILD_DIR_PREFIX = "dist-"
+# devenv and git-hooks.nix link the pre-commit config they generate to the Nix store.
+PRE_COMMIT_CONFIG = ".pre-commit-config.yaml"
+NIX_STORE = "/nix/store/"
+XCODEGEN_SPEC = "project.yml"
 CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 TOPIC_PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 TOPIC_FIXER_JSON = "topic-fixer-json: "
@@ -138,6 +144,9 @@ DATA_SUFFIXES = (".sqlite3", ".sqlite", ".db", ".csv", ".tsv", ".xlsx", ".sql", 
 # Where --archive-scratch and --archive-path record each move: when, from where, to where, and the comparison.
 ARCHIVE_MANIFEST = "archived.jsonl"
 ARCHIVE_DIR = Path.home() / ".cache/orca-briefs/archive"
+# Per-worktree settings --archive-scratch backs up, readable by this account only, before the worktree goes.
+SETTINGS_FILES = {".env", ".env.local", "settings.local.json"}
+SETTINGS_ARCHIVE_DIR = Path.home() / ".cache/orca-session-triage/worktree-settings-archive"
 # Closes a busy tab only while its worktree has not moved since the scan that listed it.
 CLOSE_TABS = Path(__file__).absolute().with_name("close_tabs.py")
 # A per-worktree .env may move these away from its .env.example and still be written again.
@@ -392,6 +401,8 @@ def tool_output(worktree: Path, rel: str) -> str | None:
     local, and a directory of zip files that a Terraform archive_file beside it writes."""
     path = PurePosixPath(rel.rstrip("/"))
     source = worktree / path
+    if path.name == PRE_COMMIT_CONFIG and source.is_symlink() and str(source.readlink()).startswith(NIX_STORE):
+        return "the pre-commit config Nix generates (the devenv shell links it again)"
     if COMPOSER_DIR in path.parts:
         project = PurePosixPath(*path.parts[:path.parts.index(COMPOSER_DIR)])
         manifests = [project / name for name in COMPOSER_MANIFESTS]
@@ -399,6 +410,10 @@ def tool_output(worktree: Path, rel: str) -> str | None:
             return "Composer's packages (%s; composer install writes them again)" % ", ".join(map(str, manifests))
     if source.is_symlink() or not source.is_dir():
         return None
+    if path.name.startswith(BUILD_DIR_PREFIX):
+        return "a build's output directory (the build writes it again)"
+    if path.suffix == ".xcodeproj" and tracked(worktree, path.parent / XCODEGEN_SPEC):
+        return "XcodeGen's project (%s; xcodegen writes it again)" % (path.parent / XCODEGEN_SPEC)
     if config := vite_config_writing(worktree, path):
         return "Vite's build output (outDir in %s; npm run build writes it again)" % config
     if path.name == "target" and tracked(worktree, path.parent / CARGO_MANIFEST):
@@ -504,6 +519,7 @@ class Held(TypedDict):
     reason: str
     decision: str
     content_summary: NotRequired[str]
+    backup: NotRequired[list[str]]
 
 
 def record_kind(worktree: Path, rel: str) -> str | None:
@@ -595,9 +611,13 @@ def held_file(source: Path, rel: str, in_main: bool, keys: list[str] | None) -> 
         kind = "unknown"
         reason = f"再生成する元も用途も分かりません（{where}）"
         decision = "中身を開き、何のファイルかを確かめて、残すか捨てるかを決めてください"
-    content = held_details(source)
-    return {"path": rel, "kind": kind, "reason": reason, "decision": decision,
-            "content_summary": content}
+    item: Held = {"path": rel, "kind": kind, "reason": reason, "decision": decision,
+                  "content_summary": held_details(source)}
+    # A directory ignored as a whole (.claude/) is backed up only when it holds nothing but settings.
+    if kind == "setting" and files and all(settings_file(file) for file in files):
+        item["backup"] = [(PurePosixPath(rel) / file.relative_to(source)).as_posix() if source.is_dir() else rel
+                          for file in files]
+    return item
 
 
 def held_clone_details(clone: Path, gitdir: Path, settings: list[str]) -> list[str]:
@@ -2412,6 +2432,25 @@ def archive_target(archive: Path, worktree: Path, scratch: Path, day: str) -> Pa
                 if not target.exists())
 
 
+def settings_file(source: Path) -> bool:
+    return source.name in SETTINGS_FILES and source.is_file() and not source.is_symlink()
+
+
+def settings_target(archive: Path, main: Path, worktree: Path, source: Path) -> Path:
+    """<archive>/<repository>/<worktree>/<path>, the worktree numbered when that path was backed up before."""
+    relative = source.relative_to(worktree)
+    names = (worktree.name, *("%s-%d" % (worktree.name, n) for n in range(2, 1000)))
+    return next(target for target in (archive / main.name / name / relative for name in names) if not target.exists())
+
+
+def create_private_parents(target: Path, root: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for folder in (target.parent, *target.parent.parents):
+        if not folder.is_relative_to(root):
+            break
+        folder.chmod(0o700)
+
+
 def remove_path(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
@@ -2430,6 +2469,8 @@ def archive(source: Path, target: Path, worktree: Path, *, restore_approval: str
             shutil.copytree(source, target, symlinks=True)
         else:
             shutil.copy2(source, target, follow_symlinks=False)
+        if settings_file(source):
+            target.chmod(0o600)
         moved["verified"] = same_tree(source, target)
     except OSError as error:
         moved["error"] = str(error)
@@ -2736,6 +2777,9 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                              "nothing beyond a named path inside it counts as that path")
     parser.add_argument("--archive-dir", type=Path, default=ARCHIVE_DIR,
                         help="where --archive-scratch and --archive-path move them (default: %(default)s)")
+    parser.add_argument("--settings-archive-dir", type=Path, default=SETTINGS_ARCHIVE_DIR,
+                        help="where --archive-scratch backs up .env and settings.local.json files, readable by this "
+                        "account only (default: %(default)s)")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--summary", action="store_true",
                         help="print one line with ok, reasons, notes, and Compose status instead of JSON")
@@ -3017,8 +3061,9 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
     def movable_now(result: dict) -> tuple[str, ...]:
         """The scratch folders and named paths, and with --archive-scratch the work records this check found."""
         found = (item["path"].rstrip("/") for item in result["records"]) if args.archive_scratch else ()
+        settings = (path for item in result["held"] if args.archive_scratch for path in item.get("backup", ()))
         plans = untracked_exec_plans(Path(worktree), base, pr) if args.archive_scratch else ()
-        return (*movable, *found, *plans)
+        return (*movable, *found, *settings, *plans)
 
     def hourly_deps_ready(nested: list[dict]) -> bool:
         if not args.hourly_local_deps or not nested or any(item["blockers"] for item in nested):
@@ -3297,7 +3342,12 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                             recorded_paths[str(path)] = named_archive_path(root, path)
                     for source in moves:
                         require_cleanup_time(args.cleanup_deadline)
-                        archived.append(archive(source, archive_target(args.archive_dir, root, source, day), root,
+                        if settings_file(source):
+                            target = settings_target(args.settings_archive_dir, Path(main), root, source)
+                            create_private_parents(target, args.settings_archive_dir)
+                        else:
+                            target = archive_target(args.archive_dir, root, source, day)
+                        archived.append(archive(source, target, root,
                                                 restore_approval=args.restore_approval,
                                                 recorded_paths=recorded_paths, deadline_at=args.cleanup_deadline))
         if any(item["verified"] for item in archived):

@@ -186,8 +186,8 @@ Run these per worktree, in order.
        names the keys whose values its `.env.example` lacks, never the values:
        they may be the only copy of an API key.
 
-     When work records alone keep the worktree (nothing blocks and `held` is
-     empty), `--archive-scratch` copies each to
+     When work records and settings alone keep the worktree (nothing blocks and
+     `held` has no other entry), `--archive-scratch` copies each record to
      `~/.cache/orca-briefs/archive/<worktree>-<name>-<YYYYMMDD>/`, compares
      every file, appends the original path and the result to `archived.jsonl`
      there, deletes the original, and checks again (listed in `archived`, each
@@ -202,9 +202,11 @@ Run these per worktree, in order.
      paths to review, those folders, and nested worktrees keep it, the option
      copies each record under `.claude/reviews/` that the main checkout also
      ignores and does not have yet to the same place in main, confirmed with cmp
-     (`copied_to_main`). Other ignored files, such as `.env` or
-     `.claude/settings.local.json`, are settings main would run with and stay
-     held. With `--detach-nested` as well, nested copies and these
+     (`copied_to_main`). Settings files (`.env`, `.env.local`,
+     `settings.local.json`) are never copied to main: they move to
+     `~/.cache/orca-session-triage/worktree-settings-archive/<repo>/<worktree>/`,
+     mode 600, and nothing deletes those backups. The preview without the option
+     passes them too. With `--detach-nested` as well, nested copies and these
      folders go together.
      For a MERGED PR, the option also archives untracked
      `docs/exec-plans/**/*.md` files absent from the base, using the same
