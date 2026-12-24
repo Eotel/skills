@@ -60,7 +60,6 @@ SAVED_RESULTS = {
     "asana99-status": "list / url・github.state・task",
     "customer-reply-candidates": "dict / keys・rows・queue・summary",
     "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
-    "ui-server-waits": "list / key・title・issue・server",
     "cleanup-ask": "dict / indefinite_retain・unanswered_removal・kept_worktrees",
 }
 LOAD_TIMEOUT_FACTOR = 2.5
@@ -293,9 +292,6 @@ def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | No
             github = item.get("github") or {}
             stamp = github.get("merged_at") or github.get("closed_at") or github.get("approved_at") or github.get("commented_at")
             yield item.get("url") or item["task"], name, github.get("state") or "-", stamp, item["task"]
-    elif name == "ui-server-waits":
-        for item in data:
-            yield item["key"], name, "OPEN", "-", item["title"]
     elif name == "cleanup-ask":
         for section, items in data.items():
             if not isinstance(items, list):

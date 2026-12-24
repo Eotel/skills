@@ -675,9 +675,9 @@ until the lead observes that its recorded symptom is gone. Then:
   screen Issue, the server item, the reason, and the next date in the report, and tell the server item's
   lane with `send` (or the lead in the handoff) that a screen waits. Start a lane when the specification
   is settled and nobody owns the server item. For each `gone` key whose screen Issue is still open, check
-  that the server change runs on devel, then comment on the screen Issue which fields or APIs it can use,
-  unless a comment already says so. Report repositories owned by an outside developer without writing there.
-  `ui_server_waits.py --owner OWNER` lists every current row.
+  that the server change runs on devel and whether a comment there already says so. If none does, put a draft
+  naming the fields or APIs the screen can use in the lead's handoff; the lead decides who posts it.
+  `~/.claude/skills/orca-session-triage/scripts/ui_server_waits.py --owner OWNER` lists every current row.
 - Every run, process the "次の一手" rows in asana99_status.py output with the
   asana-pr-review skill, even when its value differences were already judged.
   List 「レビューの番」 rows as PRs waiting for Miura. The shipping workflow

@@ -166,6 +166,17 @@ class UiServerWaitsTests(unittest.TestCase):
         self.assertIsNone(rows)
         self.assertIn("cannot read core-masters", result.stderr)
 
+    def test_reads_references_written_next_to_japanese_text(self) -> None:
+        for body in ("対応はshop-server#10待ち", "shop-server#9とshop-server#10", "shop-server の #9・#10 の後",
+                     "acme/shop-server の PR #10を待つ"):
+            with self.subTest(body=body):
+                result, rows = self.run_check({
+                    "repos": ["shop-ui", "shop-server"], "issues": {"shop-ui": [issue("shop-ui", 1, body)]},
+                    "states": {"shop-server#9": "CLOSED", "shop-server#10": "OPEN"}})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                assert rows is not None
+                self.assertEqual([row["key"] for row in rows], ["acme/shop-ui#1 <- acme/shop-server#10"])
+
     def test_numbers_chained_to_a_url_belong_to_the_same_repository(self) -> None:
         result, rows = self.run_check({
             "repos": ["shop-ui", "shop-server"],

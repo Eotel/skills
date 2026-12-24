@@ -26,9 +26,9 @@ from scan_sessions import named_repository
 SCREEN = re.compile(r"-ui\d*$")
 REFERENCE = re.compile(
     r"(?:github\.com/(?P<url>[\w.-]+/[\w.-]+)/(?:pull|issues)/(?P<url_number>\d+)"
-    r"|(?<![\w./-])(?P<repo>[A-Za-z][\w.-]*(?:/[\w.-]+)?)(?: ?(?:PR|Issue))? ?#(?P<number>\d+))"
+    r"|(?<![\w./-])(?P<repo>[A-Za-z][\w.-]*(?:/[\w.-]+)?)(?: ?(?:PR|Issue|の)){0,2} ?#(?P<number>\d+))"
     r"(?P<chained>(?:[ ・、,/と]*#\d+)*)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 GH_TIMEOUT = 60
 QUERY_SIZE = 50
