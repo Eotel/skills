@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -192,7 +193,7 @@ class CustomerReplyDraftTests(unittest.TestCase):
             self.assertIn("1件", restored["queue"][0]["artifact"]["draft"])
             self.assertEqual(failed.call_count, 1)
 
-    def test_hourly_read_requires_each_failed_reason_in_the_correct_report_block(self) -> None:
+    def test_a_failed_generation_with_saved_input_is_answered_in_the_same_run(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
             backlog = directory / "backlog.stdout"
@@ -211,14 +212,13 @@ class CustomerReplyDraftTests(unittest.TestCase):
             item = document["queue"][0]
             self.assertEqual(item["request_id"], "comment-12")
             reason = item["generation"]["reason"]
-            missing = customer_reply_queue.evaluate_document(document, report_text=f"- DEMO-2 {reason}\n- DEMO-1")
             reported = customer_reply_queue.evaluate_document(document, report_text=f"- DEMO-1 {reason}")
-            self.assertEqual(len(missing.report_blockers), 1)
-            self.assertEqual(reported.report_blockers, ())
+            self.assertEqual([blocker.key for blocker in reported.report_blockers], ["DEMO-1"])
             self.assertFalse(reported.is_done)
 
     def test_attachment_evidence_requires_same_issue_and_registered_business_office(self) -> None:
-        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"XDG_CONFIG_HOME": folder}):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+                "os.environ", {"XDG_CONFIG_HOME": folder, "TRIAGE_INBOX": f"{folder}/inbox.jsonl"}):
             config = Path(folder) / "backlog-post"
             config.mkdir()
             (config / "recipients.json").write_text(json.dumps({
@@ -232,7 +232,7 @@ class CustomerReplyDraftTests(unittest.TestCase):
             attachment = {"id": 4, "name": "demo.pdf", "created": "2026-01-01T01:00:00Z", "createdUser": {"id": 10}}
             issue = {"id": 42, "issueKey": "DEMO-1", "assignee": {"id": 10}, "attachments": [attachment]}
             with patch.object(customer_reply_draft, "read_backlog", side_effect=[issue, [request]]):
-                result = customer_reply_draft.read_snapshot(item, 1)
+                result = customer_reply_draft.read_snapshot(item, time.monotonic() + 5)
             self.assertEqual(result["evidence"], ["この課題に資料を1件添付しました。"])
             self.assertEqual(result["recipient"]["honorific"], "様")
             with patch.object(customer_reply_draft, "read_backlog", side_effect=[issue, [{**request, "issueId": 41}]]):

@@ -272,13 +272,15 @@ by hand.
 ## Decisions for the user reach the board as asks
 
 The board lists only `ask` entries; an `info` never appears there. A customer
-reply or an unanswered item that waits on 三浦さん goes out as
+reply draft or an unanswered item that waits on 三浦さん goes out in the same run as
 `triage-notify --kind ask --waits-on 三浦さん --questions …`, reusing the ID of
 an existing ask or decision key, and its ID is recorded with
 `customer_reply_queue.py present --channel board_ask --ref <ask id>`. For a
 `waiting` customer item whose `next_owner` contains `三浦` or `miura`
 (case-insensitive), both the save command and the Stop hook accept only
-`board_ask` or `ask_user_question`. Put the list itself in the run's report and
+`board_ask` or `ask_user_question`. A `reply_draft` also accepts
+`backlog_prepare_report`; `report` alone is refused until 三浦さん has answered that
+draft. Put the list itself in the run's report and
 the decision in the ask. A record that is not a question (a login-expired
 notice, for example) is never an item in the presented records.
 
@@ -448,7 +450,7 @@ resolves it in `fix`. Resolve what the lead can before asking the user. `unmatch
 3. 担当へ直接送る tracker 差分は `scripts/hourly_delivery.py --dir <今回の保存先> --message <REF>` で本文を生成し、既存の `send` で担当の作業場に送る。ボードの実行記録で宛先、本文、`turn_started` が一致した項目を送達済みとする。`input_accepted` のみは受理として表示する。
 4. 最終報告に最新の「ask の送達記録」「tracker の送達記録」の集計を記載する。Stop hook はこの集計を送達記録と照合して結果を保存する。未確認の項目も報告できる。
 
-Write the final report's `顧客への未返信` section from the output of `customer_reply_queue.py render` (see 毎時の確認). The `最終報告の『顧客への未返信』に書く課題キー` list in the same summary names the keys that section covers.
+Start the final report with the output of `customer_reply_queue.py render` (see 毎時の確認). `この回に回答案か確認待ちを作成` in the same summary names the requests to finish before that, those with a change after the request first.
 The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
 `返信` and `担当確認` rows, tracker deadlines of today or earlier in Japan (`期限`), and unstarted (`未対応`) Backlog gaps assigned to me (`mine: 1`, `need: 対応`) with no workspace (`書いた workspace なし`) unless marked `ignored` by a `tracker:<KEY>` `放置` decision.
 For `返信` rows whose `request_id` matches the previous run, `queue` carries over `first_seen_at`, valid `artifact`, `miura_answer`, `handoff`, and `previous_presentations` while requiring a fresh presentation record for the current run; a newer customer comment resets the item to `pending`.
@@ -815,7 +817,8 @@ once and allow notifications; a request from a terminal tab is refused.
 3. 運用担当者へ未提示、提示済み・未回答、回答後も次の作業が停滞している
    依頼を確認する。最新の回答、決定、実際の着手で解消した項目を除き、
    元の質問 ID、決定キー、依頼 ID を再利用する。
-4. 定時の報告には `waiting-list.md` の一覧から解消した項目を除いて貼り付ける。
+4. 定時の報告には、三浦さんの回答が必要な項目だけを `render` の冒頭の節に記載する。
+   `waiting-list.md` のほかの項目は件数と一覧のパスを記載し、担当か指揮に引き継ぐ。
    「予約の復旧確認」では予定していた処理の実行履歴を確認し、未実行なら復旧の要否を報告する。
    保存済みの結果から再生成するには
    `scripts/hourly_state.py waiting-list --from stale-asks.json --out waiting-list.md` を使う。
@@ -828,12 +831,21 @@ once and allow notifications; a request from a terminal tab is refused.
    確認する。Backlog への投稿や担当変更、merge、本番反映には個別の許可を使う。
 
 顧客の最新依頼ごとに、依頼に対応する Backlog の返信コメントを確認する。
-未返信の依頼は毎時の冒頭で「この課題にどう回答するか」として提示する。
-`hourly_read.py` は定時の回で課題キー、コメント ID と日時を Backlog と照合し、依頼、履歴、担当、関連 PR の状態、宛先の所属を `customer-reply-inputs/` に保存する。資料を求める依頼には、同じ課題に依頼後に担当者または開発側が添付した資料を確認してから Codex で返信案を生成する。それ以外は確認待ちの理由、次の担当、途中報告案をキューに記録する。
+未返信の依頼は、同じ回で最新のコメントと実装の状況を読み、回答案を作成して三浦さんに伺う。次の回や指揮に先送りしない。指揮や担当に引き継いだ依頼は、返信するまで「未対応」に数える。
+
+サーバーの対応が devel に反映された時点で、結果の返信案を作成して伺う。本番の反映を待たない。本文には「開発環境に反映しました」と事実どおりに記載し、本番に反映したとは記載しない。
+
+`hourly_read.py` は、依頼と `backlog-watch` にある GitHub の Issue・PR から、依頼後に既定の branch へ merge された PR と、担当が devel への反映を報告した記録を `customer-reply-inputs/<KEY>.json` の `implementation.landings` に保存する。merge は devel への反映を意味しないため、担当の報告と配備の状況を確認して次のどれかを記録する。
+- devel に反映済み: 回答案（`record --draft-file`）と伺い
+- 未反映または一部だけ反映: 確認待ちに `--devel-status '未反映: <根拠>'` または `'一部反映: <残り>'` を指定
+- 反映後に三浦さんが保留と回答: 確認待ちに `--devel-status '返信保留: <回答の原文>'` を指定
+
+本番への反映を記載する回答案は `--production-evidence <確認した記録>` が無ければ保存できない。三浦さんの「返信しろ」という回答は回答案の作成の指示として扱い、作成した回答案を伺う。
+`hourly_read.py` は定時の回で課題キー、コメント ID と日時を Backlog と照合し、依頼、履歴、担当、関連 PR の状態、宛先の所属を `customer-reply-inputs/` に保存する。資料を求める依頼には、同じ課題に依頼後に担当者または開発側が添付した資料を確認してから Codex で返信案を生成する。それ以外は定型の確認待ちをキューに記録する。定型の確認待ちは未処理として扱い、三浦さんの回答が無い限り、読んで判断した回答案か具体的な理由に置き換えるまで Stop hook が終了を止める。担当が記録した確認待ちは、依頼と実装の状況が同じ間は次の回に引き継ぐ。
 
 `customer-reply-generation.json` に入力のダイジェスト、検査結果、失敗・繰越の理由を記録する。入力が同じ検査済み成果物は再利用する。Codex の起動は 1 回の定時につき最大 2 件、1 件 45 秒まで。返信案は課題キー、依頼 ID、日時、入力にある添付の事実、敬称と所属、日本語の検査を通過したものだけキューに記録する。資料が依頼に対応するか、その内容を相手に共有してよいかは承認時に確認する。
 
-最終報告の「顧客への未返信」には `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py render --file <PATH>` の出力をそのまま記載する。出力は全課題キーと、キューの成果物（回答案、確認待ちの理由・次の担当・途中報告案）、`human_check`、`failed` または `deferred` の課題の `reason`、除外の決定を含む。Stop hook は課題キーごとの欄に保存文と同じ文字列があるかを照合する。出力の行は要約や言い換えで変更せず、補足は行を残して追記する。`retained` は手動の返信案を保持した状態を示す。自動生成した返信案は最新の入力で検査が完了したものを提示する。前回の検査済み案は、同じ入力に戻った場合の再利用に備えて保持する。Stop hook は理由を照合してその回の報告を許可する。生成記録ファイルを保存できない場合は、キューの各項目の `generation` を参照する。投稿は `backlog-post` の既存の個別承認を使う。報告必須の課題は `--require-report` と `--prepare-report` で確認を作成する。
+最終報告は `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py render --file <PATH>` の出力で始め、出力をそのまま記載する。走査や片付けの結果はその後に記載する。出力は「三浦さんの伺いが要る件」（回答案と、受信箱にある三浦さんあての未回答の ask）、「顧客への未返信」（引き継ぎ・確認待ち・期限）、件数だけの行（除外済み・担当の整理）の順になる。各課題には、キューの成果物（回答案、確認待ちの理由・次の担当・途中報告案）、`human_check`、`failed` または `deferred` の課題の `reason` を含む。Stop hook は報告の先頭と件数の行も照合する。Stop hook は課題キーごとの欄に保存文と同じ文字列があるかを照合する。出力の行は要約や言い換えで変更せず、補足は行を残して追記する。`retained` は手動の返信案を保持した状態を示す。自動生成した返信案は最新の入力で検査が完了したものを提示する。前回の検査済み案は、同じ入力に戻った場合の再利用に備えて保持する。依頼と実装の状況を保存できた課題は、生成が失敗・繰越になっても定時の担当が回答案か確認待ちを記録する。保存できなかった課題だけ、Stop hook が理由を照合してその回の報告を許可する。生成記録ファイルを保存できない場合は、キューの各項目の `generation` を参照する。投稿は `backlog-post` の既存の個別承認を使う。報告必須の課題は `--require-report` と `--prepare-report` で確認を作成する。確認の作成後に三浦さんがボードを使わず定時のタブか指揮のタブで投稿を許可した場合は、同じ作業場から `inbox record-direct-approval <確認 ID> --uuid <発言の UUID>`（または `--quote <発言の全文>`）で記録する。許可の発言より前に、返信の全文を発言で提示しておく。
 
 提示後に `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py` で提示記録を保存する。担当者が確認済みの成果物を記録する手順も同じコマンドを使う。
 - 回答案の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py record --file <PATH> --key <KEY> --draft-file <FILE>`（または `--draft`）
@@ -843,14 +855,14 @@ once and allow notifications; a request from a terminal tab is refused.
 - 三浦さんの回答の記録: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py answer --file <PATH> --key <KEY> --text <回答の原文> --answered-at <三浦さんが回答した時刻、ISO 8601> [--executor <実行する担当>]`（または `--text-file`）
   - 三浦さんが定時のタブで回答したら、その回のうちに記録する。回答は顧客の新しい依頼を受信するまで次の回へ引き継がれ、`render` は「三浦さんの回答（決定済み・実行待ち）」と表示する。`answer` は、確認待ちの次の担当を `--executor` の担当に変更する。`--executor` が無く三浦さんの判断待ちだった確認待ちは、次の担当を指揮に変更する。次の担当を変更した場合は提示記録を取り消すので、続けて `present` で提示を記録する。次の回の自動の確認待ちも、同じ担当を次の担当にする。回答済みの依頼は「次の担当: 三浦さん」の確認待ちでは保存できない。回答の時刻が顧客の依頼より前の場合は保存を拒否する。
   - 次の担当が指揮（`指揮` または `triage-lead`）の確認待ちと、`--executor` の無い回答済みの依頼では、`record` か `present` に `--lead-ask <指揮あての ask の ID>` または `--lane <起動した担当の作業場名>` を指定する。指定が無い保存は拒否される。info での伝達と、三浦さんあての ask（`waits_on` が三浦さんだけ）は記録にならない。`--lane` には作業場のパスの末尾（`<lane>` または `<repo>/<lane>`）を指定する。Orca の表示名は照合しない。
-- 最終報告の欄の出力: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py render --file <PATH>`（全課題キーと保存文を、Stop hook が照合する形式の Markdown で出力する）
+- 最終報告の欄の出力: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py render --file <PATH>`（最終報告の冒頭を、Stop hook が照合する形式の Markdown で出力する）
 - 進行確認: `~/.claude/skills/orca-session-triage/scripts/customer_reply_queue.py check --file <PATH> [--report-file <REPORT.md>]`（未処理や `backlog-watch` 取得失敗が残れば終了コード 1。`--lead-ask` の ask が受信箱に無いか取り下げ済みの場合と、`--lane` の作業場が Orca に無い場合も未処理になる。`--channel report` の提示は `--report-file` または Stop hook で課題キーごとの記載範囲に成果物があることを照合するまで未確認になる）
 実際の返信コメントか、その依頼に対する運用担当者の明示的な除外
 （「こちらで返信する」「返信不要」など）を確認するまで、同じ判断依頼 ID を
 毎回掲載する。既読、担当設定、下書き、指揮への引き継ぎ、将来の期限、
 依存タスクや本番確認の待機中も掲載する。新たな顧客依頼は別途判定する。
 
-Stop hook は同じ定時の回の `customer-reply-candidates.json` を照合する。成果物の提示記録、生成を繰り越す理由、課題キーのうち、最終報告に必要な記載が欠けていれば終了を止める。
+Stop hook は同じ定時の回の `customer-reply-candidates.json` を照合する。成果物の提示記録、生成を繰り越す理由、未対応の課題キー、報告の順序のうち、最終報告に必要な記載が欠けていれば終了を止める。
 運用担当者が除外を決めた場合は、決定キー `customer-reply-exclude:backlog:課題キー::comment-<ID>`
 （コメント ID 不明時は `customer-reply-exclude:backlog:課題キー`）に `除外: 理由` を記録する。
 キー単独の除外は最新依頼の時刻より後（分精度の依頼時刻は次の分以降、依頼時刻が不明な場合は当該回の開始以降）に記録した判断に適用する。
@@ -860,6 +872,7 @@ Stop hook は同じ定時の回の `customer-reply-candidates.json` を照合す
 
 指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask`
 で引き継ぐ。ask と tracker 差分を引き継ぐ場合は `handoff.py send --delivery` を使用する。
+`handoff.py send` は、本文が「連絡済」への変更を求める課題の担当者の役割を backlog-watch の `handoff_status.py` で照合する。開発者の番の課題と、役割か状態を確認できない課題が残っていれば送信しない。
 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
 API エラーを確認し、指揮が停止中なら定時のタブから担当へ直接送信できる。
 その場合は同じ内容を `triage-notify --kind info` で指揮に通知する。

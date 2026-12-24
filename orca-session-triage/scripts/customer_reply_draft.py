@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from functools import cache
 import hashlib
 import json
 import os
@@ -18,6 +19,8 @@ import time
 from typing import Any, TypeVar
 
 import customer_reply_queue as queue
+import implementation_evidence
+import inbox_read
 import json_output
 import scan_sessions
 
@@ -27,6 +30,7 @@ EFFORT = "high"
 MAX_CODEX_CALLS = 2
 CODEX_TIMEOUT = 45
 READ_BUDGET = 25
+GITHUB_TIMEOUT = 10
 VALIDATION_TIMEOUT = 5
 HISTORY_COUNT = 12
 BACKLOG_SPACE = "spindd.backlog.com"
@@ -61,6 +65,23 @@ def read_backlog(endpoint: str, deadline: float, expected: type[Payload]) -> Pay
     if not isinstance(data, expected):
         raise ValueError("Backlog の応答形式が不正です")
     return data
+
+
+@cache
+def lane_reports(inbox: Path) -> tuple[dict[str, Any], ...]:
+    try:
+        return tuple(inbox_read.inbox_entries(inbox))
+    except FileNotFoundError:
+        return ()
+
+
+def read_implementation(item: dict[str, Any], request: str, since: datetime, deadline: float) -> dict[str, Any]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    related = [*(pr["ref"] for pr in item.get("related_prs", [])), *item.get("related_issues", [])]
+    return implementation_evidence.collect(
+        item["key"], request, related, since, lane_reports(inbox_read.paths()[0]), min(remaining, GITHUB_TIMEOUT))
 
 
 def read_snapshot(item: dict[str, Any], deadline: float) -> dict[str, Any]:
@@ -124,6 +145,7 @@ def read_snapshot(item: dict[str, Any], deadline: float) -> dict[str, Any]:
                   else "指揮"),
         "assignee": {"id": assignee.get("id"), "name": assignee.get("name")}, "pr": item.get("related_prs", []),
         "recipient": recipient, "attachments": attachments, "evidence": evidence,
+        "implementation": read_implementation(item, request_text, actual_at, deadline),
     }
 
 
@@ -243,6 +265,7 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
                                                sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             json_output.emit(data, input_path)
             state.update(input_digest=digest, input=str(input_path))
+            item["implementation"] = data.get("implementation", {})
             prepared[key] = (data, input_path, digest)
         except (TimeoutError, subprocess.TimeoutExpired):
             state["reason"] = "Backlog の固定入力の取得がタイムアウトしました。"
@@ -255,12 +278,14 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
         state = outcomes[key]
         cached = item.get("last_validated") or {}
         artifact = item.get("artifact")
-        manual_draft = (isinstance(artifact, dict) and artifact.get("kind") == "reply_draft"
-                        and artifact.get("recorded_by") != queue.GENERATED_DRAFT_AUTHOR)
+        manual = isinstance(artifact, dict) and artifact.get("recorded_by") != queue.GENERATED_DRAFT_AUTHOR
+        manual_draft = manual and artifact.get("kind") == "reply_draft"
         try:
             if key in prepared:
                 data, input_path, digest = prepared[key]
                 if manual_draft and (not data["evidence"] or not data["recipient"] or digest == cached.get("input_digest")):
+                    state["status"] = "retained"
+                elif manual and artifact.get("input_digest") == digest:
                     state["status"] = "retained"
                 elif digest == cached.get("input_digest") and cached.get("artifact"):
                     artifact = dict(cached["artifact"])

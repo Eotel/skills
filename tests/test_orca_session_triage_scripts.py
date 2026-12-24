@@ -12836,12 +12836,13 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(rows_by_key["DEMO-3"]["kind"], "期限")
             self.assertIn("期限超過 2026-12-05", rows_by_key["DEMO-3"]["request"])
             self.assertEqual(rows_by_key["DEMO-6"]["kind"], "担当なし（起票から 12 時間）")
-            self.assertIn("最終報告の『顧客への未返信』に書く課題キー 全 5 件"
-                          "（返信 2・期限 1・担当確認 1・担当なし 1）。"
-                          "担当確認と除外済みの行も課題キーを書く。Stop hook が最終報告と照合する",
+            self.assertIn("顧客の依頼 全 5 件（返信 2・期限 1・担当確認 1・担当なし 1）。"
+                          "最終報告は render の出力で始め、3 件を課題キーごとに、"
+                          "残りを件数（除外済み 0 件・担当の整理 2 件）で記載する。Stop hook が最終報告と照合する",
                           lines[0])
             self.assertEqual([line.split(" | ")[0].strip() for line in lines[1:]],
-                             ["DEMO-1", "DEMO-7", "DEMO-3", "DEMO-2", "DEMO-6"])
+                             ["DEMO-1", "DEMO-7", "DEMO-3", "DEMO-2", "DEMO-6",
+                              "この回に回答案か確認待ちを作成: DEMO-1、DEMO-7"])
             shown = list(hourly.saved_lines("customer-reply-candidates", path / "customer-reply-candidates.json"))
             self.assertEqual([(key, section, state) for key, section, state, _, _ in shown], [
                 ("DEMO-1", "返信", "返信"),

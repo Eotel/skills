@@ -75,6 +75,7 @@ from typing import NamedTuple, Protocol, cast
 
 import answer_evidence
 import ask_state
+import backlog_turn
 import codex_inputs
 from commitment_store import CommitmentWriteError
 import inbox_read
@@ -1458,6 +1459,8 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     blockers = []
     if settled:
         blockers.extend(["the lead already answered; follow each answer and drop it from the handoff:", *settled])
+    if problems := backlog_turn.contacted_problems(body):
+        blockers.extend(["次の課題の「連絡済に変更」を引き継ぎから外すか、正しい状態に直してください:", *problems])
     if not args.force:
         later = inbox_read.later_runs(args.orca, "handoff")
         if any(run.get("status") != "skipped_precheck" for run in later):
