@@ -20,8 +20,8 @@ kana or kanji in the questions, options and descriptions, and a handoff sent dur
 After AskUserQuestion, the PostToolUse hook tells Claude to check, in one question, how to read
 each answer whose chosen option sends something out (a post, merge, send, push, or production
 change) while the same question carries a note. It does not judge whether they disagree. It also
-names each answered question whose inbox ask a later ask of the same lane withdrew or names
-(inbox_read.reissues): the lane may have asked it again with other choices.
+names each answered question whose inbox ask a later ask of the same lane withdrew or asks
+again by name (inbox_read.reissues): the lane may have asked it again with other choices.
 """
 
 from __future__ import annotations
@@ -790,6 +790,8 @@ def record_call_answers(hook_input: dict, state_dir: Path, entries: list[dict], 
         keys = [key for key in binding["parts"].get(str(index), ()) if key not in recorded
                 and (whole := key.partition(":")[0]) not in recorded and key not in withdrawn
                 and whole not in withdrawn and whole not in reviews and whole not in blocked_asks
+                and key not in blocked_asks
+                and not (key == whole and any(held.startswith(f"{key}:") for held in blocked_asks))
                 and (claim := claims.get(key)) is not None
                 and ask_state.same_workspace(claim.by, cwd)]
         replies.update(dict.fromkeys(keys, text))
@@ -909,9 +911,11 @@ def noted_outward_answers(hook_input: dict[str, Any], entries: list[dict]) -> di
     return found
 
 
-def reissued_answers(hook_input: dict[str, Any], state: Path, entries: list[dict]) -> dict[str, list[str]]:
-    """Each answered question's ask that later asks of the same lane withdrew or name, as `ask X（question）→ Y`.
-    Its ask is the inbox ask that shows the question (as `inbox_read.py questions` prints it), or the ask of a
+def reissued_answers(hook_input: dict[str, Any], state: Path, state_dir: Path, entries: list[dict]) -> dict[str, list[str]]:
+    """Each answered ask, or question of one (`<id>:<n>`), that later asks of the same lane withdrew or ask again by
+    name, with the notices `ask X（question）→ Y`.
+    Its ask is the one the PreToolUse hook bound to the question, the inbox ask that shows the question (as
+    `inbox_read.py questions` prints it), or the ask of a
     question hourly_state.py recorded unanswered with the same wording or for this very call (call_records: a
     record of this session made just before it, which no earlier call took)."""
     response = hook_input.get("tool_response")
@@ -919,10 +923,18 @@ def reissued_answers(hook_input: dict[str, Any], state: Path, entries: list[dict
             response.get("answers"), dict):
         return {}
     answered = set(response["answers"])
-    asks = {str(entry["id"]): shown for entry in entries if entry.get("kind") == "ask" and entry.get("id")
-            and not inbox_read.backlog_confirmation(entry)
-            for shown in answer_evidence.questions_of(entry) if shown in answered}
+    asks = {(str(entry["id"]), frozenset({number})): shown for entry in entries
+            if entry.get("kind") == "ask" and entry.get("id") and not inbox_read.backlog_confirmation(entry)
+            for number, shown in enumerate(answer_evidence.questions_of(entry), 1) if shown in answered}
     backlog_ids = {entry["id"] for entry in entries if inbox_read.backlog_confirmation(entry) and entry.get("id")}
+    path = binding_file(hook_input, state_dir)
+    binding = read_json(path) if path is not None and path.is_file() else None
+    questions = (hook_input.get("tool_input") or {}).get("questions") or response.get("questions") or []
+    for index, refs in (binding.get("parts") or {}).items() if isinstance(binding, dict) else ():
+        for ask_id, _, number in (ref.partition(":") for ref in refs):
+            if ask_id not in backlog_ids and int(index) < len(questions):
+                asks.setdefault((ask_id, frozenset({int(number)} if number else ())), questions[int(index)]["question"])
+    seen = {ask_id for ask_id, _ in asks}
     transcript, call = hook_input.get("transcript_path"), hook_input.get("tool_use_id")
     try:
         recorded = list(hourly_state.read(state)["questions"].values())
@@ -933,14 +945,16 @@ def reissued_answers(hook_input: dict[str, Any], state: Path, entries: list[dict
         recorded, this_call = [], []
     for item in [*this_call, *(item for item in recorded if item.get("question") in answered)]:
         if (item.get("answer") is None and not item.get("withdrawn_at")
-                and (ask := hourly_state.question_ask(item, entries)) and ask[0] not in backlog_ids):
-            asks.setdefault(ask[0], item["question"])
+                and (ask := hourly_state.question_ask(item, entries)) and ask[0] not in backlog_ids
+                and (ask[1] or ask[0] not in seen)):
+            asks.setdefault(ask, item["question"])
     found: dict[str, list[str]] = {}
-    for ask_id, question in asks.items():
-        for reissue in inbox_read.reissues(ask_id, entries):
-            found.setdefault(ask_id, []).append(
-                f"ask {ask_id[:8]}（{hourly_state.excerpt(question)}）→ ask {reissue.id[:8]}（{reissue.ts}、"
-                + ("取り下げて出し直した" if reissue.withdrawn else "名指しした") + "）")
+    for (ask_id, numbers), question in asks.items():
+        for reissue in inbox_read.reissues(ask_id, entries, numbers):
+            for key in [f"{ask_id}:{number}" for number in sorted(numbers)] or [ask_id]:
+                found.setdefault(key, []).append(
+                    f"ask {ask_id[:8]}（{hourly_state.excerpt(question)}）→ ask {reissue.id[:8]}（{reissue.ts}、"
+                    + ("取り下げて出し直した" if reissue.withdrawn else "名指しして同じことを伺った") + "）")
     return found
 
 
@@ -953,10 +967,10 @@ def record_valid_answers(hook_input: dict[str, Any], entries: list[dict]) -> dic
         reasons.append("外へ出す操作の選択肢に、メモが付いた答えがあります。" + " / ".join(noted.values()) +
                        "。担当へ許可として渡す前に、選択肢とメモの読みを 1 問で確かめてください。"
                        "確かめた答えは hourly_state.py answered --replace-reason-file で記録を置き換えます。")
-    reissued = reissued_answers(hook_input, Path(HOURLY_STATE).expanduser(), entries)
+    reissued = reissued_answers(hook_input, Path(HOURLY_STATE).expanduser(), state_dir, entries)
     if reissued:
-        reasons.append("答えた問いの ask を、後から同じ担当の ask が取り下げたか名指ししています。"
-                       + " / ".join(reason for group in reissued.values() for reason in group) +
+        reasons.append("答えた問いの ask を、後から同じ担当の ask が取り下げたか、名指しして同じことを伺っています。"
+                       + " / ".join(dict.fromkeys(reason for group in reissued.values() for reason in group)) +
                        "。新しい ask の本文と選択肢を読み、答えが今の問いに合うかを確かめてから記録し、担当へ送ってください。")
     if hook_input.get("tool_name") == "AskUserQuestion":
         try:
@@ -1235,7 +1249,7 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
                     else:
                         target_refs = [ask_id]
                     for ref in target_refs:
-                        if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
+                        if replacements := hourly_state.reissued_ask_ids(ref, entries):
                             note_reissued(ref, replacements)
                             continue
                         part_num = int(ref.partition(":")[2]) if ":" in ref and ref.partition(":")[2].isdigit() else None
@@ -1292,7 +1306,7 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
             expanded = ([f"{ask_id}:{number}" for number in range(1, q_count + 1)
                          if f"{ask_id}:{number}" not in withdrawn] if ref == ask_id and q_count > 0 else [ref])
             for target_ref in expanded:
-                if replacements := hourly_state.reissued_ask_ids(target_ref, entries, asks_by_id):
+                if replacements := hourly_state.reissued_ask_ids(target_ref, entries):
                     note_reissued(target_ref, replacements)
                     continue
                 part_num = int(target_ref.partition(":")[2]) if ":" in target_ref and target_ref.partition(":")[2].isdigit() else None
@@ -1313,7 +1327,7 @@ def undelivered_answer_reason(hook_input: dict[str, Any], notices: list[str] | N
             pair_state = hourly_state.recorded_backlog_pair_state(answer_entries, ask_id)
             target_refs = [f"{ask_id}:1", f"{ask_id}:2"]
             for idx, ref in enumerate(target_refs):
-                if replacements := hourly_state.reissued_ask_ids(ref, entries, asks_by_id):
+                if replacements := hourly_state.reissued_ask_ids(ref, entries):
                     note_reissued(ref, replacements)
                     continue
                 if pair_state == "ambiguous_whole_correction":

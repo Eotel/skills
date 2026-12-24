@@ -161,6 +161,45 @@ class AskStateTests(unittest.TestCase):
         [answer] = [json.loads(line) for line in self.answers.read_text().splitlines()]
         self.assertEqual((answer["id"], answer["note"]), (f"{self.ASK}:1", "待つ"))
 
+    def test_answers_to_the_questions_a_later_ask_did_not_repeat_are_recorded_and_delivered(self) -> None:
+        second = {**self.question, "header": "日付", "question": "日付を変更しますか？"}
+        later = "d1234567-1234-4567-8888-123456789abc"
+        reworded = {**second, "question": f"ask {self.ASK[:8]}:2 の日付は変更しますか？"}
+        cases = {"named": (second, {"questions": [second]}),
+                 "reworded when shown": (reworded, {"questions": [second]}),
+                 "withdrawn": (second, {"questions": [second], "withdraws": [f"{self.ASK}:2"]}),
+                 "withdrawn without questions": (second, {"withdraws": [f"{self.ASK}:2"]})}
+        for name, (shown, link) in cases.items():
+            with self.subTest(name):
+                for path in (self.answers, self.claims, self.state):
+                    path.unlink(missing_ok=True)
+                self.write_lines(self.inbox, [
+                    {"id": self.ASK, "ts": "2026-11-14T09:00:00Z", "kind": "ask", "worktree": "worker",
+                     "questions": [self.question, second]}])
+                self.assertEqual(self.hourly_asks(self.question, "toolu_020", shown).stdout, "")
+                asked = json.loads(self.inbox.read_text())
+                self.write_lines(self.inbox, [asked, {
+                    "id": later, "ts": "2026-11-14T09:00:30Z", "kind": "ask", "worktree": "worker",
+                    "text": f"{self.ASK[:8]} の日付をもう一度伺います", **link}])
+                questions = [self.question, shown]
+                post = self.run_tool("stop_check.py", stdin=json.dumps({
+                    "cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": "toolu_020",
+                    "tool_name": "AskUserQuestion", "tool_input": {"questions": questions},
+                    "hook_event_name": "PostToolUse",
+                    "tool_response": {"questions": questions,
+                                      "answers": {question["question"]: "待つ" for question in questions}}}))
+                self.assertIn(shown["question"], json.loads(post.stdout)["reason"])
+                self.assertNotIn("公開しますか？", json.loads(post.stdout)["reason"])
+                self.assertEqual([json.loads(line)["id"] for line in self.answers.read_text().splitlines()],
+                                 [f"{self.ASK}:1"])
+                replaced = self.python(
+                    "import json, hourly_state; entries = hourly_state.inbox_entries(); "
+                    f"items = [{{'id': str(n), 'ask_id': f'{self.ASK}:{{n}}'}} for n in (1, 2)]; "
+                    "hourly_state.reissue_notices(items); "
+                    f"print(json.dumps([[hourly_state.reissued_ask_ids(f'{self.ASK}:{{n}}', entries) for n in (1, 2)], "
+                    "['reissued_by' in item for item in items]]))")
+                self.assertEqual(json.loads(replaced.stdout), [[[], [later]], [False, True]])
+
     def hourly_automation(self) -> None:
         state = json.loads(self.state.read_text()) if self.state.exists() else {
             "version": 1, "left": {}, "questions": {}, "handoffs": {}}

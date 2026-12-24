@@ -2334,18 +2334,9 @@ def ask_delivery_target(ask: Mapping[str, Any], items: list[dict[str, Any]]) -> 
     return target, ask_env
 
 
-def reissued_ask_ids(value: str, entries: list[dict[str, Any]],
-                     reports: Mapping[str, Mapping[str, Any]]) -> list[str]:
+def reissued_ask_ids(value: str, entries: list[dict[str, Any]]) -> list[str]:
     ask_id, _, number = value.partition(":")
-    part = int(number) if number.isdigit() else None
-    replacements: list[str] = []
-    for item in inbox_read.reissues(ask_id, entries):
-        replacement = reports.get(item.id, {})
-        if (not item.withdrawn or part is None or item.covers(part)
-                or answer_evidence.names_id(json.dumps([replacement.get("text"), replacement.get("questions")],
-                                                       ensure_ascii=False), ask_id)):
-            replacements.append(item.id)
-    return replacements
+    return [item.id for item in inbox_read.reissues(ask_id, entries, {int(number)} if number.isdigit() else ())]
 
 
 def recorded_backlog_pair_state(
@@ -2838,7 +2829,7 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
                 continue
             pair_refs = [f"{ask_id}:1", f"{ask_id}:2"]
             reissued = list(dict.fromkeys(
-                rep for ref in pair_refs for rep in reissued_ask_ids(ref, entries, asks_by_id)
+                rep for ref in pair_refs for rep in reissued_ask_ids(ref, entries)
             ))
             if reissued:
                 notices.append(f"ask {ask_id[:8]} には後続 ask（{'・'.join(reissued)}）があるため自動配達しません。"
@@ -2882,7 +2873,7 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
             pending_items: list[tuple[str, str, int | None, bool, str | None]] = []
             whole_held = False
             for ref, ans_text, rep_str, number, is_whole_part in candidates:
-                if replacements := reissued_ask_ids(ref, entries, asks_by_id):
+                if replacements := reissued_ask_ids(ref, entries):
                     notices.append(f"ask {ref} には後続 ask（{'・'.join(replacements)}）があるため自動配達しません。"
                                    "新しい ask を確認してください")
                     continue
@@ -3010,8 +3001,8 @@ def deliver_answered_asks(items: list[dict[str, Any]], data: dict[str, Any], sta
 
 
 def reissue_notices(items: list[dict]) -> list[str]:
-    """Set `reissued_by` on each answered question whose ask later asks of its lane withdrew or name
-    (inbox_read.reissues), and name each: on 2026-11-11 an answer to an ask withdrawn and asked again with other
+    """Set `reissued_by` on each answered question whose ask later asks of its lane withdrew or ask
+    again by name (inbox_read.reissues), and name each: on 2026-11-11 an answer to an ask withdrawn and asked again with other
     choices was recorded and relayed as it stood. A failed read of the inbox is named; the answers stay recorded."""
     try:
         entries = inbox_entries()
@@ -3019,11 +3010,11 @@ def reissue_notices(items: list[dict]) -> list[str]:
         return [f"受信箱を読めず、答えた問いの ask が出し直されたかを確かめていない: {error}"]
     notices = []
     for item in items:
-        if (ask := question_ask(item, entries)) is None or not (found := inbox_read.reissues(ask[0], entries)):
+        if (ask := question_ask(item, entries)) is None or not (found := inbox_read.reissues(ask[0], entries, ask[1])):
             continue
         item["reissued_by"] = [reissue.view() for reissue in found]
         notices.extend(f"注意: 問い {item['id']} の ask {ask[0][:8]} を、後から同じ担当の ask {reissue.id[:8]}"
-                       f"（{reissue.ts}）が" + ("取り下げて出し直しています" if reissue.withdrawn else "名指ししています")
+                       f"（{reissue.ts}）が" + ("取り下げて出し直しています" if reissue.withdrawn else "名指しして同じことを伺っています")
                        + "。答えが今の問いに合うかを確かめてから担当へ送ってください" for reissue in found)
     return notices
 
@@ -3343,7 +3334,8 @@ def main(argv: list[str] | None = None) -> int:
                                  + SAVED_SCAN_DEFAULT)
     answered = commands.add_parser(
         "answered", help="record the user's answer before acting on it; name the later asks of the lane that withdrew "
-                         "or name the question's ask (reissued_by), to check the answer still fits")
+                         "the question's ask, or name it while repeating the question or its header, "
+                         "or without questions of their own (reissued_by), to check the answer still fits")
     which = answered.add_mutually_exclusive_group(required=True)
     which.add_argument("--id")
     which.add_argument("--decision", metavar="KEY",
