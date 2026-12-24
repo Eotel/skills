@@ -241,6 +241,25 @@ class SameRunReplyTests(unittest.TestCase):
         self.assertEqual(run_cli(landed, *draft, "--present-channel", "report")[0], 1)
         self.assertEqual(run_cli(landed, *held)[0], 0)
 
+    def test_an_approved_interim_reply_does_not_cover_a_later_landing(self) -> None:
+        path = prepared(self.root / "first")
+        draft = {
+            "kind": "reply_draft",
+            "draft": "テスト花子様\n\n確認しています。",
+            "recorded_at": "2026-01-01T03:00:00+00:00",
+        }
+        customer_reply_queue.record_artifact(path, "DEMO-1", draft, now=NOW)
+        answer = {
+            "text": "投稿してください。",
+            "answered_at": "2026-01-01T06:00:00+00:00",
+            "executor": "repo/lane-1",
+        }
+        customer_reply_queue.record_answer(path, "DEMO-1", answer, now=NOW)
+        landed = prepared(
+            self.root / "second", LANDING, previous=json.loads(path.read_text())
+        )
+        self.assertIn("merge より前", run_cli(landed, "check")[1])
+
     def test_the_report_opens_with_what_miura_decides_and_keeps_handed_over_items_open(
         self,
     ) -> None:
@@ -362,10 +381,11 @@ class SameRunReplyTests(unittest.TestCase):
 class ImplementationEvidenceTests(unittest.TestCase):
     def test_landings_are_merges_and_lane_reports_after_the_request(self) -> None:
         def merged(
-            number: int, at: str, *, repo: str = "example/server", base: str = "main"
+            number: int, at: str, *, repo: str = "example/server", base: str = "main",
+            permission: str = "WRITE", closes: bool = False,
         ) -> dict:
             return {
-                "willCloseTarget": False,
+                "willCloseTarget": closes,
                 "source": {
                     "number": number,
                     "title": f"変更 {number}",
@@ -374,6 +394,7 @@ class ImplementationEvidenceTests(unittest.TestCase):
                     "baseRefName": base,
                     "repository": {
                         "nameWithOwner": repo,
+                        "viewerPermission": permission,
                         "defaultBranchRef": {"name": "main"},
                     },
                 },
@@ -388,6 +409,7 @@ class ImplementationEvidenceTests(unittest.TestCase):
                     merged(8, "2026-01-01T12:00:00Z"),
                     merged(9, "2026-01-01T12:00:00Z", base="topic"),
                     merged(3, "2026-01-01T12:00:00Z", repo="example/docs"),
+                    merged(4, "2026-01-01T12:00:00Z", repo="outside/app", permission="READ", closes=True),
                     {"willCloseTarget": False, "source": {}},
                 ]
             },
@@ -418,14 +440,18 @@ class ImplementationEvidenceTests(unittest.TestCase):
             )
         ]
         reply = subprocess.CompletedProcess(
-            [], 0, json.dumps({"data": {"i0": {"issueOrPullRequest": issue}}}), ""
+            [], 0, json.dumps({"data": {
+                "i0": {"viewerPermission": "WRITE", "issueOrPullRequest": issue},
+                "i1": {"viewerPermission": "READ", "issueOrPullRequest": merged(
+                    2, "2026-01-01T12:00:00Z", repo="outside/app", permission="READ")["source"]},
+            }}), ""
         )
         with patch.object(
             implementation_evidence.subprocess, "run", return_value=reply
         ):
             found = implementation_evidence.collect(
                 "DEMO-1",
-                "https://github.com/example/server/issues/7 をお願いします。",
+                "https://github.com/example/server/issues/7 と outside/app#2 をお願いします。",
                 [],
                 datetime.fromisoformat(REQUEST_AT),
                 reports,

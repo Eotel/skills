@@ -21,8 +21,9 @@ the report to that order.
 
 An item is never "done" while the customer has no reply: a complete item is `asking`
 (Miura decides) or `tracking` (handed over, waiting for someone's result). When a merge
-or a lane's devel report followed the request (`implementation.landings`), the item needs a reply draft, or a wait that says what devel lacks
-or that Miura put the reply off after the change.
+or a lane's devel report followed the request (`implementation.landings`), the item needs
+a reply draft, or a wait that says what devel lacks or that Miura put the reply off after
+the change.
 
 `answer` saves Miura's answer to an item (`miura_answer`: `text`,
 `answered_at`, `executor`). The answer and the item's `handoff` carry to later
@@ -613,11 +614,11 @@ def reply_missing(item: Mapping[str, Any], artifact: object) -> list[str]:
             return [LANDED_NEEDS_DRAFT.format(refs=refs)]
         generated = artifact.get("recorded_by") == GENERATED_DRAFT_AUTHOR
         return [JUDGMENT_REQUIRED] if generated and miura_answer_of(item) is None else []
-    if draft_answered(item, artifact):
-        return []
+    answered = draft_answered(item, artifact)
     drafted = scan_sessions.parse_time(artifact.get("recorded_at"))
     newer = [str(row["ref"]) for row in landed if row.get("source") == "pull_request" and drafted
-             and (merged := scan_sessions.parse_time(row.get("at"))) and drafted < merged]
+             and (merged := scan_sessions.parse_time(row.get("at"))) and drafted < merged
+             and not (answered and answered_after(item, row.get("at")))]
     return [LANDED_AFTER_DRAFT.format(refs="、".join(newer))] if newer else []
 
 

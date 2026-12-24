@@ -23,12 +23,13 @@ GITHUB_REF = re.compile(
 DEVEL_LANDED = re.compile(r"(?:devel|開発環境)[^\n。]{0,40}反映")
 NOT_LANDED = re.compile(r"未反映|反映待ち|反映して(?:い)?(?:ない|ません)")
 TRIAGE_WORKTREES = frozenset(("triage-hourly", "triage-lead"))
+WRITE_PERMISSIONS = frozenset(("ADMIN", "MAINTAIN", "WRITE"))
 MAX_REFS = 10
 MAX_REPORTS = 5
 REPORT_LINE_LIMIT = 200
 PULL_REQUEST = (
     "number title state mergedAt baseRefName "
-    "repository{nameWithOwner defaultBranchRef{name}}"
+    "repository{nameWithOwner viewerPermission defaultBranchRef{name}}"
 )
 QUERY_ITEM = (
     "... on Issue{state title timelineItems(last:50,itemTypes:[CROSS_REFERENCED_EVENT]){nodes{"
@@ -48,6 +49,11 @@ def github_refs(text: str) -> list[str]:
     )
 
 
+def writable(repository: Mapping[str, Any]) -> bool:
+    """A customer comment can name any public repository; only ours can prove our own work."""
+    return repository.get("viewerPermission") in WRITE_PERMISSIONS
+
+
 def read_items(refs: list[str], timeout: float) -> dict[str, dict[str, Any] | None]:
     aliases = []
     for index, ref in enumerate(refs):
@@ -55,7 +61,7 @@ def read_items(refs: list[str], timeout: float) -> dict[str, dict[str, Any] | No
         owner, _, name = repository.partition("/")
         aliases.append(
             f'i{index}:repository(owner:"{owner}",name:"{name}")'
-            f"{{issueOrPullRequest(number:{number}){{{QUERY_ITEM}}}}}"
+            f"{{viewerPermission issueOrPullRequest(number:{number}){{{QUERY_ITEM}}}}}"
         )
     result = subprocess.run(
         ["gh", "api", "graphql", "-f", "query=query{" + " ".join(aliases) + "}"],
@@ -71,8 +77,9 @@ def read_items(refs: list[str], timeout: float) -> dict[str, dict[str, Any] | No
     ):
         raise ValueError("GitHub の実装状況を取得できませんでした。")
     return {
-        ref: (data.get(f"i{index}") or {}).get("issueOrPullRequest")
+        ref: repository["issueOrPullRequest"]
         for index, ref in enumerate(refs)
+        if writable(repository := data.get(f"i{index}") or {})
     }
 
 
@@ -84,6 +91,7 @@ def merged_landing(
     default_branch = (repository.get("defaultBranchRef") or {}).get("name")
     if (
         merged_at is None
+        or not writable(repository)
         or merged_at <= since
         or pull_request.get("baseRefName") != default_branch
     ):
@@ -179,6 +187,6 @@ def collect(
         ],
         "landings": [
             *sorted(landings.values(), key=lambda row: (row["at"], row["ref"])),
-            *reported_landings((key, *refs), reports, since),
+            *reported_landings((key, *items), reports, since),
         ],
     }
