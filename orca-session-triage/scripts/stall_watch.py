@@ -42,7 +42,9 @@ Signals:
                        and a completion report or an explicitly requested PR is missing without a documented wait
   idle_after_report    the lane's last report is an info or an answered ask, its agent has done nothing for two
                        hours, and no open question, active hold, live background job, Orca automation, or date and
-                       time the saved verdict waits on that is still ahead explains it
+                       time the saved verdict waits on that is still ahead explains it; a lane whose worktree is
+                       gone, and one that only sent info after its done with nothing sent or typed to it since,
+                       are left out
   busy_without_progress  the lane's agent has called tools without a break of 30 minutes, at 30 calls an hour or more,
                        for 90 minutes since its last report, successful commit, push, PR or issue write, or user
                        message (Claude's transcript or Codex's rollout, read from the end); a lane with an open ask
@@ -867,6 +869,17 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
     )]
 
 
+def only_news_since_done(row: Mapping, reports: Sequence[Report], records: Records) -> bool:
+    """The lane reported done and then sent only info, with nothing sent or typed to it since the done."""
+    index = max((index for index, report in enumerate(reports) if report.kind == "done"), default=None)
+    if index is None or any(report.kind != "info" for report in reports[index + 1:]):
+        return False
+    done = reports[index]
+    sent = (at for handle in {done.handle, *handles(row)} for at in records.sends_by_handle.get(handle, ()))
+    typed = (parse(session.get("last_user_at")) for session in (row.get("claude") or {}, *(row.get("codex") or [])))
+    return not any(at and at > done.at for at in (*sent, *typed))
+
+
 def idle_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: Records,
                  now: datetime) -> list[Signal]:
     if agy_limited(row.get("stop") or {}) or waits_on_a_time_ahead(verdict, act, now):
@@ -877,7 +890,8 @@ def idle_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: 
     last = reports[-1]
     asking = [report for report in reports if report.kind == "ask" and report.id
               and not inbox_read.is_handoff({"text": report.text}) and not covering_answers(report, records)]
-    if asking or last.kind not in ("info", "ask") or waits_explained(row, verdict, records, now.timestamp()):
+    if (asking or last.kind not in ("info", "ask") or row.get("removed") or only_news_since_done(row, reports, records)
+            or waits_explained(row, verdict, records, now.timestamp())):
         return []
     return [base_signal(row, act, records, "idle_after_report", f"{last.id[:8]}@{act.at:%Y%m%dT%H%M}",
                         f"最後の報告は {short(last.at)} の {last.kind}（「{' '.join(last.text.split())[:80]}」）。"
@@ -1259,6 +1273,7 @@ def refreshed(rows: list[dict], now: datetime, summaries: SummaryCache | None = 
                    "antigravity": antigravity.get(path, []),
                    "processes": jobs.get(path, [])}
             row["stop"] = scan.stop_reason(row)
+            row["removed"] = not Path(path).is_dir()
         if any(shows_antigravity_working(screen) for tab in unmatched_antigravity_tabs(row)
                if (screen := scan.rendered(screens.get((row.get("environment"), tab))))):
             row = {**row, "antigravity_working_at": iso(now)}

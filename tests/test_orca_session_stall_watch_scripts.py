@@ -138,14 +138,23 @@ class AntigravityActivityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             antigravity_conversation(home, "conversation-1", "/w/app/agy-recorded", "2026-11-16T01:30:00Z")
+            stopped_worktree = home / "agy-stopped"
+            stopped_worktree.mkdir()
+            lanes[3]["path"] = str(stopped_worktree)
+
+            def judged() -> dict[str, list[str]]:
+                return {Path(lane["path"]).name: [item.signal for item in stall.judge(
+                    lane, None, records, NOW, FakeProbe(), live=False)] for lane in stall.refreshed(lanes, NOW)}
+
             with patch.object(stall, "HOME", home), patch.multiple(
                 stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
                 process_table=lambda: {}, expand_roots=lambda roots: [], worktree_processes=lambda *args: {},
                 read_screens=lambda orca, tabs: {key: screens[key] for tab in tabs
                                                  if (key := (tab["_environment"], tab["handle"])) in screens},
             ):
-                signals = {Path(lane["path"]).name: [item.signal for item in stall.judge(
-                    lane, None, records, NOW, FakeProbe(), live=False)] for lane in stall.refreshed(lanes, NOW)}
+                signals = judged()
+                stopped_worktree.rmdir()
+                self.assertEqual(judged()["agy-stopped"], [])
 
         self.assertEqual(signals, {"agy-recorded": [], "agy-on-screen": [], "agy-queued": [],
                                    "agy-stopped": ["idle_after_report"],
@@ -435,6 +444,22 @@ class MorningLanesTests(unittest.TestCase):
             *records.reports_by_worktree["answer-elsewhere"])})
 
         self.assertEqual(stall.judge(lane, verdict, asked_first, NOW, FakeProbe(), live=False), [])
+
+    def test_news_after_a_done_is_not_abandoned_work_unless_the_lane_was_told_more(self) -> None:
+        done, told, news = (f"2026-11-16T0{hour}:00:00+09:00" for hour in (5, 6, 7))
+        records = stall.Records(reports_by_worktree={"lane": (
+            report("done-0001", "done", done, handle="term"), report("info-0001", "info", news, handle="term"))})
+        lane = row("lane", claude=claude(news), terminals=[{"handle": "term"}])
+
+        def signals(lane: dict, records: object) -> list[str]:
+            return [item.signal for item in stall.judge(lane, None, records, NOW, FakeProbe(), live=False)]
+
+        self.assertEqual(signals(lane, records), [])
+        self.assertEqual(signals(lane, replace(records, sends_by_handle={"term": (at(told),)})), ["idle_after_report"])
+        self.assertEqual(signals({**lane, "claude": claude(news, last_user_at=told)}, records), ["idle_after_report"])
+        only_news = replace(records, reports_by_worktree={"lane": records.reports_by_worktree["lane"][1:]})
+        self.assertEqual(signals(lane, only_news), ["idle_after_report"])
+        self.assertEqual(signals({**lane, "removed": True}, only_news), [])
 
     def test_the_same_lane_name_on_another_mac_is_a_different_work(self) -> None:
         lanes, records = morning()
