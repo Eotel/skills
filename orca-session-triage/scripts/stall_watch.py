@@ -48,6 +48,11 @@ Signals:
                        message (Claude's transcript or Codex's rollout, read from the end); a lane with an open ask
                        or an Orca automation is left out
 
+Failing hooks: a PreToolUse hook that could not run (Claude's hook_non_blocking_error, not a refusal) three times or more
+in the last hour, counted over this Mac's lanes by its command and the last line of its stderr, goes out as one more
+`ask` naming the lanes. ~/.cache/orca-session-triage/hook-failures.json keeps it, and it is not sent again until 24
+hours have passed without that failure.
+
 Recovery: api_error_turn, idle_after_report, and busy_without_progress name the step by cause: a lost connection gets
 the same work continued, a full context window (stop kind context_limit) a new lane with a smaller scope, and a run whose
 tool calls failed half the time or more a lane of the other agent (Claude for Codex, Codex for Claude). A recovery is an
@@ -71,6 +76,7 @@ Exit status: 0 the check finished, 1 a record could not be read or the inbox wri
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor
@@ -98,6 +104,7 @@ from transcript_cache import SummaryCache
 HOME = Path.home()
 READS = HOME / ".cache/orca-session-triage/reads"
 CHECKS = HOME / ".cache/orca-session-triage/work-checks.json"
+HOOK_FAILURES = HOME / ".cache/orca-session-triage/hook-failures.json"
 SUMMARIES = HOME / ".cache/orca-session-triage/transcript-summaries.sqlite3"
 CPU_FILE = HOME / ".cache/orca-session-triage/stall-watch-cpu.json"
 HOURLY_STATE = HOME / ".cache/orca-session-triage/hourly-state.json"
@@ -132,6 +139,9 @@ BUSY_CALLS_PER_HOUR = 30
 TAIL_CHUNK = 1 << 20
 TAIL_LIMIT = 64 << 20
 GRACE = timedelta(minutes=15)
+HOOK_WINDOW = timedelta(hours=1)
+HOOK_FAILURES_MIN = 3
+HOOK_RECOVERED_AFTER = timedelta(hours=24)
 PROMISE_HORIZON = timedelta(days=60)
 CODEX_SINCE = timedelta(days=2)
 PROBE_TIMEOUT = 15
@@ -243,6 +253,12 @@ class Probe(Protocol):
     def origin(self, path: str) -> str | None: ...
     def pr_state(self, slug: str, number: int) -> str | None: ...
     def forge_reachable(self, path: str) -> bool | None: ...
+
+
+@dataclass(frozen=True)
+class HookFailure:
+    command: str
+    error: str
 
 
 @dataclass(frozen=True)
@@ -1086,7 +1102,7 @@ def load_records(now: datetime, rows: Sequence[Mapping]) -> Records:
             if row["created_at"] <= stamp
             and (row["status"] == "active" if row["released_at"] is None else row["released_at"] > stamp)}
     stops: dict[str, list[EarlierStop]] = {}
-    for item in load_checks():
+    for item in saved_items(CHECKS):
         if item.get("signal") in RECOVERED and (at := parse(item.get("checked_at"))) and at <= now:
             stops.setdefault(str(item.get("work")), []).append(
                 EarlierStop(at, str(item.get("inbox_id") or ""), tuple(map(str, item.get("tabs") or ()))))
@@ -1254,8 +1270,8 @@ def verdict_of(row: Mapping, verdicts: Mapping[str, dict]) -> dict | None:
     return scan.current_verdict(dict(row), dict(verdicts))
 
 
-def load_checks() -> list[dict]:
-    data = scan.read_json_file(CHECKS) if CHECKS.is_file() else []
+def saved_items(path: Path) -> list[dict]:
+    data = scan.read_json_file(path) if path.is_file() else []
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
 
@@ -1308,6 +1324,66 @@ def backlog_signals(rows: Sequence[Mapping], verdicts: Mapping[str, dict], recor
     return [signal for row, act, _, keys in linked
             for signal in backlog_reply_signals(row, act, records, now,
                                                 (replies[key] for key in sorted(keys) if key in replies))]
+
+
+def hook_failures(rows: Iterable[Mapping], now: datetime) -> dict[HookFailure, Counter[str]]:
+    """How often each PreToolUse hook could not run within HOOK_WINDOW, by lane."""
+    found: dict[HookFailure, Counter[str]] = {}
+    since = now - HOOK_WINDOW
+    for row in rows:
+        transcript = (row.get("claude") or {}).get("transcript")
+        if row.get("environment") or not transcript:
+            continue
+        try:
+            for line in lines_backwards(Path(transcript)):
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or (at := parse(entry.get("timestamp"))) is None:
+                    continue
+                if at < since:
+                    break
+                attachment = entry.get("attachment")
+                if (not isinstance(attachment, dict) or attachment.get("type") != "hook_non_blocking_error"
+                        or attachment.get("hookEvent") != "PreToolUse"):
+                    continue
+                errors = str(attachment.get("stderr") or "").strip().splitlines()
+                failure = HookFailure(str(attachment.get("command")), errors[-1].strip()[:300] if errors else "")
+                found.setdefault(failure, Counter())[work_name(row)] += 1
+        except OSError as exc:
+            print(f"stall_watch: {transcript} の hook の記録を確認できません: {exc}", file=sys.stderr)
+    return found
+
+
+def hook_ask_text(failures: Mapping[HookFailure, Counter[str]]) -> str:
+    lines = [f"【hook の起動失敗】{len(failures)} 件の PreToolUse hook が、検査を実行できずに失敗し続けています。"
+             "検査を通らない操作がそのまま実行されるため、指揮が hook の修正を手配してください（ユーザーに回す問いではありません）。"]
+    for number, (failure, lanes) in enumerate(failures.items(), 1):
+        lines += [f"{number}. {failure.command}（直近 1 時間に {lanes.total()} 回）",
+                  f"   - エラー: {failure.error or '出力なし'}",
+                  "   - 作業場: " + "・".join(f"{lane} {count} 回" for lane, count in lanes.most_common())]
+    lines.append("同じ失敗は、24 時間発生しなくなるまで再通知しません。"
+                 "記録: ~/.cache/orca-session-triage/hook-failures.json")
+    return "\n".join(lines)
+
+
+def report_hook_failures(rows: Iterable[Mapping], now: datetime, *, dry_run: bool) -> None:
+    saved = saved_items(HOOK_FAILURES)
+    known = {HookFailure(item["command"], item["error"]): item for item in saved
+             if (seen := parse(item["last_seen"])) and now - seen < HOOK_RECOVERED_AFTER}
+    found = hook_failures(rows, now)
+    new = {failure: lanes for failure, lanes in found.items()
+           if failure not in known and lanes.total() >= HOOK_FAILURES_MIN}
+    if dry_run:
+        if new:
+            print(hook_ask_text(new))
+        return
+    inbox_id = notify(hook_ask_text(new)) if new else None
+    kept = [{**item, "last_seen": iso(now)} if failure in found else item for failure, item in known.items()]
+    kept += [{**asdict(failure), "last_seen": iso(now), "inbox_id": inbox_id} for failure in new]
+    if kept != saved:
+        scan.write_json_atomically(HOOK_FAILURES, kept)
 
 
 def key_of(item: Mapping) -> tuple[str, str, str]:
@@ -1380,7 +1456,7 @@ def run(args: argparse.Namespace) -> int:
         return 1
     with nullcontext() if args.dry_run else closing(SummaryCache(SUMMARIES)) as summaries:
         fresh = refreshed(rows, now, summaries)
-    checks = load_checks()
+    checks = saved_items(CHECKS)
     cache = {item["watcher_pr"]: "MERGED" for item in checks if item.get("watcher_pr")}
     probe = LiveProbe(cache)
     seen = {key_of(item) for item in checks}
@@ -1390,6 +1466,7 @@ def run(args: argparse.Namespace) -> int:
     new = [item for item in found if key_of(asdict(item)) not in seen]
     if args.dry_run:
         print(ask_text(new) if new else "新しい合図はありません", f"(scan: {source})", sep="\n")
+        report_hook_failures(fresh, now, dry_run=True)
         return 0
     if new:
         try:
@@ -1410,6 +1487,11 @@ def run(args: argparse.Namespace) -> int:
         if failures:
             print(f"stall_watch: {len(failures)} 件を work_check に登録できません（次回に再送します）: "
                   + " / ".join(dict.fromkeys(failures)), file=sys.stderr)
+    try:
+        report_hook_failures(fresh, now, dry_run=False)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"stall_watch: hook の起動失敗を受信箱に入れられません: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -821,6 +821,7 @@ class RunTests(unittest.TestCase):
             ("INBOX", self.inbox), ("ANSWERS", self.dir / "answers.jsonl"), ("HOLDS", self.dir / "none.sqlite"),
             ("BOARD", self.dir / "none.sqlite3"), ("HOURLY_STATE", self.dir / "none.json"),
             ("REMOTES", self.dir / "none.json"), ("VERDICTS", self.dir / "verdicts.json"),
+            ("HOOK_FAILURES", self.dir / "hook-failures.json"),
             ("CHECKS", self.dir / "work-checks.json"), ("NOTIFY", notify), ("SENDER", self.dir / "stall-watch"),
             ("BIN", self.dir),
             ("BOARD_CHECK", self.dir / "missing"), ("refreshed", lambda rows, now, summaries: rows),
@@ -881,6 +882,41 @@ class RunTests(unittest.TestCase):
         self.assertEqual({(item["signal"], item["status"], item["inbox_id"], tuple(item["tabs"])) for item in checks},
                          {("answer_undelivered", "open", asks[0]["id"], ("term_left",)),
                           ("idle_after_report", "open", asks[0]["id"], ("term_left",))})
+
+    def test_a_hook_that_keeps_failing_to_start_goes_out_once_for_all_its_workspaces_until_it_recovers(self) -> None:
+        def attachment(kind: str, at: datetime, command: str, stderr: str) -> str:
+            return json.dumps({"type": "attachment", "timestamp": at.isoformat(), "attachment": {
+                "type": kind, "hookEvent": "PreToolUse", "exitCode": 1, "command": command, "stderr": stderr}}) + "\n"
+
+        def failing(at: datetime, times: int) -> str:
+            return attachment("hook_non_blocking_error", at, "check-post", "Traceback\nTypeError: unsupported") * times
+
+        first, second = self.dir / "first.jsonl", self.dir / "second.jsonl"
+        first.write_text(failing(NOW - timedelta(minutes=10), 2))
+        second.write_text(failing(NOW - timedelta(minutes=5), 1)
+                          + attachment("hook_blocking_error", NOW, "refuse-post", "投稿を拒否しました") * 5
+                          + attachment("hook_non_blocking_error", NOW, "slow", "timeout") * 2)
+        self.inbox.write_text("")
+        self.scan.write_text(json.dumps([
+            row(name, claude={**claude(NOW.isoformat()), "transcript": str(path)})
+            for name, path in (("first", first), ("second", second))]))
+
+        def hook_asks() -> list[str]:
+            return [json.loads(line)["text"] for line in self.inbox.read_text().splitlines() if "check-post" in line]
+
+        self.assertEqual(self.run_watch(NOW), 0)
+        self.assertEqual(len(hook_asks()), 1)
+        for expected in ("first", "second", "TypeError: unsupported", "3 回"):
+            self.assertIn(expected, hook_asks()[0])
+        self.assertNotIn("refuse-post", self.inbox.read_text())
+        self.assertNotIn("slow", self.inbox.read_text())
+
+        first.write_text(failing(NOW + timedelta(hours=2), 4))
+        self.assertEqual(self.run_watch(NOW + timedelta(hours=2)), 0)
+        self.assertEqual(len(hook_asks()), 1)
+        first.write_text(failing(NOW + timedelta(days=3), 4))
+        self.assertEqual(self.run_watch(NOW + timedelta(days=3)), 0)
+        self.assertEqual(len(hook_asks()), 2)
 
     def run_with_board(self, now: datetime, fails: Mapping[str, str]) -> list[str]:
         """Run once against a board that fails for some signals; the signals the board was asked to take."""
