@@ -7694,6 +7694,28 @@ class RmCheckTests(unittest.TestCase):
         self.assertIn("無視ルールに使われています", " ".join(result["reasons"]))
         self.assertEqual(git(clone, "show", ":Rules"), "/scratch_cache/")
 
+    def test_restore_keeps_a_tracked_file_used_as_the_global_git_config(self) -> None:
+        (self.main / "gitconfig").write_text("[core]\n\texcludesFile = /dev/null\n")
+        git(self.main, "add", "gitconfig")
+        git(self.main, "commit", "-qm", "track a global config")
+        remote = Path(self.tmp.name) / "deps.git"
+        clone = self.wt / "local-deps/library"
+        git(self.main, "clone", "-q", "--bare", str(self.main), str(remote))
+        git(self.main, "clone", "-q", str(remote), str(clone))
+        (self.main / ".git/info/exclude").write_text("/local-deps/\n")
+        config = clone.resolve() / "gitconfig"
+        config.write_text("")
+        (clone / ".git/info/exclude").write_text("*.pyc\n")
+        (clone / "app.pyc").write_bytes(b"")
+
+        with (patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}),
+              patch.object(rmcheck, "processes_in", return_value=[])):
+            code, result = self.run_main("--restore-nested", "local-deps/library", "--apply-restore-nested")
+
+        self.assertEqual(code, 1, result)
+        self.assertIn("無視ルールに使われています", " ".join(result["reasons"]))
+        self.assertEqual(config.read_text(), "")
+
     def test_restore_keeps_edits_if_parent_ignore_changes_after_the_last_match(self) -> None:
         (self.main / ".gitignore").write_text("/local-deps/\n")
         git(self.main, "commit", "-qam", "ignore the dependency")
