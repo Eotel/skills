@@ -83,6 +83,10 @@ class HourlyDeliveryTests(unittest.TestCase):
             self.assertIn("送達済み 1 件・受理のみ 0 件・未確認 0 件", wrong)
             self.assertIn(summary[0], wrong)
             self.assertNotIn(summary[1], wrong)
+            right = "- **ask の送達記録**: 送達済み 0 件・受理のみ 0 件・未確認 1 件"
+            for contradicting in (right.replace("未確認 1", "未確認 -1"), f"{right}\n{right.replace('済み 0', '済み 2')}"):
+                self.assertIsNotNone(hourly_delivery.report_reason(
+                    root, root / "session", f"{contradicting}\n{tracker}", logs=logs))
             self.assertIsNone(hourly_delivery.report_reason(
                 root, root / "session", f"- **ask の送達記録**: 送達済み 0 件・受理のみ 0 件・未確認 1 件\n{tracker}", logs=logs))
             receipt = json.loads((root / "session/hourly-delivery-passed.json").read_text(encoding="utf-8"))

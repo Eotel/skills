@@ -945,14 +945,14 @@ def lead_stopped_reasons(state: dict[str, object]) -> list[str]:
     reasons: list[str] = []
     if api_error := state.get("api_error"):
         reasons.append(f"api_error={excerpt(api_error)}")
-    unanswered = sum(
-        1 for call in cast(list[dict], state.get("pending_questions") or [])
+    unanswered = [
+        excerpt(question.get("question") or question.get("header") or "-") for call in cast(list[dict], state.get("pending_questions") or [])
         if isinstance(call, dict)
         for question in (call.get("questions") or [call])
         if isinstance(question, dict) and not question.get("answered_elsewhere")
-    )
+    ]
     if unanswered:
-        reasons.append(f"未回答の質問={unanswered}件")
+        reasons.append(f"未回答の質問={len(unanswered)}件（{'・'.join(unanswered)}）")
     return reasons
 
 

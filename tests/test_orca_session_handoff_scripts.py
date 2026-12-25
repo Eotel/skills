@@ -777,6 +777,16 @@ class HandoffTests(unittest.TestCase):
         queued_only = self.run_tool(*common, env=env)
         self.assertEqual(queued_only.returncode, 0, queued_only.stderr)
 
+    def test_an_unanswered_question_replaced_by_another_is_a_new_reason_to_stop(self) -> None:
+        handoff = importlib.import_module("handoff")
+
+        def token(question: str) -> str:
+            state = {"api_error": None, "pending_questions": [{"id": "call", "questions": [{"question": question}]}]}
+            return handoff.lead_resumed_token("2026-12-20T13:08:00+09:00", handoff.lead_stopped_reasons(state))
+
+        self.assertNotEqual(token("配備しますか？"), token("公開しますか？"))
+        self.assertEqual(token("配備しますか？"), token("配備しますか？"))
+
     def test_send_matches_explicit_since_scan_and_detects_screen_only_recovery(self) -> None:
         first = json.dumps({"id": "m1", "ts": "2026-12-20T12:00:00+09:00", "kind": "info", "text": "one"}) + "\n"
         second = json.dumps({"id": "m2", "ts": "2026-12-20T12:10:00+09:00", "kind": "info", "text": "two"}) + "\n"

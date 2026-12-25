@@ -263,6 +263,14 @@ class HookFailure:
     error: str
 
 
+@dataclass
+class HookRuns:
+    """How often a hook failed to run in each lane, and when it first and last did within HOOK_WINDOW."""
+    first: datetime
+    last: datetime
+    lanes: Counter[str]
+
+
 @dataclass(frozen=True)
 class Signal:
     work: str
@@ -320,6 +328,15 @@ def lane_reports(row: Mapping, records: Records) -> tuple[Report, ...]:
 
 def handles(row: Mapping) -> set[str]:
     return {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
+
+
+def sent_from(report: Report, row: Mapping) -> bool:
+    """Whether a report under the row's workspace name can be the row's own, by its repository and its Mac or tab."""
+    repo = (row.get("repo") or "").rsplit("/", 1)[-1].casefold()
+    local = socket.gethostname().casefold().removesuffix(".local")
+    return (not report.repo or report.repo.rsplit("/", 1)[-1].casefold() == repo) and (
+        not report.host or report.handle in handles(row)
+        or not row.get("environment") and report.host.casefold().removesuffix(".local") == local)
 
 
 def activity(row: Mapping, records: Records, live: bool) -> Activity:
@@ -870,8 +887,11 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
 
 
 def only_news_since_done(row: Mapping, reports: Sequence[Report], records: Records) -> bool:
-    """The lane reported done and then sent only info, with nothing sent or typed to it since the done."""
-    index = max((index for index, report in enumerate(reports) if report.kind == "done"), default=None)
+    """The lane itself reported done and then sent only info, with nothing sent, typed or queued to it since the done."""
+    index = max((index for index, report in enumerate(reports) if report.kind == "done" and sent_from(report, row)),
+                default=None)
+    if row.get("queued_input"):
+        return False
     if index is None or any(report.kind != "info" for report in reports[index + 1:]):
         return False
     done = reports[index]
@@ -1269,6 +1289,7 @@ def refreshed(rows: list[dict], now: datetime, summaries: SummaryCache | None = 
             row = {**row, "codex_interruptions": surviving, "stop": next(iter(surviving), api_stop)}
         if not row.get("environment") and isinstance(path := row.get("path"), str):
             row = {**row, "claude": scan.read_claude(projects, path, live.get(path, []), summaries),
+                   "live_transcripts": [str(transcript) for transcript in live.get(path, [])],
                    "codex": codex.get(path) or row.get("codex") or [],
                    "antigravity": antigravity.get(path, []),
                    "processes": jobs.get(path, [])}
@@ -1341,14 +1362,14 @@ def backlog_signals(rows: Sequence[Mapping], verdicts: Mapping[str, dict], recor
                                                 (replies[key] for key in sorted(keys) if key in replies))]
 
 
-def hook_failures(rows: Iterable[Mapping], now: datetime) -> dict[HookFailure, Counter[str]]:
-    """How often each PreToolUse hook could not run within HOOK_WINDOW, by lane."""
-    found: dict[HookFailure, Counter[str]] = {}
+def hook_failures(rows: Iterable[Mapping], now: datetime) -> dict[HookFailure, HookRuns]:
+    """The PreToolUse hooks that could not run within HOOK_WINDOW, in every live Claude session of each lane."""
+    found: dict[HookFailure, HookRuns] = {}
     since = now - HOOK_WINDOW
-    for row in rows:
-        transcript = (row.get("claude") or {}).get("transcript")
-        if row.get("environment") or not transcript:
-            continue
+    lanes = {str(transcript): work_name(row) for row in rows if not row.get("environment")
+             for transcript in ((row.get("claude") or {}).get("transcript"), *(row.get("live_transcripts") or []))
+             if transcript}
+    for transcript, lane in lanes.items():
         try:
             for line in lines_backwards(Path(transcript)):
                 try:
@@ -1365,19 +1386,21 @@ def hook_failures(rows: Iterable[Mapping], now: datetime) -> dict[HookFailure, C
                     continue
                 errors = str(attachment.get("stderr") or "").strip().splitlines()
                 failure = HookFailure(str(attachment.get("command")), errors[-1].strip()[:300] if errors else "")
-                found.setdefault(failure, Counter())[work_name(row)] += 1
+                runs = found.setdefault(failure, HookRuns(at, at, Counter()))
+                runs.first, runs.last = min(runs.first, at), max(runs.last, at)
+                runs.lanes[lane] += 1
         except OSError as exc:
             print(f"stall_watch: {transcript} の hook の記録を確認できません: {exc}", file=sys.stderr)
     return found
 
 
-def hook_ask_text(failures: Mapping[HookFailure, Counter[str]]) -> str:
+def hook_ask_text(failures: Mapping[HookFailure, HookRuns]) -> str:
     lines = [f"【hook の起動失敗】{len(failures)} 件の PreToolUse hook が、検査を実行できずに失敗し続けています。"
              "検査を通らない操作がそのまま実行されるため、指揮が hook の修正を手配してください（ユーザーに回す問いではありません）。"]
-    for number, (failure, lanes) in enumerate(failures.items(), 1):
-        lines += [f"{number}. {failure.command}（直近 1 時間に {lanes.total()} 回）",
+    for number, (failure, runs) in enumerate(failures.items(), 1):
+        lines += [f"{number}. {failure.command}（直近 1 時間に {runs.lanes.total()} 回）",
                   f"   - エラー: {failure.error or '出力なし'}",
-                  "   - 作業場: " + "・".join(f"{lane} {count} 回" for lane, count in lanes.most_common())]
+                  "   - 作業場: " + "・".join(f"{lane} {count} 回" for lane, count in runs.lanes.most_common())]
     lines.append("同じ失敗は、24 時間発生しなくなるまで再通知しません。"
                  "記録: ~/.cache/orca-session-triage/hook-failures.json")
     return "\n".join(lines)
@@ -1385,18 +1408,23 @@ def hook_ask_text(failures: Mapping[HookFailure, Counter[str]]) -> str:
 
 def report_hook_failures(rows: Iterable[Mapping], now: datetime, *, dry_run: bool) -> None:
     saved = saved_items(HOOK_FAILURES)
-    known = {HookFailure(item["command"], item["error"]): item for item in saved
-             if (seen := parse(item["last_seen"])) and now - seen < HOOK_RECOVERED_AFTER}
     found = hook_failures(rows, now)
-    new = {failure: lanes for failure, lanes in found.items()
-           if failure not in known and lanes.total() >= HOOK_FAILURES_MIN}
+    known = {}
+    for item in saved:
+        failure, seen = HookFailure(item["command"], item["error"]), parse(item["last_seen"])
+        again = found[failure].first if failure in found else now
+        if seen and again - seen < HOOK_RECOVERED_AFTER:
+            known[failure] = item
+    new = {failure: runs for failure, runs in found.items()
+           if failure not in known and runs.lanes.total() >= HOOK_FAILURES_MIN}
     if dry_run:
         if new:
             print(hook_ask_text(new))
         return
     inbox_id = notify(hook_ask_text(new)) if new else None
-    kept = [{**item, "last_seen": iso(now)} if failure in found else item for failure, item in known.items()]
-    kept += [{**asdict(failure), "last_seen": iso(now), "inbox_id": inbox_id} for failure in new]
+    kept = [{**item, "last_seen": iso(found[failure].last)} if failure in found else item
+            for failure, item in known.items()]
+    kept += [{**asdict(failure), "last_seen": iso(runs.last), "inbox_id": inbox_id} for failure, runs in new.items()]
     if kept != saved:
         scan.write_json_atomically(HOOK_FAILURES, kept)
 

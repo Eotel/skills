@@ -460,6 +460,10 @@ class MorningLanesTests(unittest.TestCase):
         only_news = replace(records, reports_by_worktree={"lane": records.reports_by_worktree["lane"][1:]})
         self.assertEqual(signals(lane, only_news), ["idle_after_report"])
         self.assertEqual(signals({**lane, "removed": True}, only_news), [])
+        self.assertEqual(signals({**lane, "queued_input": [{"text": "続けてください"}]}, records), ["idle_after_report"])
+        other = replace(records, reports_by_worktree={"lane": (
+            replace(records.reports_by_worktree["lane"][0], repo="other"), records.reports_by_worktree["lane"][1])})
+        self.assertEqual(signals({**lane, "repo": "app"}, other), ["idle_after_report"])
 
     def test_the_same_lane_name_on_another_mac_is_a_different_work(self) -> None:
         lanes, records = morning()
@@ -939,9 +943,22 @@ class RunTests(unittest.TestCase):
         first.write_text(failing(NOW + timedelta(hours=2), 4))
         self.assertEqual(self.run_watch(NOW + timedelta(hours=2)), 0)
         self.assertEqual(len(hook_asks()), 1)
-        first.write_text(failing(NOW + timedelta(days=3), 4))
-        self.assertEqual(self.run_watch(NOW + timedelta(days=3)), 0)
+        recovered = NOW + timedelta(hours=26, minutes=30)
+        self.assertEqual(self.run_watch(NOW + timedelta(hours=2, minutes=45)), 0)
+        first.write_text(failing(recovered, 4))
+        self.assertEqual(self.run_watch(recovered), 0)
         self.assertEqual(len(hook_asks()), 2)
+
+    def test_hook_failures_count_every_live_session_of_a_workspace_once(self) -> None:
+        failure = json.dumps({"type": "attachment", "timestamp": NOW.isoformat(), "attachment": {
+            "type": "hook_non_blocking_error", "hookEvent": "PreToolUse", "command": "check-post", "stderr": "TypeError"}})
+        older, newest = self.dir / "older.jsonl", self.dir / "newest.jsonl"
+        older.write_text(f"{failure}\n" * 3)
+        newest.write_text("")
+        lane = row("lane", claude={**claude(NOW.isoformat()), "transcript": str(newest)},
+                   live_transcripts=[str(older), str(newest)])
+        found = stall.hook_failures([lane, {**lane, "path": "/w/app/same"}], NOW)
+        self.assertEqual([failed.lanes.total() for failed in found.values()], [3])
 
     def run_with_board(self, now: datetime, fails: Mapping[str, str]) -> list[str]:
         """Run once against a board that fails for some signals; the signals the board was asked to take."""

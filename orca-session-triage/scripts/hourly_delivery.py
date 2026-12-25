@@ -22,8 +22,8 @@ import timeline
 
 FILENAME = "hourly-delivery.json"
 MARKER = re.compile(r"(?m)^定時引き継ぎ (ask:[^\s]+|tracker:[a-f0-9]{16})$")
-LAYOUT = re.compile(r"[\s*_`:：・、,|-]+")
-TALLY = re.compile(r"(ask|tracker)の送達記録送達済み(\d+)件受理のみ(\d+)件未確認(\d+)件([（(]今回取得できず[）)])?")
+LAYOUT = re.compile(r"(?:[\s*_`:：・、,|]|-(?!\d))+")
+TALLY = re.compile(r"(ask|tracker)の送達記録送達済み(-?\d+)件受理のみ(-?\d+)件未確認(-?\d+)件([（(]今回取得できず[）)])?")
 DELIVERED = "delivered"
 QUEUED = "queued"
 PENDING = "pending"
@@ -269,9 +269,9 @@ def report_reason(reads: Path, session: Path, report: str, *, logs: Logs | None 
     for kind, tally in tallies(verified).items():
         if kind not in reported:
             problems.append(f"最終報告に {kind} の送達記録の集計を記載してください。\n{kind} の送達記録　{tally}")
-        elif tally not in reported[kind]:
+        elif wrong := [stated for stated in reported[kind] if stated != tally]:
             problems.append(f"最終報告の {kind} の集計が今の送達記録と異なります。\n"
-                            f"報告: {kind} の送達記録　{reported[kind][-1]}\n今: {kind} の送達記録　{tally}")
+                            f"報告: {kind} の送達記録　{wrong[-1]}\n今: {kind} の送達記録　{tally}")
     if problems:
         return "\n".join(problems)
     json_output.emit({"run": directory.name, "counts": counts(verified), "items": [

@@ -453,15 +453,17 @@ def user_waits_now(data: dict, now: datetime) -> list[dict]:
 def presented_state(data: dict, key: str, item: dict, decisions: Mapping[str, lead_decisions.Decision],
                     answer_at: datetime | None = None) -> str:
     """"settled" once closed, or once a question asked under KEY (or covering it) is answered or the lead decides KEY
-    after the item's first listing; "asked" while an open question (ask_state.active) asks KEY; else "open"."""
+    after the item's first listing; "asked" while an open question (ask_state.active) asks KEY; else "open".
+    An inbox ask's KEY also stands for `ask:KEY`, the form a question, decision, or handoff may hold."""
+    forms = key_forms(key)
     listed = scan_sessions.parse_time(item["presented_at"])
     settled_at = [scan_sessions.parse_time(at) for at in (
         *(question.get("answered_at") for question in data.get("questions", {}).values()
-          if not question.get("withdrawn_at") and (key == question["decision"] or key in question.get("covers", ()))),
-        getattr(decisions.get(key), "decided_at", None)) if at]
+          if not question.get("withdrawn_at") and not forms.isdisjoint((question["decision"], *question.get("covers", ())))),
+        *(getattr(decisions.get(form), "decided_at", None) for form in forms)) if at]
     if item["closed_at"] is not None or listed is None or any(at and at >= listed for at in [*settled_at, answer_at]):
         return "settled"
-    if any(key in question["keys"] for question in ask_state.active(data, decisions)):
+    if any(not forms.isdisjoint(question["keys"]) for question in ask_state.active(data, decisions)):
         return "asked"
     return "open"
 
@@ -475,7 +477,8 @@ def presented_answer_times(data: dict, entries: list[dict], answers_log: Path,
     answers = lead_decisions.ask_answers(answers_log)
     resolved = {}
     for key in data["presented"]:
-        ref = ask_state.handoff_ref(handoff_asks.get(key), key, asks, data.get("questions", {}).values())
+        bound = next((handoff_asks[form] for form in key_forms(key) if form in handoff_asks), None)
+        ref = ask_state.handoff_ref(bound, key, asks, data.get("questions", {}).values())
         if ref and (proof := lead_decisions.ask_answer_for_handoff(ref, answers, known)):
             stamps = [at for part in proof.get("answers", [proof]) if (at := scan_sessions.parse_time(part.get("ts")))]
             if stamps:
@@ -516,7 +519,7 @@ def unpresented_answers(data: dict, entries: list[dict], now: datetime) -> list[
     forwarded = data.get("for_user")
     if not isinstance(forwarded, dict):
         return []
-    pending = forwarded.keys() - data["presented"].keys()
+    pending = {key for key in forwarded if presentation_key(key) not in data["presented"]}
     if not pending:
         return []
     cutoff = now - timedelta(minutes=30)
@@ -604,8 +607,9 @@ def unpresented_handoffs(history: list[lead_decisions.HandOff], data: dict,
     registered.update(key for question in questions if not question.get("withdrawn_at")
                       for key in (question.get("decision"), *(question.get("covers") or [])) if key)
     pending: dict[str, list[lead_decisions.HandOff]] = {}
+    registered = {presentation_key(key) for key in registered}
     for item in history:
-        if item.decision not in registered:
+        if presentation_key(item.decision) not in registered:
             pending.setdefault(item.decision, []).append(item)
     asks = {row["id"]: row for row in entries if row.get("kind") == "ask" and row.get("id")}
     rows = []
@@ -1339,6 +1343,11 @@ def presentation_key(key: str) -> str:
     return key.removeprefix("ask:") if PREFIXED_ASK.fullmatch(key) else key
 
 
+def key_forms(key: str) -> frozenset[str]:
+    plain = presentation_key(key)
+    return frozenset((plain, f"ask:{plain}")) if PREFIXED_ASK.fullmatch(f"ask:{plain}") else frozenset((key,))
+
+
 def merged_presentations(presented: dict[str, dict]) -> dict[str, dict]:
     merged = {key: item for key, item in presented.items() if presentation_key(key) == key}
     for key, item in presented.items():
@@ -1995,7 +2004,7 @@ class PresentedAsks:
         return cls({entry["id"]: entry for entry in entries}, entries, bindings, answered)
 
     def of(self, key: str, questions: list[dict]) -> str | None:
-        bound = self.bindings.get(key)
+        bound = next((self.bindings[form] for form in key_forms(key) if form in self.bindings), None)
         return ask_label(lead_decisions.answer_key_ref(key, self.asks) or ask_state.handoff_target(
             key, bound.ask_id if bound else None, self.entries, questions))
 
@@ -2005,8 +2014,8 @@ class PresentedAsks:
             raise ValueError(f"{key} は受信箱の伺いではないため、本文を --text-file（JSON Lines では text）で指定してください")
         ask = self.asks[ask_id]
         asked = inbox_read.questions_of(ask)
-        named = [str(asked[number - 1].get("question") or "") for number in map(int, filter(None, numbers.split("+")))
-                 if 0 < number <= len(asked)]
+        wanted = [int(number) for number in numbers.split("+") if number] or range(1, len(asked) + 1)
+        named = [str(asked[number - 1].get("question") or "") for number in wanted if 0 < number <= len(asked)]
         return "\n".join(filter(None, named)) or str(ask.get("text") or "")
 
     def presented(self, key: str, record: dict) -> str | None:
@@ -2056,7 +2065,7 @@ def record_presentation(data: dict, item: Presentation,
         record["since_basis"] = basis
     if ask_ref := ask or (kept or {}).get("ask_ref"):
         record["ask_ref"] = ask_ref
-    if replaced:
+    if replaced := replaced or (kept or {}).get("replaced"):
         record["replaced"] = replaced
     data["presented"][item.key] = record
     return {"id": item.key, **record}

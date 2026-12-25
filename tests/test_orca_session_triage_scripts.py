@@ -10247,6 +10247,8 @@ class HourlyStateTests(unittest.TestCase):
         code, listed = self.call("presented", "--key", f"ask:{ask_id}:2", "--owner", "/w/lane", "--since", at)
         self.assertEqual((code, listed["id"], listed["text"]), (0, f"{ask_id}:2", "公開しますか？"))
         self.assertEqual(list(hourly_state.read(self.state)["presented"]), [f"{ask_id}:2"])
+        _, whole = self.call("presented", "--key", ask_id, "--owner", "/w/lane", "--since", at)
+        self.assertEqual(whole["text"], "配備しますか？\n公開しますか？")
         code, _, error = self.run_main("presented", "--key", "merge:app#1", "--since", at)
         self.assertEqual(code, 1)
         self.assertIn("--text-file", error)
@@ -10267,6 +10269,25 @@ class HourlyStateTests(unittest.TestCase):
                          [(ask_id, "公開しますか？", "2026-12-16T08:00:00+00:00")])
         write_jsonl(self.root / "answers.jsonl", [{"id": ask_id, "how": "send", "note": "公開する", "ts": "2026-12-16T09:21:00Z"}])
         self.assertEqual(self.call("stale-asks", "--from", scan)[1], [])
+
+    def test_questions_decisions_and_handoffs_under_the_prefixed_key_settle_the_merged_presentation(self) -> None:
+        at, key = "2026-12-16T07:51:20+00:00", "a1234567-1234-4567-8888-123456789abc"
+        item = {"text": "公開しますか？", "presented_at": at, "closed_at": None}
+        question = {"decision": "publish", "covers": [f"ask:{key}"], "asked_at": at}
+        later = "2026-12-16T09:00:00+00:00"
+        decision = hourly_state.lead_decisions.Decision("d1", f"ask:{key}", "公開する", later)
+        for questions, decisions, expected in (
+                ({"q": {**question, "answered_at": later, "answer": "公開する"}}, {}, "settled"),
+                ({"q": question}, {}, "asked"),
+                ({}, {f"ask:{key}": decision}, "settled"),
+                ({}, {}, "open")):
+            with self.subTest(expected=expected):
+                self.assertEqual(hourly_state.presented_state({"questions": questions}, key, item, decisions), expected)
+        handed = [hourly_state.lead_decisions.HandOff(f"ask:{key}", at, None)]
+        now = datetime.fromisoformat(later)
+        for presented, missing in (({key: item}, 0), ({}, 1)):
+            self.assertEqual(len(hourly_state.unpresented_handoffs(
+                handed, {"presented": presented, "questions": {}}, {}, {}, [], now)), missing)
 
     def test_presented_keeps_the_first_since_of_a_row_without_a_last_message_time_listed_in_a_later_run(self) -> None:
         saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting"}]))
@@ -10304,6 +10325,8 @@ class HourlyStateTests(unittest.TestCase):
         code, listed = self.call(*key, "--from", saved, "--since", later,
                                  "--text-file", self.source("new.txt", "配備先を選んでください"))
         self.assertEqual((code, listed["replaced"]["text"]), (0, "検証端末を選んでください"))
+        _, again = self.call(*key, "--from", saved, "--since", later, "--text-file", str(self.root / "new.txt"))
+        self.assertEqual(again["replaced"], listed["replaced"])
 
     def test_presented_matches_an_earlier_key_by_the_ask_it_named_when_presented(self) -> None:
         at = "2026-12-16T07:51:20Z"
