@@ -42,11 +42,18 @@ Signals:
                        and a completion report or an explicitly requested PR is missing without a documented wait
   idle_after_report    the lane's last report is an info or an answered ask, its agent has done nothing for two
                        hours, and no open question, active hold, live background job, Orca automation, or date and
-                       time the saved verdict waits on that is still ahead explains it
+                       time the saved verdict waits on that is still ahead explains it; a lane whose worktree is
+                       gone, and one that only sent info after its done with nothing sent or typed to it since,
+                       are left out
   busy_without_progress  the lane's agent has called tools without a break of 30 minutes, at 30 calls an hour or more,
                        for 90 minutes since its last report, successful commit, push, PR or issue write, or user
                        message (Claude's transcript or Codex's rollout, read from the end); a lane with an open ask
                        or an Orca automation is left out
+
+Failing hooks: a PreToolUse hook that could not run (Claude's hook_non_blocking_error, not a refusal) three times or more
+in the last hour, counted over this Mac's lanes by its command and the last line of its stderr, goes out as one more
+`ask` naming the lanes. ~/.cache/orca-session-triage/hook-failures.json keeps it, and it is not sent again until 24
+hours have passed without that failure.
 
 Recovery: api_error_turn, idle_after_report, and busy_without_progress name the step by cause: a lost connection gets
 the same work continued, a full context window (stop kind context_limit) a new lane with a smaller scope, and a run whose
@@ -71,6 +78,7 @@ Exit status: 0 the check finished, 1 a record could not be read or the inbox wri
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor
@@ -98,6 +106,7 @@ from transcript_cache import SummaryCache
 HOME = Path.home()
 READS = HOME / ".cache/orca-session-triage/reads"
 CHECKS = HOME / ".cache/orca-session-triage/work-checks.json"
+HOOK_FAILURES = HOME / ".cache/orca-session-triage/hook-failures.json"
 SUMMARIES = HOME / ".cache/orca-session-triage/transcript-summaries.sqlite3"
 CPU_FILE = HOME / ".cache/orca-session-triage/stall-watch-cpu.json"
 HOURLY_STATE = HOME / ".cache/orca-session-triage/hourly-state.json"
@@ -132,6 +141,9 @@ BUSY_CALLS_PER_HOUR = 30
 TAIL_CHUNK = 1 << 20
 TAIL_LIMIT = 64 << 20
 GRACE = timedelta(minutes=15)
+HOOK_WINDOW = timedelta(hours=1)
+HOOK_FAILURES_MIN = 3
+HOOK_RECOVERED_AFTER = timedelta(hours=24)
 PROMISE_HORIZON = timedelta(days=60)
 CODEX_SINCE = timedelta(days=2)
 PROBE_TIMEOUT = 15
@@ -246,6 +258,20 @@ class Probe(Protocol):
 
 
 @dataclass(frozen=True)
+class HookFailure:
+    command: str
+    error: str
+
+
+@dataclass
+class HookRuns:
+    """How often a hook failed to run in each lane, and when it first and last did within HOOK_WINDOW."""
+    first: datetime
+    last: datetime
+    lanes: Counter[str]
+
+
+@dataclass(frozen=True)
 class Signal:
     work: str
     host: str
@@ -302,6 +328,14 @@ def lane_reports(row: Mapping, records: Records) -> tuple[Report, ...]:
 
 def handles(row: Mapping) -> set[str]:
     return {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
+
+
+def sent_from(report: Report, row: Mapping) -> bool:
+    """Whether a report under the row's workspace name can be the row's own, by its repository and its Mac or tab."""
+    repo = (row.get("repo") or "").rsplit("/", 1)[-1].casefold()
+    return (not report.repo or not repo or report.repo.rsplit("/", 1)[-1].casefold() == repo) and (
+        not report.host or report.handle in handles(row)
+        or report.host.casefold().removesuffix(".local") in scan.row_hosts(row))
 
 
 def activity(row: Mapping, records: Records, live: bool) -> Activity:
@@ -851,17 +885,35 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
     )]
 
 
+def queued_now(row: Mapping) -> list:
+    """The instructions queued to the lane's Claude, from its transcript on this Mac, else as the scan saved them."""
+    transcript = Path((row.get("claude") or {}).get("transcript") or "")
+    return scan.queued_input(transcript) if transcript.is_file() else row.get("queued_input") or []
+
+
+def only_news_since_done(row: Mapping, reports: Sequence[Report], records: Records) -> bool:
+    """The lane itself reported done and then sent only info, with nothing sent, typed or queued to it since the done."""
+    index = max((index for index, report in enumerate(reports) if report.kind == "done"), default=None)
+    if index is None or any(report.kind != "info" for report in reports[index + 1:]):
+        return False
+    done = reports[index]
+    sent = (at for handle in {done.handle, *handles(row)} for at in records.sends_by_handle.get(handle, ()))
+    typed = (parse(session.get("last_user_at")) for session in (row.get("claude") or {}, *(row.get("codex") or [])))
+    return not any(at and at > done.at for at in (*sent, *typed)) and not queued_now(row)
+
+
 def idle_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: Records,
                  now: datetime) -> list[Signal]:
     if agy_limited(row.get("stop") or {}) or waits_on_a_time_ahead(verdict, act, now):
         return []
-    reports = lane_reports(row, records)
+    reports = [report for report in lane_reports(row, records) if sent_from(report, row)]
     if not reports or act.at is None or now - act.at < IDLE_AFTER:
         return []
     last = reports[-1]
     asking = [report for report in reports if report.kind == "ask" and report.id
               and not inbox_read.is_handoff({"text": report.text}) and not covering_answers(report, records)]
-    if asking or last.kind not in ("info", "ask") or waits_explained(row, verdict, records, now.timestamp()):
+    if (asking or last.kind not in ("info", "ask") or row.get("removed") or only_news_since_done(row, reports, records)
+            or waits_explained(row, verdict, records, now.timestamp())):
         return []
     return [base_signal(row, act, records, "idle_after_report", f"{last.id[:8]}@{act.at:%Y%m%dT%H%M}",
                         f"最後の報告は {short(last.at)} の {last.kind}（「{' '.join(last.text.split())[:80]}」）。"
@@ -1086,7 +1138,7 @@ def load_records(now: datetime, rows: Sequence[Mapping]) -> Records:
             if row["created_at"] <= stamp
             and (row["status"] == "active" if row["released_at"] is None else row["released_at"] > stamp)}
     stops: dict[str, list[EarlierStop]] = {}
-    for item in load_checks():
+    for item in saved_items(CHECKS):
         if item.get("signal") in RECOVERED and (at := parse(item.get("checked_at"))) and at <= now:
             stops.setdefault(str(item.get("work")), []).append(
                 EarlierStop(at, str(item.get("inbox_id") or ""), tuple(map(str, item.get("tabs") or ()))))
@@ -1189,8 +1241,9 @@ def refreshed(rows: list[dict], now: datetime, summaries: SummaryCache | None = 
     local = [row for row in rows if not row.get("environment") and row.get("path")]
     paths = [row["path"] for row in local]
     projects = HOME / ".claude/projects"
-    live = scan.running_claude_transcripts(paths, scan.claude_session_dirs(), projects, scan.process_table(),
-                                           scan.process_cwds)
+    live = scan.running_claude_transcripts(
+        paths, scan.claude_session_dirs(), projects, scan.process_table(), scan.process_cwds,
+        tabs={term["handle"]: row["path"] for row in local for term in row.get("terminals") or [] if term.get("handle")})
     codex = scan.read_codex(scan.expand_roots(scan.DEFAULT_CODEX_SESSIONS),
                             (now - CODEX_SINCE).timestamp(), worktree_paths=set(paths), summaries=summaries)
     jobs = scan.worktree_processes(paths, CPU_FILE, now.timestamp())
@@ -1239,10 +1292,12 @@ def refreshed(rows: list[dict], now: datetime, summaries: SummaryCache | None = 
             row = {**row, "codex_interruptions": surviving, "stop": next(iter(surviving), api_stop)}
         if not row.get("environment") and isinstance(path := row.get("path"), str):
             row = {**row, "claude": scan.read_claude(projects, path, live.get(path, []), summaries),
+                   "live_transcripts": [str(transcript) for transcript in live.get(path, [])],
                    "codex": codex.get(path) or row.get("codex") or [],
                    "antigravity": antigravity.get(path, []),
                    "processes": jobs.get(path, [])}
             row["stop"] = scan.stop_reason(row)
+            row["removed"] = not Path(path).is_dir()
         if any(shows_antigravity_working(screen) for tab in unmatched_antigravity_tabs(row)
                if (screen := scan.rendered(screens.get((row.get("environment"), tab))))):
             row = {**row, "antigravity_working_at": iso(now)}
@@ -1254,8 +1309,8 @@ def verdict_of(row: Mapping, verdicts: Mapping[str, dict]) -> dict | None:
     return scan.current_verdict(dict(row), dict(verdicts))
 
 
-def load_checks() -> list[dict]:
-    data = scan.read_json_file(CHECKS) if CHECKS.is_file() else []
+def saved_items(path: Path) -> list[dict]:
+    data = scan.read_json_file(path) if path.is_file() else []
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
 
@@ -1308,6 +1363,78 @@ def backlog_signals(rows: Sequence[Mapping], verdicts: Mapping[str, dict], recor
     return [signal for row, act, _, keys in linked
             for signal in backlog_reply_signals(row, act, records, now,
                                                 (replies[key] for key in sorted(keys) if key in replies))]
+
+
+def hook_failures(rows: Iterable[Mapping], now: datetime) -> dict[HookFailure, HookRuns]:
+    """The PreToolUse hooks that could not run within HOOK_WINDOW, in every live Claude session of each lane.
+
+    A session copied under two profiles is counted once, from the transcript written last."""
+    found: dict[HookFailure, HookRuns] = {}
+    since = now - HOOK_WINDOW
+    lanes = {str(transcript): work_name(row) for row in rows if not row.get("environment")
+             for transcript in ((row.get("claude") or {}).get("transcript"), *(row.get("live_transcripts") or []))
+             if transcript and Path(transcript).is_file()}
+    sessions = {Path(transcript).stem: transcript
+                for transcript in sorted(lanes, key=lambda path: Path(path).stat().st_mtime)}
+    for transcript in sessions.values():
+        lane = lanes[transcript]
+        try:
+            for line in lines_backwards(Path(transcript)):
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or (at := parse(entry.get("timestamp"))) is None:
+                    continue
+                if at < since:
+                    break
+                attachment = entry.get("attachment")
+                if (not isinstance(attachment, dict) or attachment.get("type") != "hook_non_blocking_error"
+                        or attachment.get("hookEvent") != "PreToolUse"):
+                    continue
+                errors = str(attachment.get("stderr") or "").strip().splitlines()
+                failure = HookFailure(str(attachment.get("command")), errors[-1].strip()[:300] if errors else "")
+                runs = found.setdefault(failure, HookRuns(at, at, Counter()))
+                runs.first, runs.last = min(runs.first, at), max(runs.last, at)
+                runs.lanes[lane] += 1
+        except OSError as exc:
+            print(f"stall_watch: {transcript} の hook の記録を確認できません: {exc}", file=sys.stderr)
+    return found
+
+
+def hook_ask_text(failures: Mapping[HookFailure, HookRuns]) -> str:
+    lines = [f"【hook の起動失敗】{len(failures)} 件の PreToolUse hook が、検査を実行できずに失敗し続けています。"
+             "検査を通らない操作がそのまま実行されるため、指揮が hook の修正を手配してください（ユーザーに回す問いではありません）。"]
+    for number, (failure, runs) in enumerate(failures.items(), 1):
+        lines += [f"{number}. {failure.command}（直近 1 時間に {runs.lanes.total()} 回）",
+                  f"   - エラー: {failure.error or '出力なし'}",
+                  "   - 作業場: " + "・".join(f"{lane} {count} 回" for lane, count in runs.lanes.most_common())]
+    lines.append("同じ失敗は、24 時間発生しなくなるまで再通知しません。"
+                 "記録: ~/.cache/orca-session-triage/hook-failures.json")
+    return "\n".join(lines)
+
+
+def report_hook_failures(rows: Iterable[Mapping], now: datetime, *, dry_run: bool) -> None:
+    saved = saved_items(HOOK_FAILURES)
+    found = hook_failures(rows, now)
+    known = {}
+    for item in saved:
+        failure, seen = HookFailure(item["command"], item["error"]), parse(item["last_seen"])
+        again = found[failure].first if failure in found else now
+        if seen and again - seen < HOOK_RECOVERED_AFTER:
+            known[failure] = item
+    new = {failure: runs for failure, runs in found.items()
+           if failure not in known and runs.lanes.total() >= HOOK_FAILURES_MIN}
+    if dry_run:
+        if new:
+            print(hook_ask_text(new))
+        return
+    inbox_id = notify(hook_ask_text(new)) if new else None
+    kept = [{**item, "last_seen": iso(found[failure].last)} if failure in found else item
+            for failure, item in known.items()]
+    kept += [{**asdict(failure), "last_seen": iso(runs.last), "inbox_id": inbox_id} for failure, runs in new.items()]
+    if kept != saved:
+        scan.write_json_atomically(HOOK_FAILURES, kept)
 
 
 def key_of(item: Mapping) -> tuple[str, str, str]:
@@ -1380,7 +1507,7 @@ def run(args: argparse.Namespace) -> int:
         return 1
     with nullcontext() if args.dry_run else closing(SummaryCache(SUMMARIES)) as summaries:
         fresh = refreshed(rows, now, summaries)
-    checks = load_checks()
+    checks = saved_items(CHECKS)
     cache = {item["watcher_pr"]: "MERGED" for item in checks if item.get("watcher_pr")}
     probe = LiveProbe(cache)
     seen = {key_of(item) for item in checks}
@@ -1390,6 +1517,7 @@ def run(args: argparse.Namespace) -> int:
     new = [item for item in found if key_of(asdict(item)) not in seen]
     if args.dry_run:
         print(ask_text(new) if new else "新しい合図はありません", f"(scan: {source})", sep="\n")
+        report_hook_failures(fresh, now, dry_run=True)
         return 0
     if new:
         try:
@@ -1410,6 +1538,11 @@ def run(args: argparse.Namespace) -> int:
         if failures:
             print(f"stall_watch: {len(failures)} 件を work_check に登録できません（次回に再送します）: "
                   + " / ".join(dict.fromkeys(failures)), file=sys.stderr)
+    try:
+        report_hook_failures(fresh, now, dry_run=False)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"stall_watch: hook の起動失敗を受信箱に入れられません: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -10210,7 +10210,7 @@ class HourlyStateTests(unittest.TestCase):
         code, batch_result = self.call("presented-many", "--file", str(batch))
         self.assertEqual((code, [item["id"] for item in batch_result["items"]]), (0, [f"ask:lane::{other}"]))
 
-    def test_presented_refuses_a_row_key_with_another_since_until_the_earlier_wait_is_closed(self) -> None:
+    def test_presented_replaces_a_row_wait_when_its_lane_speaks_again_and_refuses_an_older_since(self) -> None:
         earlier, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z"
 
         def scan(name: str, at: str, text: str) -> str:
@@ -10220,17 +10220,85 @@ class HourlyStateTests(unittest.TestCase):
         first, saved = scan("first.json", earlier, "検証端末を選んでください"), scan("scan.json", later, "配備先を選んでください")
         self.source("inbox.jsonl", "")
         key = ("presented", "--key", "row:/w/lane", "--owner", "/w/lane")
-        self.call(*key, "--from", first, "--since", earlier, "--text-file", self.source("item.txt", "検証端末を選んでください"))
-        before = self.state.read_bytes()
-        latest = ("--from", saved, "--since", later, "--text-file", self.source("item.txt", "配備先を選んでください"))
-        code, _, error = self.run_main(*key, *latest)
-        self.assertEqual(code, 1)
-        self.assertIn("presented-close --key row:/w/lane", error)
-        self.assertEqual(self.state.read_bytes(), before)
-        self.call("presented-close", "--key", "row:/w/lane", "--evidence-file", self.source("why.txt", "担当が再び発言した"))
-        self.assertEqual(self.call(*key, *latest)[0], 0)
-        code, rows = self.call("stale-asks", "--from", saved)
+        old = ("--from", first, "--since", earlier, "--text-file", self.source("old.txt", "検証端末を選んでください"))
+        self.call(*key, *old)
+        batch = self.root / "batch.jsonl"
+        write_jsonl(batch, [{"key": "row:/w/lane", "owner": "/w/lane", "since": later, "text": "配備先を選んでください"}])
+        code, result = self.call("presented-many", "--file", str(batch), "--from", saved)
+        self.assertEqual(code, 0)
+        replaced = result["items"][0]["replaced"]
+        self.assertEqual((replaced["text"], hourly_state.scan_sessions.parse_time(replaced["since"])),
+                         ("検証端末を選んでください", hourly_state.scan_sessions.parse_time(earlier)))
+        self.assertIsNotNone(replaced["closed_at"])
+        _, rows = self.call("stale-asks", "--from", saved)
         self.assertEqual([(row["state"], row["question"]) for row in rows], [("提示済み・未回答", "配備先を選んでください")])
+        before = self.state.read_bytes()
+        code, _, error = self.run_main(*key, *old)
+        self.assertEqual(code, 1)
+        self.assertIn("row:/w/lane は since", error)
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_presented_treats_an_ask_prefixed_id_as_the_inbox_id_and_reads_its_question(self) -> None:
+        at, ask_id = "2026-12-16T07:51:20Z", "a1234567-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [{
+            "id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": "質問 2 件",
+            "questions": [{"question": "配備しますか？"}, {"question": "公開しますか？"}]}])
+        self.call("presented", "--key", f"{ask_id}:2", "--owner", "/w/lane", "--since", at)
+        code, listed = self.call("presented", "--key", f"ask:{ask_id}:2", "--owner", "/w/lane", "--since", at)
+        self.assertEqual((code, listed["id"], listed["text"]), (0, f"{ask_id}:2", "公開しますか？"))
+        self.assertEqual(list(hourly_state.read(self.state)["presented"]), [f"{ask_id}:2"])
+        _, whole = self.call("presented", "--key", ask_id, "--owner", "/w/lane", "--since", at)
+        self.assertEqual(whole["text"], "配備しますか？\n公開しますか？")
+        code, _, error = self.run_main("presented", "--key", "merge:app#1", "--since", at)
+        self.assertEqual(code, 1)
+        self.assertIn("--text-file", error)
+
+    def test_an_ask_saved_under_both_key_forms_is_one_item_that_its_answer_settles(self) -> None:
+        at, ask_id = "2026-12-16T07:51:20Z", "a1234567-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": "公開しますか？"}])
+        state = hourly_state.read(self.state)
+        saved = {"link": None, "owner": "/w/lane", "since": at, "closed_at": None, "closure_evidence": None}
+        state["presented"] = {
+            ask_id: {**saved, "text": "公開しますか？", "presented_at": "2026-12-16T08:00:00+00:00"},
+            f"ask:{ask_id}": {**saved, "text": "lane: 09:00 の定時の報告に掲載", "presented_at": "2026-12-16T09:00:00+00:00"}}
+        hourly_state.save(self.state, state)
+        scan = self.source("scan.json", "[]")
+        _, rows = self.call("stale-asks", "--from", scan)
+        self.assertEqual([(row["id"], row["question"], row["presented_at"]) for row in rows],
+                         [(ask_id, "公開しますか？", "2026-12-16T08:00:00+00:00")])
+        write_jsonl(self.root / "answers.jsonl", [{"id": ask_id, "how": "send", "note": "公開する", "ts": "2026-12-16T09:21:00Z"}])
+        self.assertEqual(self.call("stale-asks", "--from", scan)[1], [])
+
+    def test_questions_decisions_and_handoffs_under_the_prefixed_key_settle_the_merged_presentation(self) -> None:
+        at, key = "2026-12-16T07:51:20+00:00", "a1234567-1234-4567-8888-123456789abc"
+        item = {"text": "公開しますか？", "presented_at": at, "closed_at": None}
+        question = {"decision": "publish", "covers": [f"ask:{key}"], "asked_at": at}
+        later = "2026-12-16T09:00:00+00:00"
+        decision = hourly_state.lead_decisions.Decision("d1", f"ask:{key}", "公開する", later)
+        for questions, decisions, expected in (
+                ({"q": {**question, "answered_at": later, "answer": "公開する"}}, {}, "settled"),
+                ({"q": question}, {}, "asked"),
+                ({}, {f"ask:{key}": decision}, "settled"),
+                ({}, {}, "open")):
+            with self.subTest(expected=expected):
+                self.assertEqual(hourly_state.presented_state({"questions": questions}, key, item, decisions), expected)
+        handed = [hourly_state.lead_decisions.HandOff(f"ask:{key}", at, None)]
+        now = datetime.fromisoformat(later)
+        for presented, missing in (({key: item}, 0), ({}, 1)):
+            self.assertEqual(len(hourly_state.unpresented_handoffs(
+                handed, {"presented": presented, "questions": {}}, {}, {}, [], now)), missing)
+        both = [hourly_state.lead_decisions.HandOff(key, at, None), *handed]
+        [once] = hourly_state.unpresented_handoffs(both, {"presented": {}, "questions": {}}, {}, {}, [], now)
+        self.assertEqual(once["handoff_count"], 2)
+
+    def test_the_latest_handoff_under_either_key_form_names_the_question_that_settles_a_presentation(self) -> None:
+        key, ask_id = "a1234567-1234-4567-8888-123456789abc", "b1234567-1234-4567-8888-123456789abc"
+        handoff = hourly_state.lead_decisions.HandOff
+        history = [handoff(key, "2026-12-16T07:00:00+00:00", f"{ask_id}:1"),
+                   handoff(f"ask:{key}", "2026-12-16T08:00:00+00:00", f"{ask_id}:2")]
+        self.assertEqual(hourly_state.bound_asks(history), {key: f"{ask_id}:2"})
+        self.assertEqual(hourly_state.bound_asks(history[::-1]), {key: f"{ask_id}:1"})
 
     def test_presented_keeps_the_first_since_of_a_row_without_a_last_message_time_listed_in_a_later_run(self) -> None:
         saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting"}]))
@@ -10253,7 +10321,7 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(f"ask {ask_id} は deploy:reports で提示済みです", error)
 
-    def test_presented_still_refuses_a_new_row_wait_after_the_earlier_one_is_listed_again(self) -> None:
+    def test_presented_replaces_a_row_wait_that_a_later_run_listed_again(self) -> None:
         earlier, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z"
 
         def scan(name: str, at: str) -> str:
@@ -10265,10 +10333,11 @@ class HourlyStateTests(unittest.TestCase):
         key = ("presented", "--key", "row:/w/lane", "--owner", "/w/lane")
         self.call(*key, "--from", first, "--since", earlier, "--text-file", self.source("old.txt", "検証端末を選んでください"))
         self.call(*key, "--from", saved, "--since", earlier, "--text-file", str(self.root / "old.txt"))
-        code, _, error = self.run_main(*key, "--from", saved, "--since", later,
-                                       "--text-file", self.source("new.txt", "配備先を選んでください"))
-        self.assertEqual(code, 1)
-        self.assertIn("presented-close --key row:/w/lane", error)
+        code, listed = self.call(*key, "--from", saved, "--since", later,
+                                 "--text-file", self.source("new.txt", "配備先を選んでください"))
+        self.assertEqual((code, listed["replaced"]["text"]), (0, "検証端末を選んでください"))
+        _, again = self.call(*key, "--from", saved, "--since", later, "--text-file", str(self.root / "new.txt"))
+        self.assertEqual(again["replaced"], listed["replaced"])
 
     def test_presented_matches_an_earlier_key_by_the_ask_it_named_when_presented(self) -> None:
         at = "2026-12-16T07:51:20Z"

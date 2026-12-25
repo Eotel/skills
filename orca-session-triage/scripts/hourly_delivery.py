@@ -22,6 +22,8 @@ import timeline
 
 FILENAME = "hourly-delivery.json"
 MARKER = re.compile(r"(?m)^定時引き継ぎ (ask:[^\s]+|tracker:[a-f0-9]{16})$")
+LAYOUT = re.compile(r"(?:[\s*_`:：・、,|]|-(?!\d))+")
+TALLY = re.compile(r"(ask|tracker)の送達記録送達済み(-?\d+)件受理のみ(-?\d+)件未確認(-?\d+)件([（(]今回取得できず[）)])?")
 DELIVERED = "delivered"
 QUEUED = "queued"
 PENDING = "pending"
@@ -206,11 +208,33 @@ def counts(document: dict[str, Any]) -> dict[str, dict[str, int]]:
             for kind in ("ask", "tracker")}
 
 
+@dataclass(frozen=True)
+class Tally:
+    delivered: int
+    queued: int
+    pending: int
+    unread: bool
+
+    def __str__(self) -> str:
+        return (f"送達済み {self.delivered} 件・受理のみ {self.queued} 件・未確認 {self.pending} 件"
+                + ("（今回取得できず）" if self.unread else ""))
+
+
+def tallies(document: dict[str, Any]) -> dict[str, Tally]:
+    return {kind: Tally(summary.get(DELIVERED, 0), summary.get(QUEUED, 0), summary.get(PENDING, 0),
+                        not document["reads_ok"][kind]) for kind, summary in counts(document).items()}
+
+
+def reported_tallies(report: str) -> dict[str, list[Tally]]:
+    """Each kind's tallies the report states, whatever Markdown marks, colons, and spaces it puts between the words."""
+    found: dict[str, list[Tally]] = {}
+    for kind, delivered, queued, pending, unread in TALLY.findall(LAYOUT.sub("", report)):
+        found.setdefault(kind, []).append(Tally(int(delivered), int(queued), int(pending), bool(unread)))
+    return found
+
+
 def summary_lines(document: dict[str, Any]) -> tuple[str, ...]:
-    return tuple(f"{kind} の送達記録　送達済み {summary.get(DELIVERED, 0)} 件・受理のみ {summary.get(QUEUED, 0)} 件"
-                 f"・未確認 {summary.get(PENDING, 0)} 件"
-                 + ("" if document["reads_ok"][kind] else "（今回取得できず）")
-                 for kind, summary in counts(document).items())
+    return tuple(f"{kind} の送達記録　{tally}" for kind, tally in tallies(document).items())
 
 
 def selection(directory: Path, refs: list[str], *, logs: Logs | None = None) -> list[dict[str, Any]]:
@@ -240,9 +264,16 @@ def report_reason(reads: Path, session: Path, report: str, *, logs: Logs | None 
     if not snapshot["items"] and all(snapshot["reads_ok"].values()):
         return None
     verified = refresh(snapshot, logs or Logs.current())
-    lines = summary_lines(verified)
-    if any(line not in report for line in lines):
-        return "最終報告に送達記録の集計を記載してください。\n" + "\n".join(lines)
+    reported = reported_tallies(report)
+    problems = []
+    for kind, tally in tallies(verified).items():
+        if kind not in reported:
+            problems.append(f"最終報告に {kind} の送達記録の集計を記載してください。\n{kind} の送達記録　{tally}")
+        elif wrong := [stated for stated in reported[kind] if stated != tally]:
+            problems.append(f"最終報告の {kind} の集計が今の送達記録と異なります。\n"
+                            f"報告: {kind} の送達記録　{wrong[-1]}\n今: {kind} の送達記録　{tally}")
+    if problems:
+        return "\n".join(problems)
     json_output.emit({"run": directory.name, "counts": counts(verified), "items": [
         {"ref": item["ref"], "state": state(item), "receipt": item.get("receipt")} for item in verified["items"]
     ]}, marker)

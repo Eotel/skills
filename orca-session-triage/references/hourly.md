@@ -453,7 +453,7 @@ it into the final report.
 1. `scripts/hourly_delivery.py --dir <今回の保存先>` で対象と送達状況を確認する。`--json` は送達の根拠となる記録 ID も表示する。集計の対象は指揮への引き継ぎと担当への送信。三浦さんへの提示と承認には既存の手順を使う。
 2. 指揮に引き継ぐ項目は `scripts/handoff.py send --read-dir <今回の保存先> --body-file <引き継ぎ本文> --delivery <REF>` で追加する。複数の項目は `--delivery` を繰り返す。受信箱に記録された引き継ぎ本文と、既存の `send --ask` の回答送達記録を照合する。
 3. 担当へ直接送る tracker 差分は `scripts/hourly_delivery.py --dir <今回の保存先> --message <REF>` で本文を生成し、既存の `send` で担当の作業場に送る。ボードの実行記録で宛先、本文、`turn_started` が一致した項目を送達済みとする。`input_accepted` のみは受理として表示する。
-4. 最終報告に最新の「ask の送達記録」「tracker の送達記録」の集計を記載する。Stop hook はこの集計を送達記録と照合して結果を保存する。未確認の項目も報告できる。
+4. 最終報告に最新の「ask の送達記録」「tracker の送達記録」の集計を記載する。Stop hook はこの集計の件数を送達記録と照合して結果を保存する（太字・コロンなどの書式は問わない）。未確認の項目も報告できる。
 
 Start the final report with the output of `customer_reply_queue.py render` (see 毎時の確認). `この回に回答案か確認待ちを作成` in the same summary names the requests to finish before that, those with a change after the request first.
 The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
@@ -712,9 +712,8 @@ until the lead observes that its recorded symptom is gone. Then:
   Use the item's `stale-asks` `id` as the key, and for an `unasked` row
   (`row:<identity>`) its `since` too, so the next `stale-asks` shows the row
   once. Do not make a new key for a wait that already has one. When the lane
-  has spoken again and its `row:` key is still open with the earlier
-  last-message `since`, `presented` refuses it: close the earlier wait with
-  `presented-close`, then record the new one.
+  has spoken again, record its `row:` key with the new last-message `since`:
+  `presented` closes the earlier wait and keeps it under `replaced`.
 - When nothing needs the user, end with one line and no question.
 - Last, run `~/.claude/skills/orca-session-triage/scripts/hourly_state.py
   comment --result "<what the run did>"`, so the board shows the last run

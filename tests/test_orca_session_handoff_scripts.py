@@ -753,9 +753,42 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("--seen lead-resumed:2026-12-20T13:08:00+09:00", refused.stderr)
         self.assertFalse(self.sent.exists())
 
-        accepted = self.run_tool(*common, "--seen", "lead-resumed:2026-12-20T13:08:00+09:00", env=env)
+        seen = ("--seen", "lead-resumed:2026-12-20T13:08:00+09:00")
+
+        def speak(minute: int, **fields: object) -> None:
+            with lead.open("a") as transcript:
+                transcript.write(json.dumps({
+                    "type": "assistant", "timestamp": f"2026-12-20T04:{minute}:00Z", **fields,
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "次の発言"}]}}) + "\n")
+
+        speak(12)
+        accepted = self.run_tool(*common, *seen, env=env)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertTrue(self.sent.exists())
+        speak(15, isApiErrorMessage=True, error="server_error")
+        stopped_again = self.run_tool(*common, *seen, env=env)
+        self.assertEqual(stopped_again.returncode, 1)
+        self.assertIn("走査の後に指揮が発言しました", stopped_again.stderr)
+
+        (reads / "lead-state.json").write_text(json.dumps({
+            "worktree": "/w/triage-lead", "api_error": None, "pending_questions": [],
+            "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
+            "queued_input": [{"enqueued_at": "2026-12-20T12:01:00+09:00", "text": "指示"}]}, ensure_ascii=False))
+        queued_only = self.run_tool(*common, env=env)
+        self.assertEqual(queued_only.returncode, 0, queued_only.stderr)
+
+    def test_an_unanswered_question_replaced_by_another_is_a_new_reason_to_stop(self) -> None:
+        handoff = importlib.import_module("handoff")
+
+        def token(question: str, call: str = "call") -> str:
+            state = {"api_error": None, "pending_questions": [{"id": call, "questions": [{"question": question}]}]}
+            return handoff.lead_resumed_token("2026-12-20T13:08:00+09:00", state)
+
+        self.assertNotEqual(token("配備しますか？"), token("公開しますか？"))
+        self.assertEqual(token("配備しますか？"), token("配備しますか？"))
+        shared = "前提の説明です。" * 40
+        self.assertNotEqual(token(f"{shared}東京に配備しますか？"), token(f"{shared}大阪に配備しますか？"))
+        self.assertNotEqual(token("配備しますか？"), token("配備しますか？", call="another"))
 
     def test_send_matches_explicit_since_scan_and_detects_screen_only_recovery(self) -> None:
         first = json.dumps({"id": "m1", "ts": "2026-12-20T12:00:00+09:00", "kind": "info", "text": "one"}) + "\n"
@@ -771,10 +804,10 @@ class HandoffTests(unittest.TestCase):
         }))
         (first_read / "lead-state.json").write_text(json.dumps({
             "worktree": "/w/triage-lead",
-            "api_error": None,
+            "api_error": "Login expired",
             "final": {"at": "2026-12-20T12:00:00+09:00", "text": "前の発言"},
             "pending_questions": [],
-            "queued_input": [{"enqueued_at": "2026-12-20T12:01:00+09:00", "text": "指示"}],
+            "queued_input": [],
         }, ensure_ascii=False))
         (second_read / "inbox.json").write_text(json.dumps({
             "pane": "tab:leaf", "inbox": str(self.inbox.resolve()), "next_offset": first_offset,
