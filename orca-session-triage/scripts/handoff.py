@@ -941,25 +941,28 @@ def lead_changes(args: argparse.Namespace, since: datetime | None,
     return format_lead_changes(state, since)
 
 
+def lead_unanswered(state: dict[str, object]) -> list[tuple[str, int, str]]:
+    """Each question the lead still waits on: its call's id, its place in the call, and its text."""
+    return [(str(call.get("id")), number, str(question.get("question") or question.get("header") or "-"))
+            for call in cast(list[dict], state.get("pending_questions") or []) if isinstance(call, dict)
+            for number, question in enumerate(call.get("questions") or [call], 1)
+            if isinstance(question, dict) and not question.get("answered_elsewhere")]
+
+
 def lead_stopped_reasons(state: dict[str, object]) -> list[str]:
     reasons: list[str] = []
     if api_error := state.get("api_error"):
         reasons.append(f"api_error={excerpt(api_error)}")
-    unanswered = [
-        excerpt(question.get("question") or question.get("header") or "-") for call in cast(list[dict], state.get("pending_questions") or [])
-        if isinstance(call, dict)
-        for question in (call.get("questions") or [call])
-        if isinstance(question, dict) and not question.get("answered_elsewhere")
-    ]
-    if unanswered:
+    if unanswered := [excerpt(text) for _, _, text in lead_unanswered(state)]:
         reasons.append(f"未回答の質問={len(unanswered)}件（{'・'.join(unanswered)}）")
     return reasons
 
 
-def lead_resumed_token(at: str, reasons: list[str]) -> str:
+def lead_resumed_token(at: str, state: dict[str, object]) -> str:
     """The lead's last message time, with a digest of what stops it now, if anything."""
-    digest = hashlib.sha256("\n".join(reasons).encode()).hexdigest()[:12]
-    return f"lead-resumed:{at}" + (f"@stopped-{digest}" if reasons else "")
+    stopped = [state.get("api_error"), lead_unanswered(state)]
+    digest = hashlib.sha256(json.dumps(stopped, ensure_ascii=False, default=str).encode()).hexdigest()[:12]
+    return f"lead-resumed:{at}" + (f"@stopped-{digest}" if any(stopped) else "")
 
 
 def lead_resumed_seen(seen: list[str], token: str, now_at: datetime | None, scan_at: datetime | None) -> bool:
@@ -1020,7 +1023,7 @@ def lead_resumed_blocker(args: argparse.Namespace, read_dir: Path | None,
     if not timestamp_advanced and not screen_recovered:
         return [], current, False
     if timestamp_advanced and now_at is not None:
-        token = lead_resumed_token(now_final["at"], lead_stopped_reasons(current))
+        token = lead_resumed_token(now_final["at"], current)
         now_label = f"{now_at.astimezone(scan_sessions.JST):%H:%M}"
     else:
         digest = hashlib.sha256(now_text.encode("utf-8")).hexdigest()[:12]

@@ -17,7 +17,7 @@ open, `answered` and `withdraw` take a settled one off, and `comment --result TE
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -468,6 +468,11 @@ def presented_state(data: dict, key: str, item: dict, decisions: Mapping[str, le
     return "open"
 
 
+def bound_asks(history: Iterable[lead_decisions.HandOff]) -> dict[str, str]:
+    """The ask each presentation key was last handed off with, whichever form of the key the handoff used."""
+    return {presentation_key(item.decision): item.ask_id for item in history if item.ask_id}
+
+
 def presented_answer_times(data: dict, entries: list[dict], answers_log: Path,
                            handoff_asks: Mapping[str, str]) -> dict[str, datetime]:
     if not data.get("presented"):
@@ -477,8 +482,7 @@ def presented_answer_times(data: dict, entries: list[dict], answers_log: Path,
     answers = lead_decisions.ask_answers(answers_log)
     resolved = {}
     for key in data["presented"]:
-        bound = next((handoff_asks[form] for form in key_forms(key) if form in handoff_asks), None)
-        ref = ask_state.handoff_ref(bound, key, asks, data.get("questions", {}).values())
+        ref = ask_state.handoff_ref(handoff_asks.get(presentation_key(key)), key, asks, data.get("questions", {}).values())
         if ref and (proof := lead_decisions.ask_answer_for_handoff(ref, answers, known)):
             stamps = [at for part in proof.get("answers", [proof]) if (at := scan_sessions.parse_time(part.get("ts")))]
             if stamps:
@@ -609,12 +613,14 @@ def unpresented_handoffs(history: list[lead_decisions.HandOff], data: dict,
     pending: dict[str, list[lead_decisions.HandOff]] = {}
     registered = {presentation_key(key) for key in registered}
     for item in history:
-        if presentation_key(item.decision) not in registered:
-            pending.setdefault(item.decision, []).append(item)
+        if (plain := presentation_key(item.decision)) not in registered:
+            pending.setdefault(plain, []).append(item)
     asks = {row["id"]: row for row in entries if row.get("kind") == "ask" and row.get("id")}
     rows = []
-    for key, items in pending.items():
-        decided = decisions.get(key) or []
+    for plain, items in pending.items():
+        key = items[-1].decision
+        decided = sorted((decision for form in key_forms(plain) for decision in decisions.get(form) or []),
+                         key=lambda decision: scan_sessions.parse_time(decision.decided_at) or now)
         bound = next((item.ask_id for item in reversed(items) if item.ask_id), None)
         if lead_decisions.handoff_resolution(key, decided[-1] if decided else None, True, bound, answers, asks, questions):
             continue
@@ -1998,13 +2004,13 @@ class PresentedAsks:
     def read(cls, data: dict) -> PresentedAsks:
         entries = [entry for entry in inbox_entries() if entry.get("kind") == "ask" and entry.get("id")]
         history = lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser())
-        bindings = ask_state.handoff_bindings((item.decision, item.ask_id) for item in history if item.ask_id)
-        answered = presented_answer_times(data, entries, inbox_read.answers_path(),
-                                          {key: binding.ask_id for key, binding in bindings.items()})
+        bindings = ask_state.handoff_bindings((presentation_key(item.decision), item.ask_id)
+                                              for item in history if item.ask_id)
+        answered = presented_answer_times(data, entries, inbox_read.answers_path(), bound_asks(history))
         return cls({entry["id"]: entry for entry in entries}, entries, bindings, answered)
 
     def of(self, key: str, questions: list[dict]) -> str | None:
-        bound = next((self.bindings[form] for form in key_forms(key) if form in self.bindings), None)
+        bound = self.bindings.get(presentation_key(key))
         return ask_label(lead_decisions.answer_key_ref(key, self.asks) or ask_state.handoff_target(
             key, bound.ask_id if bound else None, self.entries, questions))
 
@@ -3521,8 +3527,7 @@ def main(argv: list[str] | None = None) -> int:
                 if lead_decisions.decision_for_handoff(decided[key][-1].view(), True) is None:
                     del decided[key]
             evidence = lead_decisions.ask_answers(answers_log) if history else {}
-            presented_answers = presented_answer_times(data, entries, answers_log, {
-                key: item.ask_id for key, item in latest_handoffs.items() if item.ask_id})
+            presented_answers = presented_answer_times(data, entries, answers_log, bound_asks(history))
             handed = [item for key, item in latest_handoffs.items() if key not in decided]
             since = handoff.last_sent_at(args.handoffs_dir.expanduser())
             rejected = [{**item, "worktree": worktree.name} for worktree in answer_evidence.asking_worktrees(args)

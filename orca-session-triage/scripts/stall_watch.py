@@ -333,10 +333,9 @@ def handles(row: Mapping) -> set[str]:
 def sent_from(report: Report, row: Mapping) -> bool:
     """Whether a report under the row's workspace name can be the row's own, by its repository and its Mac or tab."""
     repo = (row.get("repo") or "").rsplit("/", 1)[-1].casefold()
-    local = socket.gethostname().casefold().removesuffix(".local")
-    return (not report.repo or report.repo.rsplit("/", 1)[-1].casefold() == repo) and (
+    return (not report.repo or not repo or report.repo.rsplit("/", 1)[-1].casefold() == repo) and (
         not report.host or report.handle in handles(row)
-        or not row.get("environment") and report.host.casefold().removesuffix(".local") == local)
+        or report.host.casefold().removesuffix(".local") in scan.row_hosts(row))
 
 
 def activity(row: Mapping, records: Records, live: bool) -> Activity:
@@ -886,25 +885,28 @@ def missing_work_report(row: Mapping, verdict: Mapping | None, records: Records,
     )]
 
 
+def queued_now(row: Mapping) -> list:
+    """The instructions queued to the lane's Claude, from its transcript on this Mac, else as the scan saved them."""
+    transcript = Path((row.get("claude") or {}).get("transcript") or "")
+    return scan.queued_input(transcript) if transcript.is_file() else row.get("queued_input") or []
+
+
 def only_news_since_done(row: Mapping, reports: Sequence[Report], records: Records) -> bool:
     """The lane itself reported done and then sent only info, with nothing sent, typed or queued to it since the done."""
-    index = max((index for index, report in enumerate(reports) if report.kind == "done" and sent_from(report, row)),
-                default=None)
-    if row.get("queued_input"):
-        return False
+    index = max((index for index, report in enumerate(reports) if report.kind == "done"), default=None)
     if index is None or any(report.kind != "info" for report in reports[index + 1:]):
         return False
     done = reports[index]
     sent = (at for handle in {done.handle, *handles(row)} for at in records.sends_by_handle.get(handle, ()))
     typed = (parse(session.get("last_user_at")) for session in (row.get("claude") or {}, *(row.get("codex") or [])))
-    return not any(at and at > done.at for at in (*sent, *typed))
+    return not any(at and at > done.at for at in (*sent, *typed)) and not queued_now(row)
 
 
 def idle_signals(row: Mapping, verdict: Mapping | None, act: Activity, records: Records,
                  now: datetime) -> list[Signal]:
     if agy_limited(row.get("stop") or {}) or waits_on_a_time_ahead(verdict, act, now):
         return []
-    reports = lane_reports(row, records)
+    reports = [report for report in lane_reports(row, records) if sent_from(report, row)]
     if not reports or act.at is None or now - act.at < IDLE_AFTER:
         return []
     last = reports[-1]
@@ -1239,8 +1241,9 @@ def refreshed(rows: list[dict], now: datetime, summaries: SummaryCache | None = 
     local = [row for row in rows if not row.get("environment") and row.get("path")]
     paths = [row["path"] for row in local]
     projects = HOME / ".claude/projects"
-    live = scan.running_claude_transcripts(paths, scan.claude_session_dirs(), projects, scan.process_table(),
-                                           scan.process_cwds)
+    live = scan.running_claude_transcripts(
+        paths, scan.claude_session_dirs(), projects, scan.process_table(), scan.process_cwds,
+        tabs={term["handle"]: row["path"] for row in local for term in row.get("terminals") or [] if term.get("handle")})
     codex = scan.read_codex(scan.expand_roots(scan.DEFAULT_CODEX_SESSIONS),
                             (now - CODEX_SINCE).timestamp(), worktree_paths=set(paths), summaries=summaries)
     jobs = scan.worktree_processes(paths, CPU_FILE, now.timestamp())
@@ -1363,13 +1366,18 @@ def backlog_signals(rows: Sequence[Mapping], verdicts: Mapping[str, dict], recor
 
 
 def hook_failures(rows: Iterable[Mapping], now: datetime) -> dict[HookFailure, HookRuns]:
-    """The PreToolUse hooks that could not run within HOOK_WINDOW, in every live Claude session of each lane."""
+    """The PreToolUse hooks that could not run within HOOK_WINDOW, in every live Claude session of each lane.
+
+    A session copied under two profiles is counted once, from the transcript written last."""
     found: dict[HookFailure, HookRuns] = {}
     since = now - HOOK_WINDOW
     lanes = {str(transcript): work_name(row) for row in rows if not row.get("environment")
              for transcript in ((row.get("claude") or {}).get("transcript"), *(row.get("live_transcripts") or []))
-             if transcript}
-    for transcript, lane in lanes.items():
+             if transcript and Path(transcript).is_file()}
+    sessions = {Path(transcript).stem: transcript
+                for transcript in sorted(lanes, key=lambda path: Path(path).stat().st_mtime)}
+    for transcript in sessions.values():
+        lane = lanes[transcript]
         try:
             for line in lines_backwards(Path(transcript)):
                 try:

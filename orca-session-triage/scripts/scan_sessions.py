@@ -3505,8 +3505,7 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     open_asks = inbox_read.open_asks(entries, answered | frozenset(inbox_read.withdrawal_times(entries)))
     presented_answers = {}
     if state.get("presented") and answers_file:
-        handoff_asks = {item.decision: item.ask_id for item in
-                        lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()) if item.ask_id}
+        handoff_asks = hourly_state.bound_asks(lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()))
         presented_answers = hourly_state.presented_answer_times(state, entries, answers_file, handoff_asks)
     presented = {key: item.get("owner") for key, item in state.get("presented", {}).items()
                  if hourly_state.presented_state(state, key, item, decisions, presented_answers.get(key)) != "settled"}

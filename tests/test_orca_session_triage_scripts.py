@@ -10288,6 +10288,17 @@ class HourlyStateTests(unittest.TestCase):
         for presented, missing in (({key: item}, 0), ({}, 1)):
             self.assertEqual(len(hourly_state.unpresented_handoffs(
                 handed, {"presented": presented, "questions": {}}, {}, {}, [], now)), missing)
+        both = [hourly_state.lead_decisions.HandOff(key, at, None), *handed]
+        [once] = hourly_state.unpresented_handoffs(both, {"presented": {}, "questions": {}}, {}, {}, [], now)
+        self.assertEqual(once["handoff_count"], 2)
+
+    def test_the_latest_handoff_under_either_key_form_names_the_question_that_settles_a_presentation(self) -> None:
+        key, ask_id = "a1234567-1234-4567-8888-123456789abc", "b1234567-1234-4567-8888-123456789abc"
+        handoff = hourly_state.lead_decisions.HandOff
+        history = [handoff(key, "2026-12-16T07:00:00+00:00", f"{ask_id}:1"),
+                   handoff(f"ask:{key}", "2026-12-16T08:00:00+00:00", f"{ask_id}:2")]
+        self.assertEqual(hourly_state.bound_asks(history), {key: f"{ask_id}:2"})
+        self.assertEqual(hourly_state.bound_asks(history[::-1]), {key: f"{ask_id}:1"})
 
     def test_presented_keeps_the_first_since_of_a_row_without_a_last_message_time_listed_in_a_later_run(self) -> None:
         saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting"}]))

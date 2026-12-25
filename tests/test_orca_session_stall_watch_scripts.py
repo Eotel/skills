@@ -147,7 +147,7 @@ class AntigravityActivityTests(unittest.TestCase):
                     lane, None, records, NOW, FakeProbe(), live=False)] for lane in stall.refreshed(lanes, NOW)}
 
             with patch.object(stall, "HOME", home), patch.multiple(
-                stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+                stall.scan, running_claude_transcripts=lambda *args, **options: {}, claude_session_dirs=lambda: [],
                 process_table=lambda: {}, expand_roots=lambda roots: [], worktree_processes=lambda *args: {},
                 read_screens=lambda orca, tabs: {key: screens[key] for tab in tabs
                                                  if (key := (tab["_environment"], tab["handle"])) in screens},
@@ -461,9 +461,23 @@ class MorningLanesTests(unittest.TestCase):
         self.assertEqual(signals(lane, only_news), ["idle_after_report"])
         self.assertEqual(signals({**lane, "removed": True}, only_news), [])
         self.assertEqual(signals({**lane, "queued_input": [{"text": "続けてください"}]}, records), ["idle_after_report"])
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            transcript.write_text(json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": news,
+                                              "content": "続けてください"}))
+            self.assertEqual(signals({**lane, "queued_input": [], "claude": claude(news, transcript=str(transcript))},
+                                     records), ["idle_after_report"])
         other = replace(records, reports_by_worktree={"lane": (
             replace(records.reports_by_worktree["lane"][0], repo="other"), records.reports_by_worktree["lane"][1])})
         self.assertEqual(signals({**lane, "repo": "app"}, other), ["idle_after_report"])
+        namesake = replace(records, reports_by_worktree={"lane": (
+            records.reports_by_worktree["lane"][1],
+            replace(records.reports_by_worktree["lane"][0], at=at("2026-11-16T07:05:00+09:00"), repo="other"))})
+        self.assertEqual(signals(lane, namesake), ["idle_after_report"])
+        away = replace(records, reports_by_worktree={"lane": (
+            replace(records.reports_by_worktree["lane"][0], host="other-mac", handle="closed"),
+            replace(records.reports_by_worktree["lane"][1], host="other-mac"))})
+        self.assertEqual(signals({**lane, "environment": "other-mac"}, away), [])
 
     def test_the_same_lane_name_on_another_mac_is_a_different_work(self) -> None:
         lanes, records = morning()
@@ -616,7 +630,7 @@ class RecoveryTests(unittest.TestCase):
                 os.utime(rollout, (NOW.timestamp(), NOW.timestamp()))
 
             with patch.object(stall, "HOME", root), patch.multiple(
-                stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+                stall.scan, running_claude_transcripts=lambda *args, **options: {}, claude_session_dirs=lambda: [],
                 process_table=lambda: {}, expand_roots=lambda roots: [str(root)], worktree_processes=lambda *args: {},
             ):
                 [fresh] = stall.refreshed([row("active")], NOW)
@@ -654,7 +668,7 @@ class RecoveryTests(unittest.TestCase):
                 return [lane["claude"]["final_text"] for lane in fresh]
 
             with patch.object(stall, "HOME", root), patch.multiple(
-                stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+                stall.scan, running_claude_transcripts=lambda *args, **options: {}, claude_session_dirs=lambda: [],
                 claude_project_roots=lambda: [], process_table=lambda: {}, expand_roots=lambda roots: [str(root)],
                 worktree_processes=lambda *args: {}, iter_jsonl=counted,
             ):
@@ -665,13 +679,23 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(run(), ["first", "second"])
                 self.assertEqual(parsed, [str(transcripts["talking"])])
 
+    def test_a_refresh_finds_claude_by_its_tab(self) -> None:
+        found = Mock(return_value={})
+        lane = row("lane", terminals=[{"handle": "term"}])
+        with patch.multiple(
+            stall.scan, running_claude_transcripts=found, claude_session_dirs=lambda: [], read_claude=lambda *args: None,
+            process_table=lambda: {}, expand_roots=lambda roots: [], worktree_processes=lambda *args: {},
+        ):
+            stall.refreshed([lane], NOW)
+        self.assertEqual(found.call_args.kwargs["tabs"], {"term": lane["path"]})
+
     def test_antigravity_limit_is_cleared_if_work_resumes_before_notification(self) -> None:
         lane = row("agy", environment="remote", stop={"kind": "usage_limit", "agent": "antigravity", "tab": "term_a"},
                    pane_errors=[("Quota limit reached", "antigravity", "term_a", None)])
         screens = {("remote", "term_a"): {"source": "screen", "tail": [
             "Quota limit reached", "Thinking… (3s · esc to cancel)"]}}
         with patch.multiple(
-            stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+            stall.scan, running_claude_transcripts=lambda *args, **options: {}, claude_session_dirs=lambda: [],
             process_table=lambda: {}, expand_roots=lambda roots: [],
             worktree_processes=lambda *args: {}, read_screens=lambda *args: screens,
         ):
@@ -683,7 +707,7 @@ class RecoveryTests(unittest.TestCase):
                                        "2026-11-16T10:00:00+09:00")])
         rollouts = {}
         with patch.multiple(
-            stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+            stall.scan, running_claude_transcripts=lambda *args, **options: {}, claude_session_dirs=lambda: [],
             process_table=lambda: {}, expand_roots=lambda roots: [], read_codex=lambda *args, **kw: rollouts,
             worktree_processes=lambda *args: {}, read_screens=lambda *args: {},
         ):
@@ -699,7 +723,7 @@ class RecoveryTests(unittest.TestCase):
             "■ Conversation interrupted", "› Continue work", "› ",
         ]}}
         with patch.multiple(
-            stall.scan, running_claude_transcripts=lambda *args: {}, claude_session_dirs=lambda: [],
+            stall.scan, running_claude_transcripts=lambda *args, **options: {}, claude_session_dirs=lambda: [],
             process_table=lambda: {}, expand_roots=lambda roots: [],
             worktree_processes=lambda *args: {}, read_screens=lambda *args: screens,
         ):
@@ -741,7 +765,7 @@ class RecoveryTests(unittest.TestCase):
         for at, stopped in ((earlier - timedelta(seconds=1), None), (NOW, "wake")):
             rollout = {"api_error": "stream disconnected before completion", "api_error_at": at.isoformat()}
             with self.subTest(at=at), patch.multiple(
-                stall.scan, running_claude_transcripts=lambda *args: {}, read_claude=lambda *args: None,
+                stall.scan, running_claude_transcripts=lambda *args, **options: {}, read_claude=lambda *args: None,
                 claude_session_dirs=lambda: [], process_table=lambda: {}, expand_roots=lambda roots: [],
                 read_codex=lambda *args, **kwargs: {"/w/lane": [rollout]}, worktree_processes=lambda *args: {},
             ):
@@ -952,11 +976,13 @@ class RunTests(unittest.TestCase):
     def test_hook_failures_count_every_live_session_of_a_workspace_once(self) -> None:
         failure = json.dumps({"type": "attachment", "timestamp": NOW.isoformat(), "attachment": {
             "type": "hook_non_blocking_error", "hookEvent": "PreToolUse", "command": "check-post", "stderr": "TypeError"}})
-        older, newest = self.dir / "older.jsonl", self.dir / "newest.jsonl"
-        older.write_text(f"{failure}\n" * 3)
+        older, newest, copy = self.dir / "older.jsonl", self.dir / "newest.jsonl", self.dir / "profile/older.jsonl"
+        copy.parent.mkdir()
+        for transcript in (older, copy):
+            transcript.write_text(f"{failure}\n" * 3)
         newest.write_text("")
         lane = row("lane", claude={**claude(NOW.isoformat()), "transcript": str(newest)},
-                   live_transcripts=[str(older), str(newest)])
+                   live_transcripts=[str(older), str(copy), str(newest)])
         found = stall.hook_failures([lane, {**lane, "path": "/w/app/same"}], NOW)
         self.assertEqual([failed.lanes.total() for failed in found.values()], [3])
 
