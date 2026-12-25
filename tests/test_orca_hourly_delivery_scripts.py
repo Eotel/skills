@@ -74,10 +74,17 @@ class HourlyDeliveryTests(unittest.TestCase):
             snapshot = hourly_delivery.prepare(run, previous=None, sender="triage-hourly", logs=logs)
             (root / "current").symlink_to(run, target_is_directory=True)
             summary = hourly_delivery.summary_lines(snapshot)
-            blocked = hourly_delivery.report_reason(root, root / "session", "ask は送達済み 1 件", logs=logs)
-            assert blocked is not None
-            self.assertIn(summary[0], blocked)
-            self.assertIsNone(hourly_delivery.report_reason(root, root / "session", "\n".join(summary), logs=logs))
+            tracker = "- **tracker の送達記録**: 送達済み 0 件・受理のみ 0 件・未確認 0 件（今回取得できず）"
+            missing = hourly_delivery.report_reason(root, root / "session", "ask は送達済み 1 件", logs=logs)
+            wrong = hourly_delivery.report_reason(
+                root, root / "session", f"- **ask の送達記録**: 送達済み 1 件・受理のみ 0 件・未確認 0 件\n{tracker}", logs=logs)
+            assert missing is not None and wrong is not None
+            self.assertIn(summary[0], missing)
+            self.assertIn("送達済み 1 件・受理のみ 0 件・未確認 0 件", wrong)
+            self.assertIn(summary[0], wrong)
+            self.assertNotIn(summary[1], wrong)
+            self.assertIsNone(hourly_delivery.report_reason(
+                root, root / "session", f"- **ask の送達記録**: 送達済み 0 件・受理のみ 0 件・未確認 1 件\n{tracker}", logs=logs))
             receipt = json.loads((root / "session/hourly-delivery-passed.json").read_text(encoding="utf-8"))
             self.assertEqual(receipt["items"], [{"ref": "ask:ask-one", "state": "pending", "receipt": None}])
 
