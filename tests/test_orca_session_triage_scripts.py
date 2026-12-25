@@ -7438,7 +7438,7 @@ class RmCheckTests(unittest.TestCase):
             "approved", f"remove:{root}", "削除してよい", "2026-01-01T00:00:00Z",
             removal=lead_decisions.RemovalTerms(approve=True, restore_nested=(name,))))
         collect = scan.collect_worktrees_and_terminals
-        snapshot = rmcheck.snapshot_checkout
+        snapshot = scan.rm_check.snapshot_checkout
 
         def move_during_inventory(*args: str | None) -> tuple[list[dict], list[dict]]:
             moved.rename(copy)
@@ -7446,7 +7446,7 @@ class RmCheckTests(unittest.TestCase):
 
         output = io.StringIO()
         with (patch.object(scan, "collect_worktrees_and_terminals", side_effect=move_during_inventory),
-              patch.object(rmcheck, "snapshot_checkout", side_effect=lambda path, cutoff=None: snapshot(path)),
+              patch.object(scan.rm_check, "snapshot_checkout", side_effect=lambda path, cutoff=None: snapshot(path)),
               patch.object(scan, "read_mail", return_value={}), patch.object(scan, "jev_key", return_value=None),
               redirect_stdout(output), redirect_stderr(io.StringIO())):
             self.assertEqual(scan.main(["--ps-json", str(ps), "--terminals-json", str(terms), "--decisions-file", str(decisions),
@@ -7571,7 +7571,7 @@ class RmCheckTests(unittest.TestCase):
             "approved", f"remove:{root}", "削除してよい", "2026-01-01T00:00:00Z",
             removal=lead_decisions.RemovalTerms(approve=True, restore_nested=(name,))))
         collect = scan.collect_worktrees_and_terminals
-        snapshot = rmcheck.snapshot_checkout
+        snapshot = scan.rm_check.snapshot_checkout
 
         def reset_during_scan(*args: str | None) -> tuple[list[dict], list[dict]]:
             git(copy, "reset", "--soft", "HEAD^")
@@ -7579,7 +7579,7 @@ class RmCheckTests(unittest.TestCase):
 
         output = io.StringIO()
         with (patch.object(scan, "collect_worktrees_and_terminals", side_effect=reset_during_scan),
-              patch.object(rmcheck, "snapshot_checkout", side_effect=lambda path, cutoff=None: snapshot(path)),
+              patch.object(scan.rm_check, "snapshot_checkout", side_effect=lambda path, cutoff=None: snapshot(path)),
               patch.object(scan, "read_mail", return_value={}), patch.object(scan, "jev_key", return_value=None),
               redirect_stdout(output), redirect_stderr(io.StringIO())):
             self.assertEqual(scan.main(["--ps-json", str(ps), "--terminals-json", str(terms), "--decisions-file", str(decisions),
