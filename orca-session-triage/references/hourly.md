@@ -824,6 +824,7 @@ once and allow notifications; a request from a terminal tab is refused.
    元の質問 ID、決定キー、依頼 ID を再利用する。
 4. 定時の報告には、三浦さんの回答が必要な項目だけを `render` の冒頭の節に記載する。
    `waiting-list.md` のほかの項目は件数と一覧のパスを記載し、担当か指揮に引き継ぐ。
+   報告の最後に、`"$ORCA_BRIEFS_BIN/cloud-lane" share` の 1 行（その日に始めた担当のクラウドと手元の件数）を記載する。
    「予約の復旧確認」では予定していた処理の実行履歴を確認し、未実行なら復旧の要否を報告する。
    保存済みの結果から再生成するには
    `scripts/hourly_state.py waiting-list --from stale-asks.json --out waiting-list.md` を使う。
