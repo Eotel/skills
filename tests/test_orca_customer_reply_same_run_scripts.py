@@ -265,6 +265,36 @@ class SameRunReplyTests(unittest.TestCase):
         [item] = later["queue"]
         self.assertEqual([row["ref"] for row in customer_reply_queue.landings_of(item)], ["lane-10"])
 
+    def test_a_wait_recorded_with_a_dismissed_report_is_kept_and_the_report_takes_no_slot(self) -> None:
+        said = [{"id": f"{index}bdb0f06-0000", "kind": "done", "worktree": f"lane-{index}",
+                 "ts": f"2026-01-01T1{index}:00:00+00:00", "text": "DEMO-1 を devel へ反映しました。"} for index in range(6)]
+
+        def run(name: str, reports: list[dict], previous: dict | None = None) -> Path:
+            (self.root / "inbox.jsonl").write_text("".join(json.dumps(report) + "\n" for report in reports))
+            customer_reply_draft.lane_reports.cache_clear()
+            directory = self.root / name
+            document = queue(directory, previous)
+            customer_reply_draft.prepare(document, directory, lambda item, deadline: {
+                **snapshot(item["key"]), "implementation": customer_reply_draft.read_implementation(
+                    item, "", datetime.fromisoformat(REQUEST_AT), deadline)}, Mock(), Mock())
+            directory.mkdir(exist_ok=True)
+            path = directory / "customer-reply-candidates.json"
+            path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+            return path
+
+        path = run("first", said[5:])
+        code, shown = run_cli(path, "record", "--key", "DEMO-1", "--waiting-reason", WAITING["reason"],
+                              "--next-owner", WAITING["next_owner"], "--interim-report", WAITING["interim_report"],
+                              "--dismiss-landing", "5bdb0f06", "別の画面の報告")
+        self.assertEqual(code, 0, shown)
+        for name in ("second", "third"):
+            path = run(name, said[5:], json.loads(path.read_text()))
+            self.assertEqual(json.loads(path.read_text())["queue"][0]["artifact"]["reason"], WAITING["reason"])
+
+        [item] = json.loads(run("fourth", said, json.loads(path.read_text())).read_text())["queue"]
+        self.assertEqual([row["ref"] for row in customer_reply_queue.landings_of(item)],
+                         [f"lane-{index}" for index in range(5)])
+
     def test_an_approved_interim_reply_does_not_cover_a_later_landing(self) -> None:
         path = prepared(self.root / "first")
         draft = {
@@ -509,7 +539,12 @@ class ImplementationEvidenceTests(unittest.TestCase):
                 (
                     "lane-9",
                     "2026-01-01T15:54:00+00:00",
-                    "DEMO-1 は devel に反映済みで、残課題なし。",
+                    "DEMO-1 は devel に反映済みで、未対応の課題はありません。",
+                ),
+                (
+                    "lane-10",
+                    "2026-01-01T15:56:00+00:00",
+                    "## DEMO-1\n調査中です。\n## DEMO-2\ndevel へ反映しました。",
                 ),
                 (
                     "triage-hourly",

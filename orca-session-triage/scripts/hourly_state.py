@@ -70,6 +70,8 @@ PRESENTED = "提示済み・未回答"
 SETTLED_CANDIDATES = "解消の候補"
 NAMED_ID = re.compile(r"(?<![0-9A-Za-z-])[0-9a-f]{8}(?![0-9A-Za-z])")
 CHOICE = re.compile(r"【要(?:判断|承認|確認)】|どちら(?!も)|どれに|選択肢|選んで|(?:ます|です|でしょう)か[。？?]")
+# In a done report, any wording that leaves a decision to its reader, with or without a question mark.
+DONE_ASKS = re.compile(CHOICE.pattern + r"|よいか|(?:判断|確認|承認|回答)を?お願い|ご(?:判断|承認|回答)|か\s*$", re.M)
 EXCERPT = 160
 # A question's 「関わる issue」 on GitHub: owner/name#12, or the issue's or PR's URL. A Backlog key is not read.
 GITHUB_REF = re.compile(r"(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:#|/(?:issues|pull)/)(\d+)")
@@ -690,21 +692,23 @@ def row_wait_candidates(key: str, record: dict, row: dict | None, entries: list[
                           "text": "許可の画面が表示されておらず、提示の後に担当が作業を進めている"})
     instructed = scan_sessions.last_instruction_at(row)
     dones = [(at, entry) for at, entry in later
-             if entry.get("kind") == "done" and not CHOICE.search(str(entry.get("text") or ""))]
+             if entry.get("kind") == "done" and not DONE_ASKS.search(str(entry.get("text") or ""))]
     if dones and instructed:
         at, done = max(dones, key=itemgetter(0))
         if instructed <= at:
             found.append({"source": f"done {str(done.get('id'))[:8]}", "at": scan_sessions.jst_timestamp(done["ts"]),
-                          "text": f"提示の後に完了を報告し、その後の指示が無い: {headline(str(done.get('text') or ''))}"})
+                          "text": f"提示の後に完了を報告し、その後の指示が無い: {excerpt(done.get('text'))}"})
     return found
 
 
 def message_asks(row: dict) -> bool:
-    """Whether the lane's latest message may ask something: Jev's reading of it, or without one, its wording."""
+    """Whether the lane's latest message may ask something: Jev's reading of it, or its wording when Jev read none or
+    a card holds a newer one."""
+    final = scan_sessions.final_message(row)
     asks = (row.get("jev") or {}).get("asks")
-    if asks is not None:
+    if asks is not None and final["source"] != "card":
         return asks >= scan_sessions.SETTLED_BELOW
-    return bool(CHOICE.search(scan_sessions.final_message(row)["text"] or ""))
+    return bool(CHOICE.search(final["text"] or ""))
 
 
 def fold_settled_rows(items: list[dict], rows: list[dict]) -> list[dict]:
@@ -1416,7 +1420,7 @@ def waiting_list(rows: list[dict], destination: Path) -> str:
             tail = "".join(f" / {part}" for part in details if part and part != "-")
             lines.append(f"{index + 1}. {stamp}　{label_text}{tail}")
             if label == SETTLED_CANDIDATES:
-                lines.extend(f"   - 根拠: {proof.get('at') or '時刻不明'} {proof['source']} {proof['text']}"
+                lines.extend(f"   - 根拠: {scan_sessions.jst_timestamp(proof.get('at')) or '時刻不明'} {proof['source']} {excerpt(proof['text'])}"
                              for proof in row["resolution_candidates"])
                 if row.get("latest"):
                     lines.append(f"   - 担当の最新の発言: {excerpt(row['latest']['question'])}")
