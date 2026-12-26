@@ -253,6 +253,7 @@ class SameRunReplyTests(unittest.TestCase):
         code, shown = run_cli(path, "record", *waiting)
         self.assertEqual(code, 1)
         self.assertIn("--dismiss-landing", shown)
+        self.assertIn("報告 6bdb0f06", shown)
         self.assertEqual(run_cli(path, "record", *waiting, "--dismiss-landing", "ffffffff", "定時の報告")[0], 1)
         self.assertEqual(run_cli(path, "record", *waiting, "--dismiss-landing", "6bdb0f06", " ")[0], 1)
         code, shown = run_cli(path, "record", *waiting, "--dismiss-landing", "6bdb0f06", "定時の仕分けの報告")
@@ -501,6 +502,16 @@ class ImplementationEvidenceTests(unittest.TestCase):
                     "2 件の結果です。\n\n## DEMO-1\n原因を直しました。\n\ndevel へ反映しました。",
                 ),
                 (
+                    "lane-8",
+                    "2026-01-01T15:52:00+00:00",
+                    "3 件の結果です。\n\n## DEMO-1\n### 原因\n設定です。\n### 結果\ndevel へ反映しました。",
+                ),
+                (
+                    "lane-9",
+                    "2026-01-01T15:54:00+00:00",
+                    "DEMO-1 は devel に反映済みで、残課題なし。",
+                ),
+                (
                     "triage-hourly",
                     "2026-01-01T16:00:00+00:00",
                     "example/server#7 を devel に反映しました。",
@@ -527,7 +538,8 @@ class ImplementationEvidenceTests(unittest.TestCase):
             )
         self.assertEqual(
             [(row["source"], row["ref"]) for row in found["landings"]],
-            [("pull_request", "example/server#8"), ("report", "lane-1"), ("report", "lane-7")],
+            [("pull_request", "example/server#8"), ("report", "lane-1"), ("report", "lane-7"),
+             ("report", "lane-8"), ("report", "lane-9")],
         )
         self.assertEqual(
             found["items"],

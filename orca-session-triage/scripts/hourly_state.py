@@ -69,7 +69,7 @@ READ_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeEr
 PRESENTED = "提示済み・未回答"
 SETTLED_CANDIDATES = "解消の候補"
 NAMED_ID = re.compile(r"(?<![0-9A-Za-z-])[0-9a-f]{8}(?![0-9A-Za-z])")
-CHOICE = re.compile(r"【要(?:判断|承認|確認)】|どちら|どれに|選択肢|選んで|(?:ます|です|でしょう)か[。？?]")
+CHOICE = re.compile(r"【要(?:判断|承認|確認)】|どちら(?!も)|どれに|選択肢|選んで|(?:ます|です|でしょう)か[。？?]")
 EXCERPT = 160
 # A question's 「関わる issue」 on GitHub: owner/name#12, or the issue's or PR's URL. A Backlog key is not read.
 GITHUB_REF = re.compile(r"(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:#|/(?:issues|pull)/)(\d+)")
@@ -657,9 +657,10 @@ def live_prompt(row: dict) -> bool:
 
 def row_wait_candidates(key: str, record: dict, row: dict | None, entries: list[dict], asks: Mapping[str, dict],
                         answers: Mapping[str, dict]) -> list[dict]:
-    """What may have settled a lane's own presented wait (`row:<identity>`): answers to every ask its text names, a
-    permission prompt the lane has moved past, or a done sent after the listing with no instruction since. A lane
-    with an unanswered ask or a prompt on its screen has none. The last two need the scan's ROW."""
+    """What may have settled a lane's own presented wait (`row:<identity>`): answers given since the wait began to
+    every ask its text names, a permission prompt the lane has moved past, or a done that asks nothing, sent after the
+    listing with no instruction since. A lane with an unanswered ask or a prompt on its screen has none. The last two
+    need the scan's ROW."""
     name = Path(key.removeprefix("row:").rsplit("::", 1)[-1]).name
     lane = [entry for entry in entries if entry.get("worktree") == name
             and (row is None or (entry.get("repo") or "") in scan_sessions.row_repos(row))]
@@ -669,14 +670,17 @@ def row_wait_candidates(key: str, record: dict, row: dict | None, entries: list[
     answered = [whole_answer(ask, (), answers) for ask in named]
     if not all(answered):
         return []
-    found = [answer_candidate(answer) for records in answered for answer in records]
+    began = scan_sessions.parse_time(record.get("since"))
+    found = [answer_candidate(answer) for records in answered for answer in records
+             if began and (at := scan_sessions.parse_time(answer.get("ts"))) and at >= began]
     listed = scan_sessions.parse_time(record["presented_at"])
     if row is None or listed is None:
         return found
     later = [(at, entry) for entry in lane if (at := scan_sessions.parse_time(entry.get("ts"))) and at > listed]
     final = scan_sessions.final_message(row)
     said_at = scan_sessions.parse_time(final["at"])
-    if record["text"].startswith(scan_sessions.PERMISSION_QUESTION):
+    if record["text"].startswith((scan_sessions.PERMISSION_QUESTION, scan_sessions.CODEX_PERMISSION,
+                                  scan_sessions.CODEX_APPROVAL)):
         spoke = [(at, f"{entry['kind']} {str(entry.get('id'))[:8]}") for at, entry in later]
         if said_at and said_at > listed:
             spoke.append((said_at, "担当の発言"))
@@ -685,7 +689,8 @@ def row_wait_candidates(key: str, record: dict, row: dict | None, entries: list[
             found.append({"source": source, "at": scan_sessions.jst_timestamp(at.isoformat()),
                           "text": "許可の画面が表示されておらず、提示の後に担当が作業を進めている"})
     instructed = scan_sessions.last_instruction_at(row)
-    dones = [(at, entry) for at, entry in later if entry.get("kind") == "done"]
+    dones = [(at, entry) for at, entry in later
+             if entry.get("kind") == "done" and not CHOICE.search(str(entry.get("text") or ""))]
     if dones and instructed:
         at, done = max(dones, key=itemgetter(0))
         if instructed <= at:
@@ -694,13 +699,21 @@ def row_wait_candidates(key: str, record: dict, row: dict | None, entries: list[
     return found
 
 
+def message_asks(row: dict) -> bool:
+    """Whether the lane's latest message may ask something: Jev's reading of it, or without one, its wording."""
+    asks = (row.get("jev") or {}).get("asks")
+    if asks is not None:
+        return asks >= scan_sessions.SETTLED_BELOW
+    return bool(CHOICE.search(scan_sessions.final_message(row)["text"] or ""))
+
+
 def fold_settled_rows(items: list[dict], rows: list[dict]) -> list[dict]:
     """A lane's `unasked` item joins its presented wait once that wait has resolution candidates, as `latest`, unless
-    the lane asks on its screen now or its verdict says it waits."""
+    the lane asks on its screen or in its latest message, or its verdict says it waits."""
     settled = {item["id"]: item for item in items if item.get("state") == PRESENTED
                and item["id"].startswith("row:") and item.get("resolution_candidates")}
     asking = {f"row:{scan_sessions.row_identity(row)}" for row in rows
-              if live_prompt(row) or (row.get("verdict") or {}).get("class") == "waiting"}
+              if live_prompt(row) or message_asks(row) or (row.get("verdict") or {}).get("class") == "waiting"}
     kept = []
     for item in items:
         wait = settled.get(item["id"]) if item.get("state") == "unasked" and item["id"] not in asking else None
@@ -1402,6 +1415,12 @@ def waiting_list(rows: list[dict], destination: Path) -> str:
             details = [row.get("name"), row.get("link"), excerpt(row.get("next_step"))]
             tail = "".join(f" / {part}" for part in details if part and part != "-")
             lines.append(f"{index + 1}. {stamp}　{label_text}{tail}")
+            if label == SETTLED_CANDIDATES:
+                lines.extend(f"   - 根拠: {proof.get('at') or '時刻不明'} {proof['source']} {proof['text']}"
+                             for proof in row["resolution_candidates"])
+                if row.get("latest"):
+                    lines.append(f"   - 担当の最新の発言: {excerpt(row['latest']['question'])}")
+                lines.append(f"   - 閉じるコマンド: `{row['close_command']}`")
     counts = "、".join(f"{label} {len(items)} 件" for label, items in groups.items())
     lines.insert(1, f"\n{counts}")
     destination.parent.mkdir(parents=True, exist_ok=True)

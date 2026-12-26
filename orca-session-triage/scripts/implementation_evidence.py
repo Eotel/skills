@@ -25,8 +25,8 @@ DEVEL_LANDED = re.compile(
     r"(?:(?:(?:いた|致)?しました|されました)(?!ら)|した(?!後|あと|ら|い|場合)|済|(?:が|を|は)?完了(?!後|予定|待ち|次第|した[後ら]|しましたら|して(?:い|おり)?(?:ない|ません)))"
 )
 BACKLOG_KEY = re.compile(r"(?<![A-Z0-9_])[A-Z][A-Z0-9_]*-\d+(?![\d-])")
-NOTHING_LANDED = re.compile(r"反映済みで[^\n。]*(?:課題|依頼)[はがも]?(?:無|な[いくし]|ありません)")
-HEADING = re.compile(r"#{1,6}\s")
+NOTHING_LANDED = re.compile(r"反映済みで、?未(?:返信|回答|対応)の[^\n。]*(?:課題|依頼)[はがも]?(?:無|な[いくし]|ありません)")
+HEADING = re.compile(r"(#{1,6})\s")
 NOT_LANDED = re.compile(r"未反映|反映待ち|(?:反映|完了)して(?:い|おり)?(?:ない|ません)")
 TRIAGE_WORKTREES = frozenset(("triage-hourly", "triage-lead"))
 WRITE_PERMISSIONS = frozenset(("ADMIN", "MAINTAIN", "WRITE"))
@@ -66,14 +66,17 @@ def states_landing(text: str) -> bool:
 
 
 def passages(text: str) -> list[str]:
-    """The parts of a report that each keep one subject: every headed section, and each paragraph outside one."""
+    """The parts of a report that each keep one subject: every headed section under the headings it belongs to, and
+    each paragraph outside one."""
     found: list[list[str]] = [[]]
-    headed = False
+    above: list[tuple[int, str]] = []
     for line in text.splitlines():
-        if HEADING.match(line):
-            headed = True
-            found.append([])
-        elif not headed and not line.strip():
+        if heading := HEADING.match(line):
+            level = len(heading[1])
+            above = [(depth, title) for depth, title in above if depth < level]
+            found.append([title for _, title in above])
+            above.append((level, line))
+        elif not above and not line.strip():
             found.append([])
         found[-1].append(line)
     return [passage for lines in found if (passage := "\n".join(lines).strip())]

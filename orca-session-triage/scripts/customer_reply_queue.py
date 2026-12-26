@@ -587,6 +587,11 @@ def landings_of(item: Mapping[str, Any]) -> list[dict[str, Any]]:
             ] if isinstance(landings, list) else []
 
 
+def landing_name(landing: Mapping[str, Any]) -> str:
+    reported = landing.get("source") == "report" and landing.get("id")
+    return f"{landing.get('ref')}（報告 {str(landing['id'])[:8]}）" if reported else str(landing.get("ref"))
+
+
 def dismiss_landings(target: dict[str, Any], dismissals: Iterable[tuple[str, str]], by: str, stamp: str) -> None:
     """Keep lane reports that are not about this request out of its landings, each with the reason."""
     reports = {str(row["id"]): row for row in landings_of(target) if row.get("source") == "report" and row.get("id")}
@@ -623,7 +628,7 @@ def asks_miura(item: Mapping[str, Any]) -> bool:
 def reply_missing(item: Mapping[str, Any], artifact: object) -> list[str]:
     """What keeps the item from being answered in this run instead of being put off."""
     landed = landings_of(item)
-    refs = "、".join(dict.fromkeys(str(row.get("ref")) for row in landed))
+    refs = "、".join(dict.fromkeys(map(landing_name, landed)))
     if not isinstance(artifact, dict):
         return [LANDED_NEEDS_DRAFT.format(refs=refs)] if landed else []
     if artifact.get("kind") == "waiting":
@@ -636,7 +641,7 @@ def reply_missing(item: Mapping[str, Any], artifact: object) -> list[str]:
     answered = draft_answered(item, artifact)
     drafted = scan_sessions.parse_time(artifact.get("recorded_at"))
     states_devel = implementation_evidence.states_landing(str(artifact.get("draft")))
-    newer = [str(row["ref"]) for row in landed if drafted
+    newer = [landing_name(row) for row in landed if drafted
              and (row.get("source") == "pull_request" or not states_devel)
              and (merged := scan_sessions.parse_time(row.get("at"))) and drafted < merged
              and not (answered and answered_after(item, row.get("at")))]
@@ -1463,7 +1468,7 @@ def _item_lines(key: str, item: Mapping[str, Any], summary: Mapping[str, Any]) -
         if summary.get(field) != "-":
             lines += _report_field_lines(label, summary.get(field))
     for landing in landings_of(item):
-        lines += _report_field_lines("依頼の後の実装", f"{landing.get('ref')} {landing.get('text') or ''}".rstrip())
+        lines += _report_field_lines("依頼の後の実装", f"{landing_name(landing)} {landing.get('text') or ''}".rstrip())
     if answer := miura_answer_of(item):
         lines += _report_field_lines("三浦さんの回答（決定済み・実行待ち）", answer["text"])
         lines += _report_field_lines("回答の時刻", answer.get("answered_at"))

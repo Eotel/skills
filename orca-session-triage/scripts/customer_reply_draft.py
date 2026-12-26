@@ -80,8 +80,10 @@ def read_implementation(item: dict[str, Any], request: str, since: datetime, dea
     if remaining <= 0:
         raise TimeoutError
     related = [*(pr["ref"] for pr in item.get("related_prs", [])), *item.get("related_issues", [])]
+    dismissed = {row["id"] for row in item.get("dismissed_landings") or []}
+    reports = [report for report in lane_reports(inbox_read.paths()[0]) if report.get("id") not in dismissed]
     return implementation_evidence.collect(
-        item["key"], request, related, since, lane_reports(inbox_read.paths()[0]), min(remaining, GITHUB_TIMEOUT))
+        item["key"], request, related, since, reports, min(remaining, GITHUB_TIMEOUT))
 
 
 def read_snapshot(item: dict[str, Any], deadline: float) -> dict[str, Any]:
