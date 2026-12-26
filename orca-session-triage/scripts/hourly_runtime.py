@@ -13,6 +13,8 @@ HOURLY_PROMPT = "/orca-session-triage hourly"
 HOURLY_PROMPT_TEXT = HOURLY_PROMPT.removeprefix("/")
 # What precheck.py prints when it skips a run because a scheduled turn of the workspace is still working.
 TURN_WORKING = re.compile(r"skip: a scheduled turn in .+ is working")
+# The line precheck.py prints after it: the tabs that caused the skip, as JSON by pane key.
+WORKING_TABS = "working-tabs: "
 STARTED = ("dispatched", "completed")
 
 
@@ -113,6 +115,14 @@ def precheck_reason(record: dict[str, Any]) -> str:
     detail = result.get("stderr") or result.get("error") or "理由不明"
     last = str(detail).strip().rpartition("\n")[-1]
     return f"exit {result.get('exitCode')}: {last}"
+
+
+def working_tabs(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The tabs that made the precheck skip this run, by pane key."""
+    if record.get("status") != "skipped_precheck":
+        return {}
+    lines = ((record.get("precheckResult") or {}).get("stdout") or "").splitlines()
+    return next((json.loads(line.removeprefix(WORKING_TABS)) for line in lines if line.startswith(WORKING_TABS)), {})
 
 
 def automation_runs(orca: str, automation: dict[str, Any], *, include_manual: bool = False) -> list[dict[str, Any]]:
