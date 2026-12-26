@@ -29,10 +29,13 @@ remain, the cycle prints RATE_LIMIT_LOW and sleeps until the reset.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 from functools import cache, partial
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -341,6 +344,24 @@ def load_state(path: Path) -> dict[str, dict]:
     return state
 
 
+@contextmanager
+def sole_watcher(state_file: Path) -> Generator[None]:
+    """Hold the state file's lock for this run: two watchers would each mark events as seen for the other."""
+    with state_file.with_name(state_file.name + ".lock").open("a+", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            pid, _, started = lock.read().strip().partition(" ")
+            raise ValueError(
+                f"{state_file} is in use by another watcher (PID {pid or 'unknown'}, started {started or 'unknown'}); "
+                f"stop it with `kill {pid or '<PID>'}` or give this one its own --state-file") from None
+        lock.truncate(0)
+        lock.write(f"{os.getpid()} {datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+        lock.flush()
+        yield
+
+
 def read_specs(path: Path) -> list[str]:
     specs = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -387,60 +408,61 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--once", action="store_true", help="poll one cycle and exit; exits 1 instead of sleeping on RATE_LIMIT_LOW")
     args = parser.parse_args(argv)
     try:
-        states = load_state(args.state_file)
-        codex_repos: dict[str, bool] = {}
-        first_cycle = True
-        while True:
-            had_errors = False
-            codex_search_failed: set[str] = set()
-            billing_for_owner = cache(actions_billing_note)
-            try:
-                remaining, reset = graphql_budget()
-            except FileNotFoundError:
-                raise ValueError("gh CLI is required") from None
-            except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
-                # The budget check is advisory, so a failed check still polls.
-                print(f"watch_prs: rate limit check failed: {exc}", file=sys.stderr, flush=True)
-            else:
-                if remaining < MIN_GRAPHQL_REMAINING:
-                    reset_at = datetime.fromtimestamp(reset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    print(f"RATE_LIMIT_LOW graphql remaining={remaining} reset={reset_at}", flush=True)
-                    if args.once:
-                        return 1
-                    time.sleep(max(reset - time.time(), args.interval))
-                    continue
-            # Callers can add or remove PRs while this process is running.
-            for spec in read_specs(args.list_file):
-                previous = states.get(spec, {})
-                if previous.get("state") in TERMINAL:
-                    continue
+        with sole_watcher(args.state_file):
+            states = load_state(args.state_file)
+            codex_repos: dict[str, bool] = {}
+            first_cycle = True
+            while True:
+                had_errors = False
+                codex_search_failed: set[str] = set()
+                billing_for_owner = cache(actions_billing_note)
                 try:
-                    snapshot = fetch_snapshot(spec, previous)
-                    repo = spec.split("#", 1)[0]
-                    events, updated = diff_events(spec, previous, snapshot, args.me, partial(unstarted_jobs, repo),
-                                                  codex_wait=args.codex_wait * 60,
-                                                  codex_used=partial(codex_commented, repo, codex_repos,
-                                                                     codex_search_failed),
-                                                  billing=partial(billing_for_owner, repo.partition("/")[0]))
+                    remaining, reset = graphql_budget()
                 except FileNotFoundError:
                     raise ValueError("gh CLI is required") from None
-                except (ValueError, KeyError, subprocess.TimeoutExpired) as exc:
-                    had_errors = True
-                    print(f"{spec} watcher error: {exc}", file=sys.stderr, flush=True)
-                    continue
-                silent = args.baseline and first_cycle and spec not in states
-                states[spec] = updated
-                if not silent:
-                    for event in events:
-                        print(event, flush=True)
-            # Atomic replacement prevents an interrupted write from losing history.
-            temporary = args.state_file.with_name(args.state_file.name + ".tmp")
-            temporary.write_text(json.dumps(states, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            temporary.replace(args.state_file)
-            if args.once:
-                return 1 if had_errors else 0
-            first_cycle = False
-            time.sleep(args.interval)
+                except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+                    # The budget check is advisory, so a failed check still polls.
+                    print(f"watch_prs: rate limit check failed: {exc}", file=sys.stderr, flush=True)
+                else:
+                    if remaining < MIN_GRAPHQL_REMAINING:
+                        reset_at = datetime.fromtimestamp(reset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        print(f"RATE_LIMIT_LOW graphql remaining={remaining} reset={reset_at}", flush=True)
+                        if args.once:
+                            return 1
+                        time.sleep(max(reset - time.time(), args.interval))
+                        continue
+                # Callers can add or remove PRs while this process is running.
+                for spec in read_specs(args.list_file):
+                    previous = states.get(spec, {})
+                    if previous.get("state") in TERMINAL:
+                        continue
+                    try:
+                        snapshot = fetch_snapshot(spec, previous)
+                        repo = spec.split("#", 1)[0]
+                        events, updated = diff_events(spec, previous, snapshot, args.me, partial(unstarted_jobs, repo),
+                                                      codex_wait=args.codex_wait * 60,
+                                                      codex_used=partial(codex_commented, repo, codex_repos,
+                                                                         codex_search_failed),
+                                                      billing=partial(billing_for_owner, repo.partition("/")[0]))
+                    except FileNotFoundError:
+                        raise ValueError("gh CLI is required") from None
+                    except (ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+                        had_errors = True
+                        print(f"{spec} watcher error: {exc}", file=sys.stderr, flush=True)
+                        continue
+                    silent = args.baseline and first_cycle and spec not in states
+                    states[spec] = updated
+                    if not silent:
+                        for event in events:
+                            print(event, flush=True)
+                # Atomic replacement prevents an interrupted write from losing history.
+                temporary = args.state_file.with_name(args.state_file.name + ".tmp")
+                temporary.write_text(json.dumps(states, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                temporary.replace(args.state_file)
+                if args.once:
+                    return 1 if had_errors else 0
+                first_cycle = False
+                time.sleep(args.interval)
     except (OSError, ValueError) as exc:
         print(f"watch_prs: {exc}", file=sys.stderr)
         return 1

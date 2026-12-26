@@ -10137,6 +10137,71 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.assertIn("未提示 2 件、提示済み・未回答 3 件", output)
 
+    def test_stale_asks_offers_finished_presented_rows_as_settled_candidates(self) -> None:
+        # 2026-12-25: nine hourly runs listed five finished lanes as unpresented, because of their presented records.
+        since = "2026-12-23T17:48:08Z"
+        permission = "Do you want to proceed? — Bash command: PR #74 の本文を更新"
+        texts = {"asked": "修正の準備と起票（質問 aaaa1111）", "half-asked": "修正の順番（質問 aaaa1111・bbbb2222）",
+                 "permission": permission, "permission-open": permission,
+                 "carded": "修正の範囲（質問 aaaa1111）",
+                 "cited": "質問 aaaa1111 の回答どおり直した。#9 の merge の可否", "asks-again": "修正の方針（質問 aaaa1111）",
+                 "codex": "Would you like to run the following command? — git push", "done-asking": "#145 の merge の可否",
+                 "done": "#142 の merge の可否", "instructed": "#143 の merge の可否", "asking": "#144 の merge の可否"}
+        self.source("inbox.jsonl", "")
+        listed = datetime.now(timezone.utc)
+        for name, text in texts.items():
+            code, item = self.call("presented", "--key", f"row:/w/{name}",
+                                   "--since", "2026-12-24T09:00:00Z" if name == "cited" else since,
+                                   "--text-file", self.source("item.txt", text))
+            self.assertEqual(code, 0)
+            listed = max(listed, datetime.fromisoformat(item["presented_at"]))
+        began, reported, ended = ((listed + timedelta(minutes=minutes)).isoformat() for minutes in (10, 20, 30))
+        rows: list[dict[str, object]] = [{"path": f"/w/{name}", "repo": "app", "class": "waiting", "claude": {
+            "last_user_at": ended if name == "instructed" else began, "final_at": ended,
+            "final_text": "帳票の列は A 案と B 案のどちらにしますか？" if name == "asks-again" else "どちらも完了しました"}}
+            for name in texts]
+        carded = next(row for row in rows if row["path"] == "/w/carded")
+        carded["jev"] = {"source": "claude", "asks": 0.1}
+        carded["done_cards"] = [
+            {"last_message": "範囲はどちらにしますか？", "done_at": (listed + timedelta(minutes=40)).isoformat()}]
+        next(row for row in rows if row["path"] == "/w/permission-open")["prompt_waiting"] = {
+            "question": "Do you want to proceed?", "asked_at": ended}
+        write_jsonl(self.root / "inbox.jsonl", [
+            *({"id": f"{digits}-0000", "kind": "ask", "repo": "app", "worktree": "lead", "ts": since, "text": "どうしますか？"}
+              for digits in ("aaaa1111", "bbbb2222")),
+            *({"id": f"d{index}000000-0000", "kind": "done", "repo": "app", "worktree": name, "ts": reported,
+               "text": "実装しました。\n#145 を merge してよいか。" if name == "done-asking" else "merge しました"}
+              for index, name in enumerate(("done", "instructed", "asking", "done-asking"))),
+            {"id": "cccc3333-0000", "kind": "ask", "repo": "app", "worktree": "asking", "ts": reported, "text": "閉じますか？"}])
+        write_jsonl(self.root / "answers.jsonl", [
+            {"id": "aaaa1111-0000", "ts": "2026-12-24T00:24:00Z", "how": "send", "note": "進める\n## 補足"}])
+        saved = self.source("scan.json", json.dumps(rows))
+        stale = self.root / "stale-asks.json"
+
+        code, _, error = self.run_main("stale-asks", "--from", saved, "--out", str(stale))
+
+        self.assertEqual(code, 0, error)
+        found = json.loads(stale.read_text())
+        candidates = {item["id"].rpartition("/")[2]: item["resolution_candidates"][0]["source"] for item in found
+                      if item.get("resolution_candidates")}
+        self.assertEqual(candidates, {"asked": "aaaa1111-0000", "asks-again": "aaaa1111-0000",
+                                      "carded": "aaaa1111-0000", "permission": "担当の発言",
+                                      "codex": "担当の発言", "done": "done d0000000"})
+        for item in found:
+            if item["name"] in candidates and item["name"] not in ("asks-again", "carded"):
+                self.assertEqual((item["state"], item["latest"]["question"]), ("提示済み・未回答", "どちらも完了しました"))
+                self.assertIn("presented-close", item["close_command"])
+        self.assertEqual({item["name"] for item in found if item["state"] in ("unasked", "unanswered")},
+                         {"half-asked", "permission-open", "instructed", "asking", "cited", "asks-again", "carded",
+                          "done-asking"})
+        code, output, error = self.run_main("waiting-list", "--from", str(stale), "--out", str(self.root / "list.md"))
+        self.assertEqual(code, 0, error)
+        self.assertIn("解消の候補 6 件", output)
+        shown = (self.root / "list.md").read_text()
+        self.assertIn("aaaa1111-0000 受信箱で回答済み", shown)
+        self.assertIn("担当の最新の発言: どちらも完了しました", shown)
+        self.assertIn("presented-close --key row:/w/done", shown)
+
     def test_stale_asks_keeps_the_row_and_name_of_a_row_presented_under_its_id_without_an_owner(self) -> None:
         at = "2026-12-16T07:51:20.172Z"
         saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting",

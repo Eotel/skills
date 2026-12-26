@@ -280,7 +280,16 @@ presented `user:` item (the user's own action) with an owner lists, in
 `since`, each shown as 「解消の候補: <id の頭 8 文字> <本文の先頭>」: read them
 before reporting the item as still waiting, and close it with `presented-close`
 once one settles it. A presented item that `stale-asks` merges with its scanned
-row keeps that row's workspace, `waits_on`, `next_step`, and `waiting_reports`. It
+row keeps that row's workspace, `waits_on`, `next_step`, and `waiting_reports`.
+A lane's own presented wait (`row:<identity>`) gets `resolution_candidates` and a
+`close_command` when every ask its text names was answered since the wait began,
+when the permission prompt it quotes is gone and the lane has spoken since, or
+when the lane sent a `done` that asks nothing after the listing, with no
+instruction since. A lane with an unanswered ask or a prompt on its screen gets
+none. The row's `unasked` item joins the presented one as `latest` unless the
+lane's latest message may ask something, and `waiting-list` prints the evidence,
+`latest`, and `close_command` under 解消の候補: read the evidence, then close it
+with `presented-close` or ask again. `stale-asks`
 does not infer a user's answer from a tab closing or from a later verdict.
 Consult the actual answer and update the state. A waiting tab is not an
 invitation to ask the same question in the new session.

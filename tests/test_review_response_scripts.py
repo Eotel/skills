@@ -580,6 +580,38 @@ class WatchPrsTests(unittest.TestCase):
                 self.assertEqual(len(searches), 1)
                 self.assertIn("q=repo:acme/api commenter:chatgpt-codex-connector[bot]", searches[0])
 
+    def test_a_second_watcher_on_the_same_state_file_stops_without_touching_it(self) -> None:
+        # 2026-12-25: a watcher an earlier session left running took review events before the current one saw them.
+        view = {"state": "OPEN", "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "statusCheckRollup": [],
+                "updatedAt": "2026-12-25T03:02:00Z"}
+        _, run = self.fake_gh({"12": view}, {})
+        attempts: list[tuple[int, str, bool]] = []
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "prs.txt").write_text(self.spec + "\n", encoding="utf-8")
+            state_file = root / "state.json"
+
+            def watch(state: Path, *options: str) -> int:
+                return prs.main([str(root / "prs.txt"), "--state-file", str(state), "--me", self.me, *options])
+
+            def while_the_first_sleeps(_: float) -> None:
+                before = state_file.read_bytes()
+                error = io.StringIO()
+                with redirect_stderr(error):
+                    code = watch(state_file, "--once")
+                attempts.append((code, error.getvalue(), state_file.read_bytes() == before))
+                attempts.append((watch(root / "other.json", "--once"), "", True))
+                raise KeyboardInterrupt
+
+            with patch.object(prs.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()), \
+                    patch.object(prs.time, "sleep", side_effect=while_the_first_sleeps):
+                self.assertEqual(watch(state_file), 130)
+                self.assertEqual(watch(state_file, "--once"), 0)
+        (refused, message, untouched), (separate, _, _) = attempts
+        self.assertEqual((refused, untouched, separate), (1, True, 0))
+        self.assertIn(f"PID {os.getpid()}, started 20", message)
+        self.assertIn(f"kill {os.getpid()}", message)
+
     def test_failed_codex_history_search_runs_once_per_poll(self) -> None:
         view = {"state": "OPEN", "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "statusCheckRollup": [],
                 "updatedAt": "2026-11-10T11:05:00Z"}
