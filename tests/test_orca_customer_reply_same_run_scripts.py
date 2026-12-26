@@ -244,6 +244,26 @@ class SameRunReplyTests(unittest.TestCase):
         self.assertEqual(run_cli(landed, *draft, "--present-channel", "report")[0], 1)
         self.assertEqual(run_cli(landed, *held)[0], 0)
 
+    def test_a_dismissed_report_stays_out_of_later_runs_of_the_same_request(self) -> None:
+        report = {"ref": "lane-9", "at": "2026-01-01T12:00:00+00:00", "source": "report",
+                  "id": "6bdb0f06-0000", "text": "devel へ反映しました"}
+        path = prepared(self.root / "first", report)
+        waiting = ("--key", "DEMO-1", "--waiting-reason", WAITING["reason"], "--next-owner", WAITING["next_owner"],
+                   "--interim-report", WAITING["interim_report"])
+        code, shown = run_cli(path, "record", *waiting)
+        self.assertEqual(code, 1)
+        self.assertIn("--dismiss-landing", shown)
+        self.assertEqual(run_cli(path, "record", *waiting, "--dismiss-landing", "ffffffff", "定時の報告")[0], 1)
+        self.assertEqual(run_cli(path, "record", *waiting, "--dismiss-landing", "6bdb0f06", " ")[0], 1)
+        code, shown = run_cli(path, "record", *waiting, "--dismiss-landing", "6bdb0f06", "定時の仕分けの報告")
+        self.assertEqual(code, 0, shown)
+
+        newer = {**report, "id": "7cdb0f06-0000", "ref": "lane-10"}
+        later = json.loads(prepared(self.root / "second", report, newer,
+                                    previous=json.loads(path.read_text())).read_text())
+        [item] = later["queue"]
+        self.assertEqual([row["ref"] for row in customer_reply_queue.landings_of(item)], ["lane-10"])
+
     def test_an_approved_interim_reply_does_not_cover_a_later_landing(self) -> None:
         path = prepared(self.root / "first")
         draft = {
@@ -465,6 +485,22 @@ class ImplementationEvidenceTests(unittest.TestCase):
                     "example/server#7 は未着手です。\nDEMO-9 を devel へ反映しました。",
                 ),
                 (
+                    "lane-5",
+                    "2026-01-01T15:30:00+00:00",
+                    "定時の報告を照合しました。\n\n| 項目 | 修正後 |\n| --- | --- |\n| 未返信 | DEMO-1 |\n\n"
+                    "09:00 の回には、devel に反映済みで未返信の課題がありませんでした。",
+                ),
+                (
+                    "lane-6",
+                    "2026-01-01T15:40:00+00:00",
+                    "2 件の結果です。\n\n## DEMO-1\n調査中です。\n\n## 帳票\ndevel へ反映しました。",
+                ),
+                (
+                    "lane-7",
+                    "2026-01-01T15:50:00+00:00",
+                    "2 件の結果です。\n\n## DEMO-1\n原因を直しました。\n\ndevel へ反映しました。",
+                ),
+                (
                     "triage-hourly",
                     "2026-01-01T16:00:00+00:00",
                     "example/server#7 を devel に反映しました。",
@@ -491,7 +527,7 @@ class ImplementationEvidenceTests(unittest.TestCase):
             )
         self.assertEqual(
             [(row["source"], row["ref"]) for row in found["landings"]],
-            [("pull_request", "example/server#8"), ("report", "lane-1")],
+            [("pull_request", "example/server#8"), ("report", "lane-1"), ("report", "lane-7")],
         )
         self.assertEqual(
             found["items"],

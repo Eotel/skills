@@ -823,6 +823,7 @@ once and allow notifications; a request from a terminal tab is refused.
    元の質問 ID、決定キー、依頼 ID を再利用する。
 4. 定時の報告には、三浦さんの回答が必要な項目だけを `render` の冒頭の節に記載する。
    `waiting-list.md` のほかの項目は件数と一覧のパスを記載し、担当か指揮に引き継ぐ。
+   「解消の候補」は根拠を確認し、解消済みなら一覧の `close_command` で閉じる。
    「予約の復旧確認」では予定していた処理の実行履歴を確認し、未実行なら復旧の要否を報告する。
    保存済みの結果から再生成するには
    `scripts/hourly_state.py waiting-list --from stale-asks.json --out waiting-list.md` を使う。
@@ -843,6 +844,7 @@ once and allow notifications; a request from a terminal tab is refused.
 - devel に反映済み: 回答案（`record --draft-file`）と伺い
 - 未反映または一部だけ反映: 確認待ちに `--devel-status '未反映: <根拠>'` または `'一部反映: <残り>'` を指定
 - 反映後に三浦さんが保留と回答: 確認待ちに `--devel-status '返信保留: <回答の原文>'` を指定
+- 依頼と無関係の報告: `record` に `--dismiss-landing <報告の ID> <理由>` を指定（ID は `implementation.landings` の `id`。同じ依頼では次の回から表示しない）
 
 本番への反映を記載する回答案は `--production-evidence <確認した記録>` が無ければ保存できない。三浦さんの「返信しろ」という回答は回答案の作成の指示として扱い、作成した回答案を伺う。
 `hourly_read.py` は定時の回で課題キー、コメント ID と日時を Backlog と照合し、依頼、履歴、担当、関連 PR の状態、宛先の所属を `customer-reply-inputs/` に保存する。資料を求める依頼には、同じ課題に依頼後に担当者または開発側が添付した資料を確認してから Codex で返信案を生成する。それ以外は定型の確認待ちをキューに記録する。定型の確認待ちは未処理として扱い、三浦さんの回答が無い限り、読んで判断した回答案か具体的な理由に置き換えるまで Stop hook が終了を止める。担当が記録した確認待ちは、依頼と実装の状況が同じ間は次の回に引き継ぐ。

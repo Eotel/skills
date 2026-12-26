@@ -67,6 +67,8 @@ REMOTE_ORCA_TIMEOUT = 15
 READ_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
 # A lane's info that offers the user a choice; open-asks never lists one (2026-10-29: 14 hours unseen).
 PRESENTED = "提示済み・未回答"
+SETTLED_CANDIDATES = "解消の候補"
+NAMED_ID = re.compile(r"(?<![0-9A-Za-z-])[0-9a-f]{8}(?![0-9A-Za-z])")
 CHOICE = re.compile(r"【要(?:判断|承認|確認)】|どちら|どれに|選択肢|選んで|(?:ます|です|でしょう)か[。？?]")
 EXCERPT = 160
 # A question's 「関わる issue」 on GitHub: owner/name#12, or the issue's or PR's URL. A Backlog key is not read.
@@ -636,11 +638,86 @@ def unpresented_handoffs(history: list[lead_decisions.HandOff], data: dict,
     return rows
 
 
-def presented_resolutions(items: list[dict], data: dict, projects: Path, state_file: Path, entries: list[dict]) -> None:
+def whole_answer(ask: dict, numbers: Iterable[int], answers: Mapping[str, dict]) -> list[dict]:
+    """The distinct answer records that cover every one of NUMBERS (every question by default), or none."""
+    wanted = list(numbers) or list(range(1, len(inbox_read.questions_of(ask)) + 1))
+    records = inbox_read.answer_parts(ask["id"], wanted, answers)
+    return list({row["id"]: row for row in records}.values()) if len(records) == (len(wanted) or 1) else []
+
+
+def answer_candidate(record: dict) -> dict:
+    return {"source": record["id"], "at": scan_sessions.jst_timestamp(record.get("ts")),
+            "text": f"受信箱で回答済み（{inbox_read.answer_note(record)}）"}
+
+
+def live_prompt(row: dict) -> bool:
+    return bool(row.get("prompt_waiting") or row.get("codex_approvals")
+                or (row.get("claude") or {}).get("pending_questions"))
+
+
+def row_wait_candidates(key: str, record: dict, row: dict | None, entries: list[dict], asks: Mapping[str, dict],
+                        answers: Mapping[str, dict]) -> list[dict]:
+    """What may have settled a lane's own presented wait (`row:<identity>`): answers to every ask its text names, a
+    permission prompt the lane has moved past, or a done sent after the listing with no instruction since. A lane
+    with an unanswered ask or a prompt on its screen has none. The last two need the scan's ROW."""
+    name = Path(key.removeprefix("row:").rsplit("::", 1)[-1]).name
+    lane = [entry for entry in entries if entry.get("worktree") == name
+            and (row is None or (entry.get("repo") or "") in scan_sessions.row_repos(row))]
+    if inbox_read.open_asks(lane, frozenset(answers)) or row and live_prompt(row):
+        return []
+    named = [ask for ident, ask in asks.items() if ident[:8] in NAMED_ID.findall(record["text"])]
+    answered = [whole_answer(ask, (), answers) for ask in named]
+    if not all(answered):
+        return []
+    found = [answer_candidate(answer) for records in answered for answer in records]
+    listed = scan_sessions.parse_time(record["presented_at"])
+    if row is None or listed is None:
+        return found
+    later = [(at, entry) for entry in lane if (at := scan_sessions.parse_time(entry.get("ts"))) and at > listed]
+    final = scan_sessions.final_message(row)
+    said_at = scan_sessions.parse_time(final["at"])
+    if record["text"].startswith(scan_sessions.PERMISSION_QUESTION):
+        spoke = [(at, f"{entry['kind']} {str(entry.get('id'))[:8]}") for at, entry in later]
+        if said_at and said_at > listed:
+            spoke.append((said_at, "担当の発言"))
+        if spoke:
+            at, source = max(spoke)
+            found.append({"source": source, "at": scan_sessions.jst_timestamp(at.isoformat()),
+                          "text": "許可の画面が表示されておらず、提示の後に担当が作業を進めている"})
+    instructed = scan_sessions.last_instruction_at(row)
+    dones = [(at, entry) for at, entry in later if entry.get("kind") == "done"]
+    if dones and instructed:
+        at, done = max(dones, key=itemgetter(0))
+        if instructed <= at:
+            found.append({"source": f"done {str(done.get('id'))[:8]}", "at": scan_sessions.jst_timestamp(done["ts"]),
+                          "text": f"提示の後に完了を報告し、その後の指示が無い: {headline(str(done.get('text') or ''))}"})
+    return found
+
+
+def fold_settled_rows(items: list[dict], rows: list[dict]) -> list[dict]:
+    """A lane's `unasked` item joins its presented wait once that wait has resolution candidates, as `latest`, unless
+    the lane asks on its screen now or its verdict says it waits."""
+    settled = {item["id"]: item for item in items if item.get("state") == PRESENTED
+               and item["id"].startswith("row:") and item.get("resolution_candidates")}
+    asking = {f"row:{scan_sessions.row_identity(row)}" for row in rows
+              if live_prompt(row) or (row.get("verdict") or {}).get("class") == "waiting"}
+    kept = []
+    for item in items:
+        wait = settled.get(item["id"]) if item.get("state") == "unasked" and item["id"] not in asking else None
+        if wait is None:
+            kept.append(item)
+            continue
+        wait.update(row=item["row"], name=item["name"], latest={"since": item["since"], "question": item["question"]})
+    return kept
+
+
+def presented_resolutions(items: list[dict], data: dict, projects: Path, state_file: Path, entries: list[dict],
+                          rows: Iterable[dict] = ()) -> None:
     presented = [item for item in items if item.get("state") == PRESENTED]
     asks = {entry["id"]: entry for entry in entries if entry.get("kind") == "ask" and entry.get("id")}
     answers = inbox_read.answer_records(inbox_read.answers_path()) if any(
-        item["id"].startswith("answer:") for item in presented) else {}
+        item["id"].startswith(("answer:", "row:")) for item in presented) else {}
+    scanned = {f"row:{scan_sessions.row_identity(row)}": row for row in rows}
     selected: dict[str, list[lead_decisions.PullRequest]] = {}
     by_repo: dict[str, set[int]] = {}
     for item in presented:
@@ -675,12 +752,9 @@ def presented_resolutions(items: list[dict], data: dict, projects: Path, state_f
             candidates = []
         if answers and (reference := lead_decisions.answer_key_ref(key, asks)):
             ask_id, parts = reference
-            numbers = parts or range(1, len(inbox_read.questions_of(asks[ask_id])) + 1)
-            records = inbox_read.answer_parts(ask_id, numbers, answers)
-            if records and len(records) == (len(numbers) or 1):
-                for record in {row["id"]: row for row in records}.values():
-                    candidates.append({"source": record["id"], "at": scan_sessions.jst_timestamp(record.get("ts")),
-                                       "text": f"受信箱で回答済み（{inbox_read.answer_note(record)}）"})
+            candidates.extend(map(answer_candidate, whole_answer(asks[ask_id], parts, answers)))
+        if key.startswith("row:"):
+            candidates.extend(row_wait_candidates(key, data["presented"][key], scanned.get(key), entries, asks, answers))
         text = data["presented"][key]["text"]
         check = {"id": key, "ts": item["presented_at"], "questions": [{"question": text}]}
         local_owner = item.get("owner")
@@ -1300,7 +1374,7 @@ def stale_id(item: dict) -> str:
 
 
 def waiting_list(rows: list[dict], destination: Path) -> str:
-    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: [], "担当の未回答": [], "回答後の停滞": [], "予約の復旧確認": []}
+    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: [], SETTLED_CANDIDATES: [], "担当の未回答": [], "回答後の停滞": [], "予約の復旧確認": []}
     for row in rows:
         state = row.get("state")
         if state in ("stopped_after_answer", "回答済み・作業場なし"):
@@ -1309,6 +1383,8 @@ def waiting_list(rows: list[dict], destination: Path) -> str:
             groups["予約の復旧確認"].append(row)
         elif state == "unanswered_user_comment":
             groups["担当の未回答"].append(row)
+        elif state == PRESENTED and row.get("resolution_candidates"):
+            groups[SETTLED_CANDIDATES].append(row)
         elif state in ("unasked", "unanswered", "unpresented_handoff", "user_wait", "rejected", PRESENTED):
             shown = state in (PRESENTED, "rejected") or row.get("asking")
             groups[PRESENTED if shown else "未提示"].append(row)
@@ -3204,6 +3280,8 @@ def summary(items: list[dict], now: datetime, kind: str = "") -> str:
                      else f" | 待ち先から届いた（{report['ts']}・報告 {report['id']}・{report['worktree']}）")
         for candidate in item.get("resolution_candidates") or []:
             line += f" | 解消の候補: {candidate.get('pr') or candidate['source']} {candidate['at']} {headline(candidate['text'])}"
+        if latest := item.get("latest"):
+            line += f" | 担当の最新の発言（{scan_sessions.jst_timestamp(latest['since'])}）: {excerpt(latest['question'])}"
         if item.get("close_command"):
             line += f" | {item['close_command']}"
         if item.get("present_command"):
@@ -3554,7 +3632,8 @@ def main(argv: list[str] | None = None) -> int:
             stalled = stalled_spawns(rows, data, decided, latest_handoffs, evidence, entries, now)
             result = sorted([*result, *missing.values(), *user_waits_now(data, now), *stalled],
                             key=lambda item: -item["age_minutes"])
-            presented_resolutions(result, data, args.claude_projects.expanduser(), path, entries)
+            presented_resolutions(result, data, args.claude_projects.expanduser(), path, entries, rows)
+            result = fold_settled_rows(result, rows)
             unseen: set[str] = set()
             if lead := appointed_lead(data):
                 try:

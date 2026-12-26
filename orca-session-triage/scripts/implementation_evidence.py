@@ -25,6 +25,8 @@ DEVEL_LANDED = re.compile(
     r"(?:(?:(?:いた|致)?しました|されました)(?!ら)|した(?!後|あと|ら|い|場合)|済|(?:が|を|は)?完了(?!後|予定|待ち|次第|した[後ら]|しましたら|して(?:い|おり)?(?:ない|ません)))"
 )
 BACKLOG_KEY = re.compile(r"(?<![A-Z0-9_])[A-Z][A-Z0-9_]*-\d+(?![\d-])")
+NOTHING_LANDED = re.compile(r"反映済みで[^\n。]*(?:課題|依頼)[はがも]?(?:無|な[いくし]|ありません)")
+HEADING = re.compile(r"#{1,6}\s")
 NOT_LANDED = re.compile(r"未反映|反映待ち|(?:反映|完了)して(?:い|おり)?(?:ない|ません)")
 TRIAGE_WORKTREES = frozenset(("triage-hourly", "triage-lead"))
 WRITE_PERMISSIONS = frozenset(("ADMIN", "MAINTAIN", "WRITE"))
@@ -59,7 +61,22 @@ def writable(repository: Mapping[str, Any]) -> bool:
 
 
 def states_landing(text: str) -> bool:
-    return any(DEVEL_LANDED.search(line) and not NOT_LANDED.search(line) for line in text.splitlines())
+    return any(DEVEL_LANDED.search(NOTHING_LANDED.sub("", line)) and not NOT_LANDED.search(line)
+               for line in text.splitlines())
+
+
+def passages(text: str) -> list[str]:
+    """The parts of a report that each keep one subject: every headed section, and each paragraph outside one."""
+    found: list[list[str]] = [[]]
+    headed = False
+    for line in text.splitlines():
+        if HEADING.match(line):
+            headed = True
+            found.append([])
+        elif not headed and not line.strip():
+            found.append([])
+        found[-1].append(line)
+    return [passage for lines in found if (passage := "\n".join(lines).strip())]
 
 
 def names_requests(line: str) -> bool:
@@ -155,12 +172,18 @@ def reported_landings(
             or not named.search(text)
         ):
             continue
+        parts = passages(text)
+        led = bool(named.search(parts[0]))
         line = next(
             (
                 line.strip()
-                for line in text.splitlines()
+                for part in parts
+                for line in part.splitlines()
                 if states_landing(line)
-                and (named.search(line) or not names_requests(line))
+                and (
+                    named.search(line)
+                    or (led or named.search(part)) and not names_requests(line)
+                )
             ),
             None,
         )
@@ -170,6 +193,7 @@ def reported_landings(
                     "ref": str(report.get("worktree") or "-"),
                     "at": at.isoformat(),
                     "source": "report",
+                    "id": str(report.get("id") or ""),
                     "text": line[:REPORT_LINE_LIMIT],
                 }
             )
