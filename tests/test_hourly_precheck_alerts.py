@@ -11,8 +11,10 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "orca-session-triage/scripts"
 sys.path.insert(0, str(SCRIPTS))
 import hourly_runs
+import hourly_runtime
 import inbox_alert
 import precheck
+from tests.test_hourly_shells_scripts import FAILED_AT, FAILED_TAB, precheck_of
 
 
 class PrecheckFailureTests(unittest.TestCase):
@@ -102,6 +104,26 @@ class PrecheckFailureTests(unittest.TestCase):
             self.assertIn("ask", notify.call_args.args[0])
             inbox_alert.check_prechecks([failed(8), failed(7), {"status": "completed"}, failed(5)], marker, Path(directory))
             self.assertEqual(notify.call_count, 2)
+
+    def test_alert_once_when_the_same_tab_skips_three_runs(self) -> None:
+        def skipped(index: int, tab: dict) -> dict:
+            code, stdout = precheck_of(root, tab, 30)
+            return {"id": str(index), "status": "skipped_precheck", "precheckResult": {"exitCode": code, "stdout": stdout}}
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run") as notify:
+            root = Path(directory)
+            marker = root / "blocked"
+            other = {**FAILED_TAB, "paneKey": "tab-1621:leaf"}
+            runs = [skipped(index, FAILED_TAB) for index in range(4, 0, -1)]
+            for history in (runs[2:], [*runs[2:], skipped(0, other)], [*runs[1:3], {"status": "completed"}, runs[3]]):
+                inbox_alert.check_blocking_tab(history, marker, root)
+            notify.assert_not_called()
+            inbox_alert.check_blocking_tab(runs[1:], marker, root)
+            inbox_alert.check_blocking_tab(runs, marker, root)
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[0][1:5], ["--kind", "ask", "--waits-on", "指揮"])
+        for shown in ("term_1622", "session triage run 1622", hourly_runtime.local_minute(FAILED_AT)):
+            self.assertIn(shown, notify.call_args.args[0][5])
 
     def test_precheck_notifies_once_for_login_expiry_and_withdraws_on_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

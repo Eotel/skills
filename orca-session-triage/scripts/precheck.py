@@ -2,7 +2,9 @@
 """Allow a fresh hourly triage session unless an earlier turn is still working.
 
 Exit 0 to run, 1 when a turn is working, or 2 when Orca cannot tell. A turn
-waiting for an answer can stay open while the next hourly session starts.
+waiting for an answer can stay open while the next hourly session starts, and
+so can a tab whose turn failed an hour ago or more. A skip also prints the tabs
+that caused it, which inbox_alert.py compares across runs.
 """
 
 from __future__ import annotations
@@ -15,9 +17,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 NOTIFY = "~/.local/share/eotel-harness/current/bin/triage-notify"
 LOGIN_ALERT_STATE = "~/.cache/orca-session-triage/precheck-login-alert.json"
+FAILED_TURN_SETTLES_AFTER = 60 * 60
 LOGIN_EXPIRED_LINE = re.compile(
     r"^\s*(?:"
     r"[∷⚠⎿❌•❯]*\s*(?:(?:API\s+)?Error:\s*)?(?:Login expired|Not logged in)(?:\s*·\s*(?:Please\s+)?run\s+/login)?"
@@ -47,9 +51,27 @@ def workspace_row(page: dict, workspace: str) -> dict | None:
     return next((w for w in page["worktrees"] if os.path.realpath(w["path"]) == here), None)
 
 
+def failed_long_ago(agent: dict) -> bool:
+    """Orca can keep a tab working for good after its turn ends in an API error."""
+    main, updated = agent.get("mainAgent") or {}, agent.get("updatedAt")
+    return (main.get("state") == "done" and main.get("outcome") == "failure" and isinstance(updated, (int, float))
+            and time.time() - updated / 1000 >= FAILED_TURN_SETTLES_AFTER)
+
+
 def working_agents(row: dict) -> list[dict]:
     """A background job also keeps its agent working in Orca."""
-    return [a for a in row.get("agents") or [] if a.get("state") == "working"]
+    return [a for a in row.get("agents") or [] if a.get("state") == "working" and not failed_long_ago(a)]
+
+
+def pane_of(agent: dict) -> str | None:
+    return agent.get("parentPaneKey") or agent.get("paneKey")
+
+
+def working_tabs_line(agents: list[dict]) -> str:
+    tabs = {pane_of(agent): {"handle": agent.get("address"), "updated": agent.get("updatedAt"),
+                             "name": " ".join(str(agent.get("conversationName") or "-").split())[:80]}
+            for agent in agents}
+    return hourly_runtime.WORKING_TABS + json.dumps(tabs, ensure_ascii=False)
 
 
 def runs_page(orca: str, workspace: str, runs_json: str | Path | None) -> list[dict]:
@@ -255,13 +277,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"skip: could not read scheduled turns: {error}")
             return 2
         background_panes = {pane for agent in active if (agent.get("mainAgent") or {}).get("state") == "done"
-                            and (pane := agent.get("parentPaneKey") or agent.get("paneKey")) in scheduled_panes}
+                            and (pane := pane_of(agent)) in scheduled_panes}
         background = {pane: (run.get("usage") or {}).get("providerSessionId") for run in runs
                       if isinstance(pane := run.get("terminalPaneKey"), str) and pane in background_panes}
         reason = hourly_shells.precheck_reason(args.orca, args.workspace, background) if background else None
         login_line = check_login_expiry(runs, args.workspace, state_path, notify_path)
-        if reason or any(scheduled_turn_working(agent, scheduled_panes) for agent in active):
+        blocking = [agent for agent in active if scheduled_turn_working(agent, scheduled_panes)
+                    or reason and pane_of(agent) in background]
+        if blocking:
             print(f"skip: a scheduled turn in {args.workspace} is working")
+            print(working_tabs_line(blocking))
             if reason:
                 print(reason)
             print(login_line)

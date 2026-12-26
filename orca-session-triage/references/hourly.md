@@ -917,6 +917,9 @@ installed skill:
 - Orca runs the precheck through `/bin/sh` with the login `PATH` in the repo's
   main checkout. The generated command passes the actual existing workspace.
   The precheck skips a working scheduled turn or one with a background job.
+  A tab whose turn failed and has not changed for 60 minutes does not hold the
+  next run. When the same tab skips three runs in a row, `inbox_alert.py` asks
+  the lead once, with the tab's handle, conversation name and last update.
   A waiting question may remain open across runs. A manual automation run
   bypasses the precheck.
 - `scripts/hourly_runs.py --tail --questions` lists scheduled runs, precheck
