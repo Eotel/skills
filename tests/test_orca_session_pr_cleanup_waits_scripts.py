@@ -263,7 +263,7 @@ class AgedWaitTests(unittest.TestCase):
         item = {
             "text": "削除してよいか",
             "owner": str(self.checkout),
-            "presented_at": ago(9),
+            "presented_at": ago(1),
             "closed_at": None,
         }
         for key, qualifies in (

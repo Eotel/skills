@@ -39,12 +39,16 @@ class AgedWait(TypedDict):
 
 @dataclass(frozen=True)
 class Question:
-    """An unanswered question that keeps a row: the blocker it adds, when it was asked, and its words."""
+    """An unanswered question that keeps a row: the blocker it adds, when its agent sent it, and its words.
+
+    `presented` marks one the hourly tab lists again on its own, so its time says nothing about the agent.
+    """
 
     blocker: str
     at: datetime | None
     text: str
     ask: str | None = None
+    presented: bool = False
 
 
 @dataclass
@@ -151,7 +155,8 @@ def find(
     if last is None or last >= cutoff or not sessions:
         return None
     if any(
-        question.at is None or question.at >= cutoff for question in questions.asked
+        not question.presented and (question.at is None or question.at >= cutoff)
+        for question in questions.asked
     ):
         return None
     if any(at >= cutoff for at in questions.answered_at):

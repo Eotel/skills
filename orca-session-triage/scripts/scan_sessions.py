@@ -3574,8 +3574,7 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
             blockers.append("構造化セッションの情報がない走査です。再走査してください")
         blockers.extend(f"未解決の request {key} の owner" for key, owner in requests if owner == row_identity(row))
         questions = aged_waits.Questions([
-            aged_waits.Question(f"提示済み・未回答 {key}", parse_time(listed[key].get("presented_at")),
-                                str(listed[key].get("text") or ""))
+            aged_waits.Question(f"提示済み・未回答 {key}", None, str(listed[key].get("text") or ""), presented=True)
             for key, owner in presented.items() if presented_for_row(key, owner, names, row)])
         row_keys = {form for key, item in listed.items() if presented_for_row(key, item.get("owner"), names, row)
                     for form in hourly_state.key_forms(key)}

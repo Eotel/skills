@@ -27,8 +27,9 @@ rechecks holds after inspecting the Run. The target Mac asks the initiating
 process to recheck the board before archiving records or removing a worktree.
 
 `--close-finished` also removes a worktree on this Mac whose last conversation
-and every unanswered question are over seven days old, when its class is
-`waiting` or a question about it is unanswered, and it has no PR. `scripts/aged_waits.py` holds the
+and every unanswered ask it sent are over seven days old, when its class is
+`waiting` or a question about it is unanswered, and it has no PR. The time the
+hourly tab presented a question does not count: it lists old waits again. `scripts/aged_waits.py` holds the
 conditions. The worktree stays when any of these holds:
 
 - it has uncommitted changes, a commit outside `origin/HEAD`, or a file
