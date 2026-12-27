@@ -12646,6 +12646,7 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         self.closed = []
         self.response_started = True
         self.response_active = False
+        self.draft = {}
         self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
 
     def test_shared_conversation_and_latest_failed_dispatch_without_a_pane_stay_open(self) -> None:
@@ -12687,6 +12688,31 @@ class HourlyCleanupCommandTests(unittest.TestCase):
                 with patch.object(scan, "active_holds", return_value={(None, "old"): {}} if blocked == "hold" else {}):
                     code, shown = self.call()
                 self.assertEqual((code, len(self.closed)), (0, int(blocked is None)), shown)
+
+    def test_a_tab_whose_draft_is_missing_from_the_rendered_composer_stays_open(self) -> None:
+        for draft, closes in (({"draft": "あとで送る返事", "draftIsSuggestion": False}, False),
+                              ({"draft": "あとで送る返事"}, False),
+                              ({"draft": "CI が通ったら merge して", "draftIsSuggestion": True}, True)):
+            with self.subTest(draft=draft):
+                self.closed.clear()
+                self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"], **draft}
+                code, shown = self.call()
+                self.assertEqual((code, bool(self.closed)), (0, closes), shown)
+                self.assertEqual("unsent draft" in shown, not closes)
+
+    def test_dismissing_a_settled_selector_never_submits_a_draft_it_uncovers(self) -> None:
+        question = "公開しますか？"
+        write_jsonl(self.transcript, [{**assistant({"type": "tool_use", "name": "AskUserQuestion", "id": "toolu_1",
+            "input": {"questions": [{"question": question}]}}), "timestamp": "2026-10-26T08:00:00Z"}])
+        self.state.write_text(json.dumps({"questions": {"q1": {
+            "owner_pane": "old:leaf", "session": "old-session", "asked_in": "/w/triage",
+            "asked_at": "2026-10-26T07:59:00Z", "question": question, "answer": "はい"}}}))
+        self.screen = {"source": "screen", "tail": ["────────", question, "❯ 1. はい", "2. いいえ",
+                                                          "Enter to select · ↑/↓ to navigate · Esc to cancel"]}
+        self.draft = {"draft": "あとで送る返事", "draftIsSuggestion": False}
+        code, shown = self.call()
+        self.assertEqual((code, self.closed), (0, []), shown)
+        self.assertEqual(self.sent, [["terminal", "send", "--terminal", "old", "--text", "\x1b"]])
 
     def test_cleanup_dismisses_only_a_selector_whose_entire_batch_is_recorded_settled(self) -> None:
         questions = ["公開しますか？", "確認を終えましたか？"]
@@ -12747,7 +12773,7 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         elif command[:2] == ["terminal", "send"]:
             self.sent.append(command)
             result = {"prompt": {"stages": ["input_accepted"] + (["turn_started"] if self.response_started else [])}}
-            self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
+            self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"], **self.draft}
             if "--enter" in command:
                 with self.transcript.open("a") as stream:
                     stream.write(json.dumps(tool_result("answered elsewhere", {})) + "\n")
@@ -13724,17 +13750,16 @@ class HourlyTabCleanupTests(unittest.TestCase):
         for kept in ("resumed", "mentions", "draft", "busy"):
             self.assertIn(f"keep: {kept} (run -, scheduled=-, started=-): run の記録に無い", out.getvalue())
 
-    def test_rendered_empty_composer_overrides_an_old_orca_draft(self) -> None:
+    def test_a_draft_blocks_closing_whatever_the_rendered_composer_shows(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             transcript = Path(root) / "session.jsonl"
             write_jsonl(transcript, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T08:00:00Z"}])
             now = datetime(2026, 10, 26, 9, tzinfo=timezone.utc)
-            screen = {"source": "screen", "draft": "古い提案", "tail": ["────────", "❯", "────────"]}
-            self.assertEqual(cleanup_hourly.close_blockers({}, transcript, screen, 5, now), [])
-            screen["tail"] = ["────────", "❯ まだ送っていない文", "────────"]
-            blockers = cleanup_hourly.close_blockers({}, transcript, screen, 5, now)
-            self.assertTrue(any("draft_text='古い提案'" in reason and "composer_empty=False" in reason
-                                for reason in blockers))
+            for line, empty in (("❯", True), ("❯ まだ送っていない文", False)):
+                with self.subTest(line=line):
+                    screen = {"source": "screen", "draft": "まだ送っていない文", "tail": ["────────", line, "────────"]}
+                    blockers = cleanup_hourly.close_blockers({}, transcript, screen, 5, now)
+                    self.assertIn(f"unsent draft: draft_text='まだ送っていない文', composer_empty={empty}", blockers)
 
     def test_detached_scheduled_tabs_match_recorded_panes_and_transcripts(self) -> None:
         for run_pane, run_status in (("old:leaf", "completed"), (None, "completed"),
