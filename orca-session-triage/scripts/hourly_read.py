@@ -697,6 +697,9 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
             display.setdefault(worktree, label)
         for line in display.values():
             emit(line)
+    if name == "disk-writes" and result["exit_code"] == 0:
+        for line in Path(result["stdout"]).read_text(encoding="utf-8").splitlines():
+            emit(line)
     if name == "close-finished" and result.get("stdout"):
         lines = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
         worktrees = [line for line in lines if ": WORKTREE " in line]
@@ -709,6 +712,8 @@ def print_read(result: dict, now: datetime, emit: Callable[[str], None] = print)
         emit(f"{name}: 個別に確認したタブ 閉じた {len(closed)} | 残した {len(tabs) - len(closed)}")
         if worktrees:
             emit(f"{name}: 作業場 削除 {len(removed)} | 保持 {kept} | 削除未確認 {unconfirmed}")
+        for destination in sorted({line.partition(": WORKTREE LISTED -> ")[2] for line in worktrees} - {""}):
+            emit(f"{name}: 7 日より前の回答待ちの一覧 {destination}")
         for line in progress:
             emit(line)
         done = {*closed, *removed}
@@ -855,6 +860,7 @@ def tasks_for(args: argparse.Namespace, directory: Path) -> list[ReadTask]:
         ReadTask("topic-check", [str(tools / "topic"), "check", "--all", "--drift"]),
         ReadTask("tracker-gaps", [str(tools / "project-status"), "--gaps", "--json"], True),
         ReadTask("project-exceptions", [str(tools / "project-status"), "--portfolio", "--json"], True),
+        ReadTask("disk-writes", [str(tools / "disk-writes")]),
         ReadTask("ui-server-waits", [str(scripts / "ui_server_waits.py"), "--owner", args.ui_owner,
                  "--out", str(waits_file)], True, waits_file),
     ]
@@ -1081,6 +1087,17 @@ def write_cleanup_ask(rows: list[dict], close_finished_lines: list[str], directo
     return total, summary_line
 
 
+WORKSPACES = Path("~/orca/workspaces")
+
+
+def workspace_counts(rows: list[dict], workspaces: Path) -> str:
+    """Orca's list beside the checkouts on disk: a worktree made with `git worktree add` is only on disk."""
+    listed = {Path(row["path"]).resolve() for row in rows if not row.get("environment") and not row.get("main")}
+    folders = {marker.parent.resolve() for marker in workspaces.expanduser().glob("*/*/.git")}
+    return (f"close-finished: 作業場 Orca の一覧 {len(listed)} 件 | {workspaces} のフォルダ {len(folders)} 件"
+            f"（一覧に無いフォルダ {len(folders - listed)} 件、片付けの対象外）")
+
+
 def after_scan(args: argparse.Namespace, directory: Path, source: Path, timeout: float, loaded: bool,
                reachable: dict[str, bool], emit: Callable[[str], None], gh_warning: str | None) -> list[dict]:
     stale_file = directory / "stale-asks.partial.json"
@@ -1128,9 +1145,10 @@ def run_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> int:
         if any(line.startswith(scan_sessions.CLEANUP_BUSY) for line in lines):
             result["status"] = "skipped"
         else:
-            _, summary = write_cleanup_ask(scan_sessions.saved_rows(str(source)), lines, directory,
-                                           state_file=args.state_file.expanduser())
+            rows = scan_sessions.saved_rows(str(source))
+            _, summary = write_cleanup_ask(rows, lines, directory, state_file=args.state_file.expanduser())
             print(summary)
+            print(workspace_counts(rows, WORKSPACES))
     except (OSError, ValueError) as error:
         result.update(exit_code=1, error=str(error))
         print(f"cleanup-ask: {error}", file=sys.stderr)

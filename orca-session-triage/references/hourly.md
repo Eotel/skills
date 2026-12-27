@@ -335,6 +335,9 @@ process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
 and the available cleanup outcomes. It rechecks current board protections before
 including a worktree in either file. If the board check fails, the run records
 the error in `cleanup-result.json` and does not publish a cleanup ask.
+`cleanup-summary.log` also reports the number of worktrees Orca lists beside the
+number of checkouts under `~/orca/workspaces`. Report both numbers: a checkout
+made with `git worktree add` is missing from Orca's list, and cleanup leaves it.
 `hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
 `--dir` it uses that run and exits 3 for a pending result or lock contention.
 An overlapping run leaves the previous completed cleanup available. Group the
@@ -363,16 +366,18 @@ It keeps a tab if its turn or background work is active, a
 question from that tab (or one without a recorded owner) is unanswered, its
 latest conversation has an unanswered AskUserQuestion or no final message, its
 transcript is missing or active within five minutes, or its rendered screen
-shows a draft or a nonempty input field. A rendered `composer_empty: true`
-overrides Orca's stale draft; a tab kept after a screen read shows `draft_text`
-and `composer_empty`. A failed `worktree ps` is retried once after two seconds;
-a second failure keeps the tabs and prints Orca's stderr.
+shows a nonempty input field, or Orca reports a `draft` without
+`draftIsSuggestion: true`, even when the rendered input field is empty. A tab
+kept after a screen read shows `draft_text` and `composer_empty`. A failed
+`worktree ps` is retried once after two seconds; a second failure keeps the
+tabs and prints Orca's stderr.
 When the only blockers are an old AskUserQuestion selector and its missing
 final message, cleanup checks the entire batch against hourly state. Only when
 every question is recorded and answered or withdrawn does it send Esc and
-「別のタブで答え済み」. It then requires a started and ended response, idle agent
-state, settled questions, and a fresh empty composer before closing. A missing
-record or unconfirmed response keeps the tab.
+「別のタブで答え済み」; if Esc uncovers a draft, it sends nothing more and keeps
+the tab. It then requires a started and ended response, idle agent state,
+settled questions, and a fresh empty composer before closing. A missing record
+or unconfirmed response keeps the tab.
 Before closing a tab, it prints each
 line of its final message that asks the user something as
 `carry: HANDLE: LINE`; add each to this run's list of what awaits the user
@@ -441,6 +446,11 @@ no count rose. For a count that rose, run `project-status <project> --json`:
 each row under `起票漏れ`, `stale`, and `完了の食い違い` has the command that
 resolves it in `fix`. Resolve what the lead can before asking the user. `unmatched` holds the requests with no project.
 
+`disk-writes` prints what this Mac wrote to its SSD today, the SSD wear, and
+the apps that wrote the most. A line starting with `要報告` appears once, on
+the first run of a day over the limit. Copy that line and the app lines below
+it into the final report.
+
 ### ask と tracker 差分の送達記録
 
 定時の `hourly_read.py` は未回答の ask と tracker の `new`・`gone` を `hourly-delivery.json` に保存する。送達を確認できない tracker 差分は次回に引き継ぐ。最新の差分が同じ項目に発生した場合はその差分を扱う。
@@ -448,7 +458,7 @@ resolves it in `fix`. Resolve what the lead can before asking the user. `unmatch
 1. `scripts/hourly_delivery.py --dir <今回の保存先>` で対象と送達状況を確認する。`--json` は送達の根拠となる記録 ID も表示する。集計の対象は指揮への引き継ぎと担当への送信。三浦さんへの提示と承認には既存の手順を使う。
 2. 指揮に引き継ぐ項目は `scripts/handoff.py send --read-dir <今回の保存先> --body-file <引き継ぎ本文> --delivery <REF>` で追加する。複数の項目は `--delivery` を繰り返す。受信箱に記録された引き継ぎ本文と、既存の `send --ask` の回答送達記録を照合する。
 3. 担当へ直接送る tracker 差分は `scripts/hourly_delivery.py --dir <今回の保存先> --message <REF>` で本文を生成し、既存の `send` で担当の作業場に送る。ボードの実行記録で宛先、本文、`turn_started` が一致した項目を送達済みとする。`input_accepted` のみは受理として表示する。
-4. 最終報告に最新の「ask の送達記録」「tracker の送達記録」の集計を記載する。Stop hook はこの集計を送達記録と照合して結果を保存する。未確認の項目も報告できる。
+4. 最終報告に最新の「ask の送達記録」「tracker の送達記録」の集計を記載する。Stop hook はこの集計の件数を送達記録と照合して結果を保存する（太字・コロンなどの書式は問わない）。未確認の項目も報告できる。
 
 Start the final report with the output of `customer_reply_queue.py render` (see 毎時の確認). `この回に回答案か確認待ちを作成` in the same summary names the requests to finish before that, those with a change after the request first.
 The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
@@ -707,9 +717,8 @@ until the lead observes that its recorded symptom is gone. Then:
   Use the item's `stale-asks` `id` as the key, and for an `unasked` row
   (`row:<identity>`) its `since` too, so the next `stale-asks` shows the row
   once. Do not make a new key for a wait that already has one. When the lane
-  has spoken again and its `row:` key is still open with the earlier
-  last-message `since`, `presented` refuses it: close the earlier wait with
-  `presented-close`, then record the new one.
+  has spoken again, record its `row:` key with the new last-message `since`:
+  `presented` closes the earlier wait and keeps it under `replaced`.
 - When nothing needs the user, end with one line and no question.
 - Last, run `~/.claude/skills/orca-session-triage/scripts/hourly_state.py
   comment --result "<what the run did>"`, so the board shows the last run
@@ -819,6 +828,7 @@ once and allow notifications; a request from a terminal tab is refused.
    元の質問 ID、決定キー、依頼 ID を再利用する。
 4. 定時の報告には、三浦さんの回答が必要な項目だけを `render` の冒頭の節に記載する。
    `waiting-list.md` のほかの項目は件数と一覧のパスを記載し、担当か指揮に引き継ぐ。
+   「解消の候補」は根拠を確認し、解消済みなら一覧の `close_command` で閉じる。
    「予約の復旧確認」では予定していた処理の実行履歴を確認し、未実行なら復旧の要否を報告する。
    保存済みの結果から再生成するには
    `scripts/hourly_state.py waiting-list --from stale-asks.json --out waiting-list.md` を使う。
@@ -839,6 +849,7 @@ once and allow notifications; a request from a terminal tab is refused.
 - devel に反映済み: 回答案（`record --draft-file`）と伺い
 - 未反映または一部だけ反映: 確認待ちに `--devel-status '未反映: <根拠>'` または `'一部反映: <残り>'` を指定
 - 反映後に三浦さんが保留と回答: 確認待ちに `--devel-status '返信保留: <回答の原文>'` を指定
+- 依頼と無関係の報告: `record` に `--dismiss-landing <報告の ID> <理由>` を指定（ID は案内と報告に表示する先頭 8 文字でもよい。同じ依頼では次の回から表示しない）
 
 本番への反映を記載する回答案は `--production-evidence <確認した記録>` が無ければ保存できない。三浦さんの「返信しろ」という回答は回答案の作成の指示として扱い、作成した回答案を伺う。
 `hourly_read.py` は定時の回で課題キー、コメント ID と日時を Backlog と照合し、依頼、履歴、担当、関連 PR の状態、宛先の所属を `customer-reply-inputs/` に保存する。資料を求める依頼には、同じ課題に依頼後に担当者または開発側が添付した資料を確認してから Codex で返信案を生成する。それ以外は定型の確認待ちをキューに記録する。定型の確認待ちは未処理として扱い、三浦さんの回答が無い限り、読んで判断した回答案か具体的な理由に置き換えるまで Stop hook が終了を止める。担当が記録した確認待ちは、依頼と実装の状況が同じ間は次の回に引き継ぐ。
@@ -911,6 +922,9 @@ installed skill:
 - Orca runs the precheck through `/bin/sh` with the login `PATH` in the repo's
   main checkout. The generated command passes the actual existing workspace.
   The precheck skips a working scheduled turn or one with a background job.
+  A tab whose turn failed and has not changed for 60 minutes does not hold the
+  next run. When the same tab skips three runs in a row, `inbox_alert.py` asks
+  the lead once, with the tab's handle, conversation name and last update.
   A waiting question may remain open across runs. A manual automation run
   bypasses the precheck.
 - `scripts/hourly_runs.py --tail --questions` lists scheduled runs, precheck

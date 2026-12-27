@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 
+import aged_waits
 import close_tabs
 from harness_github import use_harness_account
 import inbox_read
@@ -102,23 +103,25 @@ def reported_pr(text: object, repo: object) -> str | None:
 
 
 def pending(row: dict, done_handle: str | None) -> str | None:
-    if reason := scan_sessions.removal_blocker(row):
+    aged = bool(row.get("aged_wait"))
+    if not aged and (reason := scan_sessions.removal_blocker(row)):
         return reason
     if keep_note(row.get("comment")):
         return "Orca のコメントで保持が指定されている"
     verdict = row.get("verdict") or {}
     state = verdict.get("class") or row["class"]
-    if (state in ("blocked", "waiting", "in_progress", "working") or verdict.get("needs_user")
-            or row.get("prompt_waiting") or row.get("marker_question") or row.get("codex_updates")
+    waits = (state in ("blocked", "waiting", "in_progress", "working") or verdict.get("needs_user")
+             or row.get("marker_question") or (row.get("claude") or {}).get("pending_questions")
+             or any(not request.get("answered_in_chat_later") for session in row.get("codex") or []
+                    for request in session.get("pending_requests") or []))
+    if (waits and not aged
+            or row.get("prompt_waiting") or row.get("codex_updates")
             or row.get("queued_input") or row.get("lost_schedules") or row.get("stop")
             or row.get("screen_progress") or row.get("unread_mail") or row.get("processes")
             or row.get("claude_sessions") and any(s.get("waitingFor") for s in row["claude_sessions"])
-            or (row.get("claude") or {}).get("pending_questions")
-            or any(not request.get("answered_in_chat_later") for session in row.get("codex") or []
-                   for request in session.get("pending_requests") or [])
             or any(a.get("state") != "done" for a in row.get("agents") or [])):
         return "作業中・待機中・未解決の入力がある"
-    if state not in ("finished", "unsure", "unstarted") and not done_handle:
+    if state not in ("finished", "unsure", "unstarted") and not done_handle and not aged:
         return f"作業の終了を確認できない（{state}）"
     cards = row.get("done_cards") or []
     if any(card.get("draft") or card.get("composer_empty") is False for card in cards) or row.get("draft_tabs"):
@@ -209,7 +212,7 @@ def hold_delivery(command: list[str], row: dict, lock_environment: str | None,
 @contextmanager
 def delivery_lock(row: dict, orca: str, authorize: Callable[[], None]) -> Generator[Owner, None, None]:
     environment = row.get("environment")
-    target = {key: row[key] for key in ("path", "orca_identity", "scanned_at")}
+    target = {key: row[key] for key in ("path", "orca_identity", "scanned_at", "aged_wait") if key in row}
     with ExitStack() as locks:
         local = locks.enter_context(hold_delivery([sys.executable, __file__, "--serve"], target, environment, orca,
                                                   authorize))
@@ -253,6 +256,8 @@ def check_checkout(row: dict, pr: dict | None, handles: set[str], expected_repo:
                    deadline_at: float | None = None) -> str:
     pr_head = pr["headRefOid"] if pr is not None else ""
     pr_args = ("--base" if pr["state"] == "CLOSED" else "--pr-head", pr_head) if pr is not None else ()
+    if row.get("aged_wait"):
+        pr_args = ("--base", aged_waits.DEFAULT_BRANCH)
     hourly_local_deps = hourly_local_deps and pr is not None and pr["state"] in {"MERGED", "CLOSED"}
     options = ["--since", row["scanned_at"], "--check-paused-holds",
                *(["--hourly-local-deps"] if hourly_local_deps else []),
@@ -393,12 +398,15 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         if (result.get("path") != path or (result.get("identity") or {}).get("key") != row["orca_identity"]
                 or result.get("isMainWorktree") or keep_note(result.get("comment"))):
             raise ValueError("作業場の識別子または保持指定が変わった")
+        if row.get("aged_wait") and aged_waits.kept_by_comment(result.get("comment")):
+            raise ValueError("作業場のコメントが保持を指定している")
         return result
 
     try:
         reported = scan_sessions.PR_URL.fullmatch(getattr(args, "done_pr", None) or "") if done_handle else None
         from_report = not completed_pr(row) and reported is not None
-        no_pr_finished = not done_handle and not completed_pr(row) and removable_finished(row)
+        aged = not done_handle and bool(row.get("aged_wait"))
+        no_pr_finished = not done_handle and not completed_pr(row) and (aged or removable_finished(row))
         if not completed_pr(row) and not from_report and not no_pr_finished:
             raise ValueError("終了した PR を確認できない")
         if reason := pending(row, done_handle):
@@ -448,7 +456,11 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
             has_done_report = verify_completion_basis(fresh, live_workspace.get("comment"),
                                                       require_basis=require_basis, inbox=inbox,
                                                       answers_file=answers_path)
+        if aged and not fresh.get("aged_wait"):
+            raise ValueError("7 日より前の回答待ちではなくなった")
         cards = {card.get("handle") for card in fresh.get("done_cards") or []}
+        if aged:
+            cards.update((fresh.get("cleanup_before_questions") or {}).get("closable") or [])
         candidates = set(scan_sessions.close_candidates(fresh)) | cards
         if len(handles) != len(live) or handles - candidates or (done_handle and done_handle not in handles):
             raise ValueError("終了を確認できない端末が残っている")
@@ -488,7 +500,9 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
             ready = "LOCAL-DEPS READY (hourly)" if (path, head) in _NEEDS_LOCAL_DEPS else "WORKTREE READY"
             print(f"{name}: {ready}", flush=True)
             return True
-        check_pending()
+        latest = check_pending()
+        if aged and not latest.get("aged_wait"):
+            raise ValueError("7 日より前の回答待ちではなくなった")
         check_closed_pr()
         current_workspace = workspace()
         current_head = current_workspace.get("head")
@@ -499,6 +513,13 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         if (head is not None and current_head != head) or host.terminals(environment, path):
             raise ValueError("HEAD が変わったか端末が残っている")
         assert owner is not None
+        if aged:
+            rm_check.require_cleanup_time(deadline_at)
+            head = check_checkout(row, None, set(), None)
+            if head != current_head:
+                raise ValueError("HEAD が変わったか端末が残っている")
+            listed = aged_waits.record(latest, head, args.state_file.expanduser(), datetime.now(timezone.utc))
+            print(f"{name}: WORKTREE LISTED -> {listed}", flush=True)
         if receipt:
             scan_sessions.write_json_atomically(receipt, {"path": path, "environment": environment})
         try:

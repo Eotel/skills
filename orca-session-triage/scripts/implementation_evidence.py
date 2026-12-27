@@ -7,7 +7,7 @@ the lanes' own reports that name the request or its GitHub items.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import datetime
 import json
 import re
@@ -25,6 +25,8 @@ DEVEL_LANDED = re.compile(
     r"(?:(?:(?:いた|致)?しました|されました)(?!ら)|した(?!後|あと|ら|い|場合)|済|(?:が|を|は)?完了(?!後|予定|待ち|次第|した[後ら]|しましたら|して(?:い|おり)?(?:ない|ません)))"
 )
 BACKLOG_KEY = re.compile(r"(?<![A-Z0-9_])[A-Z][A-Z0-9_]*-\d+(?![\d-])")
+NOTHING_LANDED = re.compile(r"反映済みで、?未(?:返信|回答)の[^\n。]*(?:課題|依頼)[はがも]?(?:無|な[いくし]|ありません)")
+HEADING = re.compile(r"(#{1,6})\s")
 NOT_LANDED = re.compile(r"未反映|反映待ち|(?:反映|完了)して(?:い|おり)?(?:ない|ません)")
 TRIAGE_WORKTREES = frozenset(("triage-hourly", "triage-lead"))
 WRITE_PERMISSIONS = frozenset(("ADMIN", "MAINTAIN", "WRITE"))
@@ -59,7 +61,30 @@ def writable(repository: Mapping[str, Any]) -> bool:
 
 
 def states_landing(text: str) -> bool:
-    return any(DEVEL_LANDED.search(line) and not NOT_LANDED.search(line) for line in text.splitlines())
+    return any(DEVEL_LANDED.search(NOTHING_LANDED.sub("", line)) and not NOT_LANDED.search(line)
+               for line in text.splitlines())
+
+
+def passages(text: str) -> list[str]:
+    """The parts of a report that each keep one subject: every headed section under the headings it belongs to, and
+    each paragraph outside one."""
+    found: list[list[str]] = [[]]
+    above: list[tuple[int, str]] = []
+    for line in text.splitlines():
+        if heading := HEADING.match(line):
+            level = len(heading[1])
+            above = [(depth, title) for depth, title in above if depth < level]
+            found.append([title for _, title in above])
+            above.append((level, line))
+        elif not above and not line.strip():
+            found.append([])
+        found[-1].append(line)
+    return [passage for lines in found if (passage := "\n".join(lines).strip())]
+
+
+def other_section(passage: str) -> bool:
+    """Whether a passage sits under a heading that names a request."""
+    return any(names_requests(line) for line in passage.splitlines() if HEADING.match(line))
 
 
 def names_requests(line: str) -> bool:
@@ -132,8 +157,11 @@ def pull_requests_of(ref: str, item: Mapping[str, Any]) -> list[Mapping[str, Any
 
 
 def reported_landings(
-    names: Iterable[str], reports: Iterable[Mapping[str, Any]], since: datetime
+    names: Iterable[str], reports: Iterable[Mapping[str, Any]], since: datetime,
+    dismissed: Collection[str] = (),
 ) -> list[dict[str, str]]:
+    """The latest MAX_REPORTS landings the lanes reported, and besides them every dismissed one, so that dismissing a
+    report changes neither the evidence nor the digest a recorded artifact is kept by."""
     patterns = []
     for name in names:
         repository, _, number = name.partition("#")
@@ -155,12 +183,18 @@ def reported_landings(
             or not named.search(text)
         ):
             continue
+        parts = passages(text)
+        led = bool(named.search(parts[0]))
         line = next(
             (
                 line.strip()
-                for line in text.splitlines()
+                for part in parts
+                for line in part.splitlines()
                 if states_landing(line)
-                and (named.search(line) or not names_requests(line))
+                and (
+                    named.search(line)
+                    or (named.search(part) or led and not other_section(part)) and not names_requests(line)
+                )
             ),
             None,
         )
@@ -170,10 +204,12 @@ def reported_landings(
                     "ref": str(report.get("worktree") or "-"),
                     "at": at.isoformat(),
                     "source": "report",
+                    "id": str(report.get("id") or ""),
                     "text": line[:REPORT_LINE_LIMIT],
                 }
             )
-    return found[-MAX_REPORTS:]
+    kept = {row["id"] for row in [row for row in found if row["id"] not in dismissed][-MAX_REPORTS:]}
+    return [row for row in found if row["id"] in kept or row["id"] in dismissed]
 
 
 def collect(
@@ -183,6 +219,7 @@ def collect(
     since: datetime,
     reports: Iterable[Mapping[str, Any]],
     timeout: float,
+    dismissed: Collection[str] = (),
 ) -> dict[str, list[dict[str, str]]]:
     refs = list(dict.fromkeys((*github_refs(request), *related)))[:MAX_REFS]
     items = read_items(refs, timeout) if refs else {}
@@ -200,6 +237,6 @@ def collect(
         ],
         "landings": [
             *sorted(landings.values(), key=lambda row: (row["at"], row["ref"])),
-            *reported_landings((key, *items), reports, since),
+            *reported_landings((key, *items), reports, since, dismissed),
         ],
     }

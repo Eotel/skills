@@ -10159,6 +10159,71 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.assertIn("未提示 2 件、提示済み・未回答 3 件", output)
 
+    def test_stale_asks_offers_finished_presented_rows_as_settled_candidates(self) -> None:
+        # 2026-12-25: nine hourly runs listed five finished lanes as unpresented, because of their presented records.
+        since = "2026-12-23T17:48:08Z"
+        permission = "Do you want to proceed? — Bash command: PR #74 の本文を更新"
+        texts = {"asked": "修正の準備と起票（質問 aaaa1111）", "half-asked": "修正の順番（質問 aaaa1111・bbbb2222）",
+                 "permission": permission, "permission-open": permission,
+                 "carded": "修正の範囲（質問 aaaa1111）",
+                 "cited": "質問 aaaa1111 の回答どおり直した。#9 の merge の可否", "asks-again": "修正の方針（質問 aaaa1111）",
+                 "codex": "Would you like to run the following command? — git push", "done-asking": "#145 の merge の可否",
+                 "done": "#142 の merge の可否", "instructed": "#143 の merge の可否", "asking": "#144 の merge の可否"}
+        self.source("inbox.jsonl", "")
+        listed = datetime.now(timezone.utc)
+        for name, text in texts.items():
+            code, item = self.call("presented", "--key", f"row:/w/{name}",
+                                   "--since", "2026-12-24T09:00:00Z" if name == "cited" else since,
+                                   "--text-file", self.source("item.txt", text))
+            self.assertEqual(code, 0)
+            listed = max(listed, datetime.fromisoformat(item["presented_at"]))
+        began, reported, ended = ((listed + timedelta(minutes=minutes)).isoformat() for minutes in (10, 20, 30))
+        rows: list[dict[str, object]] = [{"path": f"/w/{name}", "repo": "app", "class": "waiting", "claude": {
+            "last_user_at": ended if name == "instructed" else began, "final_at": ended,
+            "final_text": "帳票の列は A 案と B 案のどちらにしますか？" if name == "asks-again" else "どちらも完了しました"}}
+            for name in texts]
+        carded = next(row for row in rows if row["path"] == "/w/carded")
+        carded["jev"] = {"source": "claude", "asks": 0.1}
+        carded["done_cards"] = [
+            {"last_message": "範囲はどちらにしますか？", "done_at": (listed + timedelta(minutes=40)).isoformat()}]
+        next(row for row in rows if row["path"] == "/w/permission-open")["prompt_waiting"] = {
+            "question": "Do you want to proceed?", "asked_at": ended}
+        write_jsonl(self.root / "inbox.jsonl", [
+            *({"id": f"{digits}-0000", "kind": "ask", "repo": "app", "worktree": "lead", "ts": since, "text": "どうしますか？"}
+              for digits in ("aaaa1111", "bbbb2222")),
+            *({"id": f"d{index}000000-0000", "kind": "done", "repo": "app", "worktree": name, "ts": reported,
+               "text": "実装しました。\n#145 を merge してよいか。" if name == "done-asking" else "merge しました"}
+              for index, name in enumerate(("done", "instructed", "asking", "done-asking"))),
+            {"id": "cccc3333-0000", "kind": "ask", "repo": "app", "worktree": "asking", "ts": reported, "text": "閉じますか？"}])
+        write_jsonl(self.root / "answers.jsonl", [
+            {"id": "aaaa1111-0000", "ts": "2026-12-24T00:24:00Z", "how": "send", "note": "進める\n## 補足"}])
+        saved = self.source("scan.json", json.dumps(rows))
+        stale = self.root / "stale-asks.json"
+
+        code, _, error = self.run_main("stale-asks", "--from", saved, "--out", str(stale))
+
+        self.assertEqual(code, 0, error)
+        found = json.loads(stale.read_text())
+        candidates = {item["id"].rpartition("/")[2]: item["resolution_candidates"][0]["source"] for item in found
+                      if item.get("resolution_candidates")}
+        self.assertEqual(candidates, {"asked": "aaaa1111-0000", "asks-again": "aaaa1111-0000",
+                                      "carded": "aaaa1111-0000", "permission": "担当の発言",
+                                      "codex": "担当の発言", "done": "done d0000000"})
+        for item in found:
+            if item["name"] in candidates and item["name"] not in ("asks-again", "carded"):
+                self.assertEqual((item["state"], item["latest"]["question"]), ("提示済み・未回答", "どちらも完了しました"))
+                self.assertIn("presented-close", item["close_command"])
+        self.assertEqual({item["name"] for item in found if item["state"] in ("unasked", "unanswered")},
+                         {"half-asked", "permission-open", "instructed", "asking", "cited", "asks-again", "carded",
+                          "done-asking"})
+        code, output, error = self.run_main("waiting-list", "--from", str(stale), "--out", str(self.root / "list.md"))
+        self.assertEqual(code, 0, error)
+        self.assertIn("解消の候補 6 件", output)
+        shown = (self.root / "list.md").read_text()
+        self.assertIn("aaaa1111-0000 受信箱で回答済み", shown)
+        self.assertIn("担当の最新の発言: どちらも完了しました", shown)
+        self.assertIn("presented-close --key row:/w/done", shown)
+
     def test_stale_asks_keeps_the_row_and_name_of_a_row_presented_under_its_id_without_an_owner(self) -> None:
         at = "2026-12-16T07:51:20.172Z"
         saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting",
@@ -10232,7 +10297,7 @@ class HourlyStateTests(unittest.TestCase):
         code, batch_result = self.call("presented-many", "--file", str(batch))
         self.assertEqual((code, [item["id"] for item in batch_result["items"]]), (0, [f"ask:lane::{other}"]))
 
-    def test_presented_refuses_a_row_key_with_another_since_until_the_earlier_wait_is_closed(self) -> None:
+    def test_presented_replaces_a_row_wait_when_its_lane_speaks_again_and_refuses_an_older_since(self) -> None:
         earlier, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z"
 
         def scan(name: str, at: str, text: str) -> str:
@@ -10242,17 +10307,85 @@ class HourlyStateTests(unittest.TestCase):
         first, saved = scan("first.json", earlier, "検証端末を選んでください"), scan("scan.json", later, "配備先を選んでください")
         self.source("inbox.jsonl", "")
         key = ("presented", "--key", "row:/w/lane", "--owner", "/w/lane")
-        self.call(*key, "--from", first, "--since", earlier, "--text-file", self.source("item.txt", "検証端末を選んでください"))
-        before = self.state.read_bytes()
-        latest = ("--from", saved, "--since", later, "--text-file", self.source("item.txt", "配備先を選んでください"))
-        code, _, error = self.run_main(*key, *latest)
-        self.assertEqual(code, 1)
-        self.assertIn("presented-close --key row:/w/lane", error)
-        self.assertEqual(self.state.read_bytes(), before)
-        self.call("presented-close", "--key", "row:/w/lane", "--evidence-file", self.source("why.txt", "担当が再び発言した"))
-        self.assertEqual(self.call(*key, *latest)[0], 0)
-        code, rows = self.call("stale-asks", "--from", saved)
+        old = ("--from", first, "--since", earlier, "--text-file", self.source("old.txt", "検証端末を選んでください"))
+        self.call(*key, *old)
+        batch = self.root / "batch.jsonl"
+        write_jsonl(batch, [{"key": "row:/w/lane", "owner": "/w/lane", "since": later, "text": "配備先を選んでください"}])
+        code, result = self.call("presented-many", "--file", str(batch), "--from", saved)
+        self.assertEqual(code, 0)
+        replaced = result["items"][0]["replaced"]
+        self.assertEqual((replaced["text"], hourly_state.scan_sessions.parse_time(replaced["since"])),
+                         ("検証端末を選んでください", hourly_state.scan_sessions.parse_time(earlier)))
+        self.assertIsNotNone(replaced["closed_at"])
+        _, rows = self.call("stale-asks", "--from", saved)
         self.assertEqual([(row["state"], row["question"]) for row in rows], [("提示済み・未回答", "配備先を選んでください")])
+        before = self.state.read_bytes()
+        code, _, error = self.run_main(*key, *old)
+        self.assertEqual(code, 1)
+        self.assertIn("row:/w/lane は since", error)
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_presented_treats_an_ask_prefixed_id_as_the_inbox_id_and_reads_its_question(self) -> None:
+        at, ask_id = "2026-12-16T07:51:20Z", "a1234567-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [{
+            "id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": "質問 2 件",
+            "questions": [{"question": "配備しますか？"}, {"question": "公開しますか？"}]}])
+        self.call("presented", "--key", f"{ask_id}:2", "--owner", "/w/lane", "--since", at)
+        code, listed = self.call("presented", "--key", f"ask:{ask_id}:2", "--owner", "/w/lane", "--since", at)
+        self.assertEqual((code, listed["id"], listed["text"]), (0, f"{ask_id}:2", "公開しますか？"))
+        self.assertEqual(list(hourly_state.read(self.state)["presented"]), [f"{ask_id}:2"])
+        _, whole = self.call("presented", "--key", ask_id, "--owner", "/w/lane", "--since", at)
+        self.assertEqual(whole["text"], "配備しますか？\n公開しますか？")
+        code, _, error = self.run_main("presented", "--key", "merge:app#1", "--since", at)
+        self.assertEqual(code, 1)
+        self.assertIn("--text-file", error)
+
+    def test_an_ask_saved_under_both_key_forms_is_one_item_that_its_answer_settles(self) -> None:
+        at, ask_id = "2026-12-16T07:51:20Z", "a1234567-1234-4567-8888-123456789abc"
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": ask_id, "kind": "ask", "repo": "app", "worktree": "lane", "ts": at, "text": "公開しますか？"}])
+        state = hourly_state.read(self.state)
+        saved = {"link": None, "owner": "/w/lane", "since": at, "closed_at": None, "closure_evidence": None}
+        state["presented"] = {
+            ask_id: {**saved, "text": "公開しますか？", "presented_at": "2026-12-16T08:00:00+00:00"},
+            f"ask:{ask_id}": {**saved, "text": "lane: 09:00 の定時の報告に掲載", "presented_at": "2026-12-16T09:00:00+00:00"}}
+        hourly_state.save(self.state, state)
+        scan = self.source("scan.json", "[]")
+        _, rows = self.call("stale-asks", "--from", scan)
+        self.assertEqual([(row["id"], row["question"], row["presented_at"]) for row in rows],
+                         [(ask_id, "公開しますか？", "2026-12-16T08:00:00+00:00")])
+        write_jsonl(self.root / "answers.jsonl", [{"id": ask_id, "how": "send", "note": "公開する", "ts": "2026-12-16T09:21:00Z"}])
+        self.assertEqual(self.call("stale-asks", "--from", scan)[1], [])
+
+    def test_questions_decisions_and_handoffs_under_the_prefixed_key_settle_the_merged_presentation(self) -> None:
+        at, key = "2026-12-16T07:51:20+00:00", "a1234567-1234-4567-8888-123456789abc"
+        item = {"text": "公開しますか？", "presented_at": at, "closed_at": None}
+        question = {"decision": "publish", "covers": [f"ask:{key}"], "asked_at": at}
+        later = "2026-12-16T09:00:00+00:00"
+        decision = hourly_state.lead_decisions.Decision("d1", f"ask:{key}", "公開する", later)
+        for questions, decisions, expected in (
+                ({"q": {**question, "answered_at": later, "answer": "公開する"}}, {}, "settled"),
+                ({"q": question}, {}, "asked"),
+                ({}, {f"ask:{key}": decision}, "settled"),
+                ({}, {}, "open")):
+            with self.subTest(expected=expected):
+                self.assertEqual(hourly_state.presented_state({"questions": questions}, key, item, decisions), expected)
+        handed = [hourly_state.lead_decisions.HandOff(f"ask:{key}", at, None)]
+        now = datetime.fromisoformat(later)
+        for presented, missing in (({key: item}, 0), ({}, 1)):
+            self.assertEqual(len(hourly_state.unpresented_handoffs(
+                handed, {"presented": presented, "questions": {}}, {}, {}, [], now)), missing)
+        both = [hourly_state.lead_decisions.HandOff(key, at, None), *handed]
+        [once] = hourly_state.unpresented_handoffs(both, {"presented": {}, "questions": {}}, {}, {}, [], now)
+        self.assertEqual(once["handoff_count"], 2)
+
+    def test_the_latest_handoff_under_either_key_form_names_the_question_that_settles_a_presentation(self) -> None:
+        key, ask_id = "a1234567-1234-4567-8888-123456789abc", "b1234567-1234-4567-8888-123456789abc"
+        handoff = hourly_state.lead_decisions.HandOff
+        history = [handoff(key, "2026-12-16T07:00:00+00:00", f"{ask_id}:1"),
+                   handoff(f"ask:{key}", "2026-12-16T08:00:00+00:00", f"{ask_id}:2")]
+        self.assertEqual(hourly_state.bound_asks(history), {key: f"{ask_id}:2"})
+        self.assertEqual(hourly_state.bound_asks(history[::-1]), {key: f"{ask_id}:1"})
 
     def test_presented_keeps_the_first_since_of_a_row_without_a_last_message_time_listed_in_a_later_run(self) -> None:
         saved = self.source("scan.json", json.dumps([{"path": "/w/lane", "repo": "app", "class": "waiting"}]))
@@ -10275,7 +10408,7 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(f"ask {ask_id} は deploy:reports で提示済みです", error)
 
-    def test_presented_still_refuses_a_new_row_wait_after_the_earlier_one_is_listed_again(self) -> None:
+    def test_presented_replaces_a_row_wait_that_a_later_run_listed_again(self) -> None:
         earlier, later = "2026-12-16T06:56:36.266Z", "2026-12-16T07:51:20.172Z"
 
         def scan(name: str, at: str) -> str:
@@ -10287,10 +10420,11 @@ class HourlyStateTests(unittest.TestCase):
         key = ("presented", "--key", "row:/w/lane", "--owner", "/w/lane")
         self.call(*key, "--from", first, "--since", earlier, "--text-file", self.source("old.txt", "検証端末を選んでください"))
         self.call(*key, "--from", saved, "--since", earlier, "--text-file", str(self.root / "old.txt"))
-        code, _, error = self.run_main(*key, "--from", saved, "--since", later,
-                                       "--text-file", self.source("new.txt", "配備先を選んでください"))
-        self.assertEqual(code, 1)
-        self.assertIn("presented-close --key row:/w/lane", error)
+        code, listed = self.call(*key, "--from", saved, "--since", later,
+                                 "--text-file", self.source("new.txt", "配備先を選んでください"))
+        self.assertEqual((code, listed["replaced"]["text"]), (0, "検証端末を選んでください"))
+        _, again = self.call(*key, "--from", saved, "--since", later, "--text-file", str(self.root / "new.txt"))
+        self.assertEqual(again["replaced"], listed["replaced"])
 
     def test_presented_matches_an_earlier_key_by_the_ask_it_named_when_presented(self) -> None:
         at = "2026-12-16T07:51:20Z"
@@ -12534,6 +12668,7 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         self.closed = []
         self.response_started = True
         self.response_active = False
+        self.draft = {}
         self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
 
     def test_shared_conversation_and_latest_failed_dispatch_without_a_pane_stay_open(self) -> None:
@@ -12575,6 +12710,31 @@ class HourlyCleanupCommandTests(unittest.TestCase):
                 with patch.object(scan, "active_holds", return_value={(None, "old"): {}} if blocked == "hold" else {}):
                     code, shown = self.call()
                 self.assertEqual((code, len(self.closed)), (0, int(blocked is None)), shown)
+
+    def test_a_tab_whose_draft_is_missing_from_the_rendered_composer_stays_open(self) -> None:
+        for draft, closes in (({"draft": "あとで送る返事", "draftIsSuggestion": False}, False),
+                              ({"draft": "あとで送る返事"}, False),
+                              ({"draft": "CI が通ったら merge して", "draftIsSuggestion": True}, True)):
+            with self.subTest(draft=draft):
+                self.closed.clear()
+                self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"], **draft}
+                code, shown = self.call()
+                self.assertEqual((code, bool(self.closed)), (0, closes), shown)
+                self.assertEqual("unsent draft" in shown, not closes)
+
+    def test_dismissing_a_settled_selector_never_submits_a_draft_it_uncovers(self) -> None:
+        question = "公開しますか？"
+        write_jsonl(self.transcript, [{**assistant({"type": "tool_use", "name": "AskUserQuestion", "id": "toolu_1",
+            "input": {"questions": [{"question": question}]}}), "timestamp": "2026-10-26T08:00:00Z"}])
+        self.state.write_text(json.dumps({"questions": {"q1": {
+            "owner_pane": "old:leaf", "session": "old-session", "asked_in": "/w/triage",
+            "asked_at": "2026-10-26T07:59:00Z", "question": question, "answer": "はい"}}}))
+        self.screen = {"source": "screen", "tail": ["────────", question, "❯ 1. はい", "2. いいえ",
+                                                          "Enter to select · ↑/↓ to navigate · Esc to cancel"]}
+        self.draft = {"draft": "あとで送る返事", "draftIsSuggestion": False}
+        code, shown = self.call()
+        self.assertEqual((code, self.closed), (0, []), shown)
+        self.assertEqual(self.sent, [["terminal", "send", "--terminal", "old", "--text", "\x1b"]])
 
     def test_cleanup_dismisses_only_a_selector_whose_entire_batch_is_recorded_settled(self) -> None:
         questions = ["公開しますか？", "確認を終えましたか？"]
@@ -12635,7 +12795,7 @@ class HourlyCleanupCommandTests(unittest.TestCase):
         elif command[:2] == ["terminal", "send"]:
             self.sent.append(command)
             result = {"prompt": {"stages": ["input_accepted"] + (["turn_started"] if self.response_started else [])}}
-            self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"]}
+            self.screen = {"source": "screen", "tail": ["────────", "❯", "────────"], **self.draft}
             if "--enter" in command:
                 with self.transcript.open("a") as stream:
                     stream.write(json.dumps(tool_result("answered elsewhere", {})) + "\n")
@@ -13378,7 +13538,7 @@ class HourlyReadTests(unittest.TestCase):
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
-            initial = Barrier(9, timeout=5)
+            initial = Barrier(10, timeout=5)
             seen = []
             def run(args: list[str], *, stdout: TextIO, stderr: TextIO,
                     text: bool, timeout: float, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -13407,6 +13567,9 @@ class HourlyReadTests(unittest.TestCase):
                     Path(args[1]).write_text("[]")
                 else:
                     stdout.write("[]\n")
+                if Path(args[0]).name == "disk-writes":
+                    stdout.seek(0)
+                    stdout.write("要報告: 今日の書き込み 2,038 GB\n  961 GB com.stablyai.orca\n")
                 if "--portfolio" in args:
                     stdout.seek(0)
                     stdout.write('{"exceptions":0,"projects":[],"unmatched":[]}\n')
@@ -13430,11 +13593,12 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(code, 1)
             run_dir = (directory / "current").resolve()
             result = json.loads((run_dir / "results.json").read_text())
-            self.assertEqual(len(seen), 18)
+            self.assertEqual(len(seen), 19)
+            self.assertIn("要報告: 今日の書き込み 2,038 GB\n  961 GB com.stablyai.orca\n", out.getvalue())
             self.assertEqual({item["name"]: item["exit_code"] for item in result}, {
                 "gh-api-user": 0, "inbox": 0, "cleanup-hourly-tabs": 0, "lead-state": 0, "open-asks": 0, "unanswered": 0,
                 "pending": 0, "handoff-last": 0, "scan": 0, "backlog-watch": 124,
-                "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "project-exceptions": 0, "stale-asks": 0,
+                "asana99-status": 0, "topic-check": 7, "tracker-gaps": 0, "project-exceptions": 0, "disk-writes": 0, "stale-asks": 0,
                 "ui-server-waits": 0, "requests-needing-owner": 0, "pr-followups": 0, "close-finished": None})
             warning = "gh の API ユーザーが another-account"
             self.assertEqual(out.getvalue().splitlines()[0], warning)
@@ -13608,17 +13772,16 @@ class HourlyTabCleanupTests(unittest.TestCase):
         for kept in ("resumed", "mentions", "draft", "busy"):
             self.assertIn(f"keep: {kept} (run -, scheduled=-, started=-): run の記録に無い", out.getvalue())
 
-    def test_rendered_empty_composer_overrides_an_old_orca_draft(self) -> None:
+    def test_a_draft_blocks_closing_whatever_the_rendered_composer_shows(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             transcript = Path(root) / "session.jsonl"
             write_jsonl(transcript, [{**assistant(text("終了しました")), "timestamp": "2026-10-26T08:00:00Z"}])
             now = datetime(2026, 10, 26, 9, tzinfo=timezone.utc)
-            screen = {"source": "screen", "draft": "古い提案", "tail": ["────────", "❯", "────────"]}
-            self.assertEqual(cleanup_hourly.close_blockers({}, transcript, screen, 5, now), [])
-            screen["tail"] = ["────────", "❯ まだ送っていない文", "────────"]
-            blockers = cleanup_hourly.close_blockers({}, transcript, screen, 5, now)
-            self.assertTrue(any("draft_text='古い提案'" in reason and "composer_empty=False" in reason
-                                for reason in blockers))
+            for line, empty in (("❯", True), ("❯ まだ送っていない文", False)):
+                with self.subTest(line=line):
+                    screen = {"source": "screen", "draft": "まだ送っていない文", "tail": ["────────", line, "────────"]}
+                    blockers = cleanup_hourly.close_blockers({}, transcript, screen, 5, now)
+                    self.assertIn(f"unsent draft: draft_text='まだ送っていない文', composer_empty={empty}", blockers)
 
     def test_detached_scheduled_tabs_match_recorded_panes_and_transcripts(self) -> None:
         for run_pane, run_status in (("old:leaf", "completed"), (None, "completed"),

@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
+from itertools import takewhile
 import json
 import os
 from pathlib import Path
@@ -269,6 +270,26 @@ def cleanup_report(item: Mapping[str, object], tabs: OrcaTabs, inbox: Path, dela
     return True
 
 
+def ask_lead(workspace: Path, text: str) -> None:
+    notify = Path.home() / ".local/share/eotel-harness/current/bin/triage-notify"
+    subprocess.run([str(notify), "--kind", "ask", "--waits-on", "指揮", text], cwd=workspace, check=True, timeout=30)
+
+
+def check_blocking_tab(records: list[dict], marker: Path, workspace: Path) -> None:
+    """Ask the lead once when the same tab made the precheck skip the latest three runs."""
+    tabs = [hourly_runtime.working_tabs(run) for run in records]
+    if len(tabs) < 3 or not (repeated := set.intersection(*map(set, tabs[:3]))):
+        return
+    skips = [str(run["id"]) for run, _ in takewhile(lambda pair: repeated & pair[1].keys(), zip(records, tabs))]
+    if marker.exists() and marker.read_text().strip() in skips:
+        return
+    blocking = "\n".join(f"- {tab['handle']}「{tab['name']}」最後の更新 {hourly_runtime.local_minute(tab['updated'])}"
+                         for pane, tab in tabs[0].items() if pane in repeated)
+    ask_lead(workspace, f"同じタブが作業中のため、定時処理を{len(skips)}回連続で開始できませんでした。\n{blocking}\n"
+                        "タブの状態を確認し、作業が終わっている場合は閉じてください。")
+    marker.write_text(skips[0])
+
+
 def check_prechecks(records: list[dict], marker: Path, workspace: Path) -> None:
     failures = []
     for run in records:
@@ -278,12 +299,9 @@ def check_prechecks(records: list[dict], marker: Path, workspace: Path) -> None:
         failures.append(str(run["id"]))
     if len(failures) < 2 or marker.exists() and marker.read_text().strip() in failures:
         return
-    notify = Path.home() / ".local/share/eotel-harness/current/bin/triage-notify"
     detail = hourly_runtime.precheck_reason(records[0])
-    subprocess.run([str(notify), "--kind", "ask", "--waits-on", "指揮",
-                    f"定時処理の事前検査が{len(failures)}回連続で異常終了しました。"
-                    f"直近の理由は「{detail}」です。hourly_runs.py で登録内容を確認し、復旧をお願いします。"],
-                   cwd=workspace, check=True, timeout=30)
+    ask_lead(workspace, f"定時処理の事前検査が{len(failures)}回連続で異常終了しました。"
+                        f"直近の理由は「{detail}」です。hourly_runs.py で登録内容を確認し、復旧をお願いします。")
     marker.write_text(failures[0])
 
 
@@ -297,6 +315,7 @@ def watch_prechecks(orca: str, directory: Path) -> None:
                 scheduled = hourly_runtime.automation_runs(orca, automation)
                 scheduled.sort(key=lambda run: run.get("scheduledFor") or 0, reverse=True)
                 check_prechecks(scheduled, directory / f"precheck-{automation['id']}.alert", Path(workspace))
+                check_blocking_tab(scheduled, directory / f"blocking-tab-{automation['id']}.alert", Path(workspace))
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             print(f"precheck alert: {error}", file=sys.stderr)
         time.sleep(300)
