@@ -335,6 +335,9 @@ process writes `cleanup-ask.md` and `cleanup-ask.json` from the saved scan
 and the available cleanup outcomes. It rechecks current board protections before
 including a worktree in either file. If the board check fails, the run records
 the error in `cleanup-result.json` and does not publish a cleanup ask.
+`cleanup-summary.log` also reports the number of worktrees Orca lists beside the
+number of checkouts under `~/orca/workspaces`. Report both numbers: a checkout
+made with `git worktree add` is missing from Orca's list, and cleanup leaves it.
 `hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
 `--dir` it uses that run and exits 3 for a pending result or lock contention.
 An overlapping run leaves the previous completed cleanup available. Group the
