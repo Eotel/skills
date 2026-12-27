@@ -332,7 +332,7 @@ def screen_blockers(term: dict, screen: dict) -> list[str]:
         problems.append("title is spinning")
     if screen.get("source") != "screen":
         problems.append("rendered screen unavailable")
-    if scan_sessions.has_draft(screen) and scan_sessions.composer_empty(screen) is not True:
+    if scan_sessions.has_draft(screen):
         problems.append(f"unsent draft: draft_text={scan_sessions.draft_excerpt(screen)!r}, "
                         f"composer_empty={scan_sessions.composer_empty(screen)}")
     lines = scan_sessions.screen_lines(screen)
@@ -408,7 +408,8 @@ def dismiss_settled(args: argparse.Namespace, term: dict, pane: str) -> dict | N
     hourly_runtime.orca_result(args.orca, "terminal", "send", "--terminal", handle, "--text", "\x1b")
     read = hourly_runtime.orca_result(args.orca, "terminal", "read", "--terminal", handle, "--screen")
     screen = read.get("terminal") or read
-    if screen.get("source") != "screen" or scan_sessions.composer_empty(screen) is not True:
+    if (screen.get("source") != "screen" or scan_sessions.composer_empty(screen) is not True
+            or scan_sessions.has_draft(screen)):
         return None
     sent = hourly_runtime.orca_result(args.orca, "terminal", "send", "--terminal", handle,
                                       "--text", "別のタブで答え済み", "--enter", "--wait-submit", "10")

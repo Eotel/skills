@@ -20,6 +20,8 @@ and fix the body, then pass --seen ID for each one the body now reflects (a repo
 their first 8 characters or more). It does not send either while a scheduled run of this workspace due after this
 tab's run began, or the precheck skipped one because this run was still working, and prints that run's time and
 pane: the later run owns the read position and the handoff. --force sends past every check as written.
+It also stops once when the lead spoke after a scan that found it stopped by an API error or an unanswered question;
+the `--seen lead-resumed:TIME` it prints covers the lead's later messages until what stops the lead changes.
 An answer delivered by this same source worktree and session is labelled 「（この回の送信）」 and needs no --seen.
 The shared answer writer records that source for send and inbox_read.py answered; older records or an unknown
 session still need --seen, and an administrative answered mark is not a delivery.
@@ -939,41 +941,49 @@ def lead_changes(args: argparse.Namespace, since: datetime | None,
     return format_lead_changes(state, since)
 
 
+def lead_unanswered(state: dict[str, object]) -> list[tuple[str, int, str]]:
+    """Each question the lead still waits on: its call's id, its place in the call, and its text."""
+    return [(str(call.get("id")), number, str(question.get("question") or question.get("header") or "-"))
+            for call in cast(list[dict], state.get("pending_questions") or []) if isinstance(call, dict)
+            for number, question in enumerate(call.get("questions") or [call], 1)
+            if isinstance(question, dict) and not question.get("answered_elsewhere")]
+
+
 def lead_stopped_reasons(state: dict[str, object]) -> list[str]:
     reasons: list[str] = []
     if api_error := state.get("api_error"):
         reasons.append(f"api_error={excerpt(api_error)}")
-    unanswered = sum(
-        1 for call in cast(list[dict], state.get("pending_questions") or [])
-        if isinstance(call, dict)
-        for question in (call.get("questions") or [call])
-        if isinstance(question, dict) and not question.get("answered_elsewhere")
-    )
-    if unanswered:
-        reasons.append(f"未回答の質問={unanswered}件")
-    queued = sum(
-        1 for item in cast(list[dict], state.get("queued_input") or [])
-        if isinstance(item, dict) and not item.get("handled_at")
-    )
-    if queued:
-        reasons.append(f"queued_input={queued}件")
+    if unanswered := [excerpt(text) for _, _, text in lead_unanswered(state)]:
+        reasons.append(f"未回答の質問={len(unanswered)}件（{'・'.join(unanswered)}）")
     return reasons
 
 
-def lead_resumed_seen(seen: list[str], token: str, now_at: datetime | None) -> bool:
+def lead_resumed_token(at: str, state: dict[str, object]) -> str:
+    """The lead's last message time, with a digest of what stops it now, if anything."""
+    stopped = [state.get("api_error"), lead_unanswered(state)]
+    digest = hashlib.sha256(json.dumps(stopped, ensure_ascii=False, default=str).encode()).hexdigest()[:12]
+    return f"lead-resumed:{at}" + (f"@stopped-{digest}" if any(stopped) else "")
+
+
+def lead_resumed_seen(seen: list[str], token: str, now_at: datetime | None, scan_at: datetime | None) -> bool:
+    """Whether the sender saw this message, or an earlier one since the scan with the lead in the same state."""
     if token in seen:
         return True
     if now_at is None:
         return False
     prefix = "lead-resumed:"
+    state = token.removeprefix(prefix).partition("@")[2]
     hm = f"{now_at.astimezone(scan_sessions.JST):%H:%M}"
     for wanted in seen:
         if not wanted.startswith(prefix):
             continue
-        value = wanted.removeprefix(prefix)
+        value, _, seen_state = wanted.removeprefix(prefix).partition("@")
+        if seen_state != state:
+            continue
         if value == hm:
             return True
-        if (parsed := scan_sessions.parse_time(value)) is not None and parsed == now_at:
+        if ((parsed := scan_sessions.parse_time(value)) is not None and parsed <= now_at
+                and (scan_at is None or parsed > scan_at)):
             return True
     return False
 
@@ -1013,13 +1023,13 @@ def lead_resumed_blocker(args: argparse.Namespace, read_dir: Path | None,
     if not timestamp_advanced and not screen_recovered:
         return [], current, False
     if timestamp_advanced and now_at is not None:
-        token = f"lead-resumed:{now_final['at']}"
+        token = lead_resumed_token(now_final["at"], current)
         now_label = f"{now_at.astimezone(scan_sessions.JST):%H:%M}"
     else:
         digest = hashlib.sha256(now_text.encode("utf-8")).hexdigest()[:12]
         token = f"lead-resumed:screen:{digest}"
         now_label = "端末表示"
-    if lead_resumed_seen(args.seen, token, now_at):
+    if lead_resumed_seen(args.seen, token, now_at, scan_at):
         return [], current, False
     scan_last = f"{scan_at.astimezone(scan_sessions.JST):%H:%M}" if scan_at is not None else "なし"
     line = (f"走査の後に指揮が発言しました（走査時: {'、'.join(reasons)}、最後の発言 {scan_last}／"

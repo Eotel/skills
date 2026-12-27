@@ -244,6 +244,57 @@ class SameRunReplyTests(unittest.TestCase):
         self.assertEqual(run_cli(landed, *draft, "--present-channel", "report")[0], 1)
         self.assertEqual(run_cli(landed, *held)[0], 0)
 
+    def test_a_dismissed_report_stays_out_of_later_runs_of_the_same_request(self) -> None:
+        report = {"ref": "lane-9", "at": "2026-01-01T12:00:00+00:00", "source": "report",
+                  "id": "6bdb0f06-0000", "text": "devel へ反映しました"}
+        path = prepared(self.root / "first", report)
+        waiting = ("--key", "DEMO-1", "--waiting-reason", WAITING["reason"], "--next-owner", WAITING["next_owner"],
+                   "--interim-report", WAITING["interim_report"])
+        code, shown = run_cli(path, "record", *waiting)
+        self.assertEqual(code, 1)
+        self.assertIn("--dismiss-landing", shown)
+        self.assertIn("報告 6bdb0f06", shown)
+        self.assertEqual(run_cli(path, "record", *waiting, "--dismiss-landing", "ffffffff", "定時の報告")[0], 1)
+        self.assertEqual(run_cli(path, "record", *waiting, "--dismiss-landing", "6bdb0f06", " ")[0], 1)
+        code, shown = run_cli(path, "record", *waiting, "--dismiss-landing", "6bdb0f06", "定時の仕分けの報告")
+        self.assertEqual(code, 0, shown)
+
+        newer = {**report, "id": "7cdb0f06-0000", "ref": "lane-10"}
+        later = json.loads(prepared(self.root / "second", report, newer,
+                                    previous=json.loads(path.read_text())).read_text())
+        [item] = later["queue"]
+        self.assertEqual([row["ref"] for row in customer_reply_queue.landings_of(item)], ["lane-10"])
+
+    def test_a_wait_recorded_with_a_dismissed_report_is_kept_and_the_report_takes_no_slot(self) -> None:
+        said = [{"id": f"{index}bdb0f06-0000", "kind": "done", "worktree": f"lane-{index}",
+                 "ts": f"2026-01-01T1{index}:00:00+00:00", "text": "DEMO-1 を devel へ反映しました。"} for index in range(6)]
+
+        def run(name: str, reports: list[dict], previous: dict | None = None) -> Path:
+            (self.root / "inbox.jsonl").write_text("".join(json.dumps(report) + "\n" for report in reports))
+            customer_reply_draft.lane_reports.cache_clear()
+            directory = self.root / name
+            document = queue(directory, previous)
+            customer_reply_draft.prepare(document, directory, lambda item, deadline: {
+                **snapshot(item["key"]), "implementation": customer_reply_draft.read_implementation(
+                    item, "", datetime.fromisoformat(REQUEST_AT), deadline)}, Mock(), Mock())
+            directory.mkdir(exist_ok=True)
+            path = directory / "customer-reply-candidates.json"
+            path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+            return path
+
+        path = run("first", said[5:])
+        code, shown = run_cli(path, "record", "--key", "DEMO-1", "--waiting-reason", WAITING["reason"],
+                              "--next-owner", WAITING["next_owner"], "--interim-report", WAITING["interim_report"],
+                              "--dismiss-landing", "5bdb0f06", "別の画面の報告")
+        self.assertEqual(code, 0, shown)
+        for name in ("second", "third"):
+            path = run(name, said[5:], json.loads(path.read_text()))
+            self.assertEqual(json.loads(path.read_text())["queue"][0]["artifact"]["reason"], WAITING["reason"])
+
+        [item] = json.loads(run("fourth", said, json.loads(path.read_text())).read_text())["queue"]
+        self.assertEqual([row["ref"] for row in customer_reply_queue.landings_of(item)],
+                         [f"lane-{index}" for index in range(5)])
+
     def test_an_approved_interim_reply_does_not_cover_a_later_landing(self) -> None:
         path = prepared(self.root / "first")
         draft = {
@@ -465,6 +516,37 @@ class ImplementationEvidenceTests(unittest.TestCase):
                     "example/server#7 は未着手です。\nDEMO-9 を devel へ反映しました。",
                 ),
                 (
+                    "lane-5",
+                    "2026-01-01T15:30:00+00:00",
+                    "定時の報告を照合しました。\n\n| 項目 | 修正後 |\n| --- | --- |\n| 未返信 | DEMO-1 |\n\n"
+                    "09:00 の回には、devel に反映済みで未返信の課題がありませんでした。",
+                ),
+                (
+                    "lane-6",
+                    "2026-01-01T15:40:00+00:00",
+                    "2 件の結果です。\n\n## DEMO-1\n調査中です。\n\n## 帳票\ndevel へ反映しました。",
+                ),
+                (
+                    "lane-7",
+                    "2026-01-01T15:50:00+00:00",
+                    "2 件の結果です。\n\n## DEMO-1\n原因を直しました。\n\ndevel へ反映しました。",
+                ),
+                (
+                    "lane-8",
+                    "2026-01-01T15:52:00+00:00",
+                    "3 件の結果です。\n\n## DEMO-1\n### 原因\n設定です。\n### 結果\ndevel へ反映しました。",
+                ),
+                (
+                    "lane-9",
+                    "2026-01-01T15:54:00+00:00",
+                    "DEMO-1 は devel に反映済みで、未対応の課題はありません。",
+                ),
+                (
+                    "lane-10",
+                    "2026-01-01T15:56:00+00:00",
+                    "## DEMO-1\n調査中です。\n## DEMO-2\ndevel へ反映しました。",
+                ),
+                (
                     "triage-hourly",
                     "2026-01-01T16:00:00+00:00",
                     "example/server#7 を devel に反映しました。",
@@ -491,7 +573,8 @@ class ImplementationEvidenceTests(unittest.TestCase):
             )
         self.assertEqual(
             [(row["source"], row["ref"]) for row in found["landings"]],
-            [("pull_request", "example/server#8"), ("report", "lane-1")],
+            [("pull_request", "example/server#8"), ("report", "lane-1"), ("report", "lane-7"),
+             ("report", "lane-8"), ("report", "lane-9")],
         )
         self.assertEqual(
             found["items"],

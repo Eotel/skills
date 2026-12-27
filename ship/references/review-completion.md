@@ -23,11 +23,17 @@ those, and every agent on the three Macs shares GitHub's 5,000 requests an hour.
    newly arrived findings, then repeat the completion check.
 
 5. If the PR requires an independent review, run
-   `review-pr <owner/repo> <N> --kind cloud --if-needed` just before merge.
+   `review-pr <owner/repo> <N> --kind cloud --provider dsh --if-needed` just
+   before merge. It does not start without a provider, and `--provider codex`
+   needs `--codex-reason <reason>`.
    Use `--kind colleague` for a teammate's PR. After addressing findings and
    pushing, use the same command to review the changes since the previous head.
-   Confirm 「merge 可」 for the current head with `review-pr <owner/repo> <N> --status`.
-   On the same Mac, pass the reviewed SHA to `merge-pr` with `--independent-review`.
+   Read the verdict and the head it covers with `review-pr <owner/repo> <N> --status`.
+   `merge-pr` does not count a dsh review as approval: check its findings against
+   the code, review the whole diff of the current head yourself, and pass that SHA
+   to `merge-pr` with `--reviewed`. After a codex, claude, or agy review that says
+   「merge 可」 for the current head, pass the SHA with `--independent-review` on the
+   same Mac.
 
    For a documentation-only PR, review the diff yourself and pass its reviewed
    head SHA to `merge-pr` with `--independent-review`. The merge check evaluates

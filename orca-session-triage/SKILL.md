@@ -296,7 +296,8 @@ Before assigning new work or sending additional instructions to a lane, apply
   time the lane promised that passed with nothing keeping it, a verdict's
   outside wait that now holds, a turn an API error ended, a lane left idle
   after its last report, and a lane calling tools for 90 minutes with no
-  report, commit, push, PR, or word from anyone. New signals reach the lead as one `ask` from
+  report, commit, push, PR, or word from anyone. A PreToolUse hook that keeps
+  failing to run goes out as its own `ask` naming its lanes. New signals reach the lead as one `ask` from
   `stall-watch`; each is kept in `~/.cache/orca-session-triage/work-checks.json`
   and, when the board offers `orca_board_commitments.py check`, in its
   work_check table, and is never sent to the lead twice. One the board did not

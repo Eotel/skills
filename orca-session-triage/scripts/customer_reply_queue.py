@@ -38,7 +38,7 @@ or that the lane exists in Orca.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -119,7 +119,8 @@ HANDOFF_NOT_FOUND = {
 JUDGMENT_REQUIRED = "最新のコメントと実装の状況を読んで作成した回答案か、確認待ちの具体的な理由（自動の定型文は不可）"
 LANDED_NEEDS_DRAFT = ("依頼の後の実装（{refs}）に対する回答案。未反映か一部反映なら、確認待ちに "
                       "--devel-status '未反映: <根拠>' か '一部反映: <残り>'、"
-                      "実装の後に三浦さんが保留と回答したなら '返信保留: <回答の原文>' を指定してください")
+                      "実装の後に三浦さんが保留と回答したなら '返信保留: <回答の原文>' を指定してください。"
+                      "この依頼と無関係の報告なら --dismiss-landing <報告の ID> <理由> を指定してください")
 LANDED_AFTER_DRAFT = "依頼の後の実装（{refs}）を反映した回答案（保存した回答案は実装より前のもの）"
 DRAFT_NOT_ASKED = "回答案の伺い（board_ask・ask_user_question・backlog_prepare_report のどれか。報告への記載だけでは伺いになりません）"
 DEVEL_STATUS = re.compile(r"^(?:未反映|一部反映)[:：]\s*\S")
@@ -581,7 +582,28 @@ def needs_handoff(item: Mapping[str, Any], artifact: object) -> bool:
 def landings_of(item: Mapping[str, Any]) -> list[dict[str, Any]]:
     implementation = item.get("implementation")
     landings = implementation.get("landings") if isinstance(implementation, dict) else None
-    return [row for row in landings if isinstance(row, dict)] if isinstance(landings, list) else []
+    dismissed = {row["id"] for row in item.get("dismissed_landings") or []}
+    return [row for row in landings if isinstance(row, dict) and not (row.get("id") and row["id"] in dismissed)
+            ] if isinstance(landings, list) else []
+
+
+def landing_name(landing: Mapping[str, Any]) -> str:
+    reported = landing.get("source") == "report" and landing.get("id")
+    return f"{landing.get('ref')}（報告 {str(landing['id'])[:8]}）" if reported else str(landing.get("ref"))
+
+
+def dismiss_landings(target: dict[str, Any], dismissals: Iterable[tuple[str, str]], by: str, stamp: str) -> None:
+    """Keep lane reports that are not about this request out of its landings, each with the reason."""
+    reports = {str(row["id"]): row for row in landings_of(target) if row.get("source") == "report" and row.get("id")}
+    for ref, reason in dismissals:
+        found = [ident for ident in reports if len(ref) >= 8 and ident.startswith(ref)]
+        if len(found) != 1:
+            raise ValueError(f"{target['key']}: 対象外にする報告 {ref} が実装の根拠にありません。"
+                             f"指定できる報告: {'、'.join(reports) or 'なし'}")
+        if not is_substantive_text(reason):
+            raise ValueError(f"{target['key']}: 報告 {ref} を対象外にする理由を指定してください")
+        target.setdefault("dismissed_landings", []).append(
+            {"id": found[0], "reason": reason.strip(), "recorded_by": by, "recorded_at": stamp})
 
 
 def answered_after(item: Mapping[str, Any], moment: object) -> bool:
@@ -606,7 +628,7 @@ def asks_miura(item: Mapping[str, Any]) -> bool:
 def reply_missing(item: Mapping[str, Any], artifact: object) -> list[str]:
     """What keeps the item from being answered in this run instead of being put off."""
     landed = landings_of(item)
-    refs = "、".join(dict.fromkeys(str(row.get("ref")) for row in landed))
+    refs = "、".join(dict.fromkeys(map(landing_name, landed)))
     if not isinstance(artifact, dict):
         return [LANDED_NEEDS_DRAFT.format(refs=refs)] if landed else []
     if artifact.get("kind") == "waiting":
@@ -619,7 +641,7 @@ def reply_missing(item: Mapping[str, Any], artifact: object) -> list[str]:
     answered = draft_answered(item, artifact)
     drafted = scan_sessions.parse_time(artifact.get("recorded_at"))
     states_devel = implementation_evidence.states_landing(str(artifact.get("draft")))
-    newer = [str(row["ref"]) for row in landed if drafted
+    newer = [landing_name(row) for row in landed if drafted
              and (row.get("source") == "pull_request" or not states_devel)
              and (merged := scan_sessions.parse_time(row.get("at"))) and drafted < merged
              and not (answered and answered_after(item, row.get("at")))]
@@ -960,6 +982,8 @@ def _carry_previous(
     for field in ("generation", "last_validated", "miura_answer", "handoff", "implementation"):
         if isinstance(previous_item.get(field), dict):
             current[field] = dict(previous_item[field])
+    if previous_item.get("dismissed_landings"):
+        current["dismissed_landings"] = list(previous_item["dismissed_landings"])
     artifact = previous_item.get("artifact")
     _, missing_artifact = validate_artifact(artifact)
     if isinstance(artifact, dict) and not missing_artifact:
@@ -1152,6 +1176,7 @@ def record_artifact(
     presentation: dict[str, Any] | None = None,
     orca: str | None = None,
     handoff: Mapping[str, str] | None = None,
+    dismissals: Iterable[tuple[str, str]] = (),
 ) -> dict[str, Any]:
     target_path = _resolve_existing_queue_path(path)
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
@@ -1189,6 +1214,7 @@ def record_artifact(
         target = next((item for item in queue if item.get("key") == key), None)
         if target is None:
             raise KeyError(f"{key} は顧客依頼キューにありません")
+        dismiss_landings(target, dismissals, str(artifact.get("recorded_by") or ""), stamp)
         _require_decision_fields(target, artifact, handoff, stamp, (candidate_presentation or {}).get("channel"))
         stored_artifact = {
             **artifact,
@@ -1442,7 +1468,7 @@ def _item_lines(key: str, item: Mapping[str, Any], summary: Mapping[str, Any]) -
         if summary.get(field) != "-":
             lines += _report_field_lines(label, summary.get(field))
     for landing in landings_of(item):
-        lines += _report_field_lines("依頼の後の実装", f"{landing.get('ref')} {landing.get('text') or ''}".rstrip())
+        lines += _report_field_lines("依頼の後の実装", f"{landing_name(landing)} {landing.get('text') or ''}".rstrip())
     if answer := miura_answer_of(item):
         lines += _report_field_lines("三浦さんの回答（決定済み・実行待ち）", answer["text"])
         lines += _report_field_lines("回答の時刻", answer.get("answered_at"))
@@ -1584,6 +1610,9 @@ def main(argv: list[str] | None = None) -> int:
     rec_p.add_argument("--interim-report-file", type=Path)
     rec_p.add_argument("--devel-status", help="'未反映: <根拠>' or '一部反映: <残り>' when something landed after the request, "
                        "or '返信保留: <回答の原文>' when Miura put the reply off after that")
+    rec_p.add_argument("--dismiss-landing", nargs=2, action="append", default=[], metavar=("REPORT_ID", "REASON"),
+                       help="a lane report listed as something that landed after the request but not about it, and why; "
+                       "later runs of the same request leave that report out (repeatable)")
     rec_p.add_argument("--production-evidence", help="the record that confirms a production release the draft states")
     rec_p.add_argument("--present-channel", choices=sorted(PRESENTATION_CHANNELS))
     rec_p.add_argument("--present-ref", default="")
@@ -1697,7 +1726,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             updated = record_artifact(
                 queue_path, args.key, artifact, decisions=decisions, presentation=presentation, orca=args.orca,
-                handoff=_handoff_argument(args),
+                handoff=_handoff_argument(args), dismissals=[(ref, reason) for ref, reason in args.dismiss_landing],
             )
             evaluation = evaluate_document(updated, decisions=decisions, orca=args.orca)
             print(format_pending_message(evaluation, queue_path))
