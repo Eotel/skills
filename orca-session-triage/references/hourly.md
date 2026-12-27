@@ -363,16 +363,18 @@ It keeps a tab if its turn or background work is active, a
 question from that tab (or one without a recorded owner) is unanswered, its
 latest conversation has an unanswered AskUserQuestion or no final message, its
 transcript is missing or active within five minutes, or its rendered screen
-shows a draft or a nonempty input field. A rendered `composer_empty: true`
-overrides Orca's stale draft; a tab kept after a screen read shows `draft_text`
-and `composer_empty`. A failed `worktree ps` is retried once after two seconds;
-a second failure keeps the tabs and prints Orca's stderr.
+shows a nonempty input field, or Orca reports a `draft` without
+`draftIsSuggestion: true`, even when the rendered input field is empty. A tab
+kept after a screen read shows `draft_text` and `composer_empty`. A failed
+`worktree ps` is retried once after two seconds; a second failure keeps the
+tabs and prints Orca's stderr.
 When the only blockers are an old AskUserQuestion selector and its missing
 final message, cleanup checks the entire batch against hourly state. Only when
 every question is recorded and answered or withdrawn does it send Esc and
-「別のタブで答え済み」. It then requires a started and ended response, idle agent
-state, settled questions, and a fresh empty composer before closing. A missing
-record or unconfirmed response keeps the tab.
+「別のタブで答え済み」; if Esc uncovers a draft, it sends nothing more and keeps
+the tab. It then requires a started and ended response, idle agent state,
+settled questions, and a fresh empty composer before closing. A missing record
+or unconfirmed response keeps the tab.
 Before closing a tab, it prints each
 line of its final message that asks the user something as
 `carry: HANDLE: LINE`; add each to this run's list of what awaits the user
