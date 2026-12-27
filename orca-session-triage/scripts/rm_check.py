@@ -930,7 +930,10 @@ def ignore_configuration_paths(copy: Path) -> set[Path]:
                    r"^(core\.excludesfile|include\.path|includeif\..*\.path)$")
     if settings.returncode not in (0, 1):
         raise OSError("Git の無視ルールに使う設定を確認できません")
-    sources = {excludes_file(copy)}
+    override = os.environ.get("GIT_CONFIG_GLOBAL")
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    global_configs = {Path(override).expanduser()} if override else {Path.home() / ".gitconfig", config_home / "git/config"}
+    sources = {excludes_file(copy), *global_configs}
     fields = settings.stdout.split("\0")
     for source, setting in zip(fields[::2], fields[1::2]):
         if not source.startswith("file:"):
@@ -952,7 +955,8 @@ def restore_ignore_change(copy: Path, plan: NestedRestorePlan) -> str | None:
         directories = git_directories(copy)
         if directories is None:
             raise OSError("Git checkout を確認できません")
-        sources = reference_paths(excludes_file(copy)) | reference_paths(directories[1] / "info/exclude")
+        configuration = ignore_configuration_paths(copy)
+        sources = configuration | reference_paths(directories[1] / "info/exclude")
         source_ids = {value for path in sources if (value := identity(path)) is not None}
         candidates = {name: copy / name for name in plan.files
                       if (copy / name in sources or identity(copy / name) in source_ids
@@ -966,8 +970,8 @@ def restore_ignore_change(copy: Path, plan: NestedRestorePlan) -> str | None:
             return None
         rules = subprocess.run(["git", "-C", str(copy), "check-ignore", "--verbose", "-z", "--stdin"],
                                input=listing.stdout, capture_output=True, text=True, check=True, timeout=30)
-        sources = {path for source in rules.stdout.removesuffix("\0").split("\0")[::4]
-                   for path in reference_paths(copy / source)}
+        sources = configuration | {path for source in rules.stdout.removesuffix("\0").split("\0")[::4]
+                                   for path in reference_paths(copy / source)}
         source_ids = {value for path in sources if (value := identity(path)) is not None}
         for name, path in candidates.items():
             if path in sources or identity(path) in source_ids:

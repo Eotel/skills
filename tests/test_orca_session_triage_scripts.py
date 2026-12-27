@@ -7438,7 +7438,7 @@ class RmCheckTests(unittest.TestCase):
             "approved", f"remove:{root}", "削除してよい", "2026-01-01T00:00:00Z",
             removal=lead_decisions.RemovalTerms(approve=True, restore_nested=(name,))))
         collect = scan.collect_worktrees_and_terminals
-        snapshot = rmcheck.snapshot_checkout
+        snapshot = scan.rm_check.snapshot_checkout
 
         def move_during_inventory(*args: str | None) -> tuple[list[dict], list[dict]]:
             moved.rename(copy)
@@ -7446,7 +7446,7 @@ class RmCheckTests(unittest.TestCase):
 
         output = io.StringIO()
         with (patch.object(scan, "collect_worktrees_and_terminals", side_effect=move_during_inventory),
-              patch.object(rmcheck, "snapshot_checkout", side_effect=lambda path, cutoff=None: snapshot(path)),
+              patch.object(scan.rm_check, "snapshot_checkout", side_effect=lambda path, cutoff=None: snapshot(path)),
               patch.object(scan, "read_mail", return_value={}), patch.object(scan, "jev_key", return_value=None),
               redirect_stdout(output), redirect_stderr(io.StringIO())):
             self.assertEqual(scan.main(["--ps-json", str(ps), "--terminals-json", str(terms), "--decisions-file", str(decisions),
@@ -7571,7 +7571,7 @@ class RmCheckTests(unittest.TestCase):
             "approved", f"remove:{root}", "削除してよい", "2026-01-01T00:00:00Z",
             removal=lead_decisions.RemovalTerms(approve=True, restore_nested=(name,))))
         collect = scan.collect_worktrees_and_terminals
-        snapshot = rmcheck.snapshot_checkout
+        snapshot = scan.rm_check.snapshot_checkout
 
         def reset_during_scan(*args: str | None) -> tuple[list[dict], list[dict]]:
             git(copy, "reset", "--soft", "HEAD^")
@@ -7579,7 +7579,7 @@ class RmCheckTests(unittest.TestCase):
 
         output = io.StringIO()
         with (patch.object(scan, "collect_worktrees_and_terminals", side_effect=reset_during_scan),
-              patch.object(rmcheck, "snapshot_checkout", side_effect=lambda path, cutoff=None: snapshot(path)),
+              patch.object(scan.rm_check, "snapshot_checkout", side_effect=lambda path, cutoff=None: snapshot(path)),
               patch.object(scan, "read_mail", return_value={}), patch.object(scan, "jev_key", return_value=None),
               redirect_stdout(output), redirect_stderr(io.StringIO())):
             self.assertEqual(scan.main(["--ps-json", str(ps), "--terminals-json", str(terms), "--decisions-file", str(decisions),
@@ -7693,6 +7693,28 @@ class RmCheckTests(unittest.TestCase):
         self.assertEqual(code, 1, result)
         self.assertIn("無視ルールに使われています", " ".join(result["reasons"]))
         self.assertEqual(git(clone, "show", ":Rules"), "/scratch_cache/")
+
+    def test_restore_keeps_a_tracked_file_used_as_the_global_git_config(self) -> None:
+        (self.main / "gitconfig").write_text("[core]\n\texcludesFile = /dev/null\n")
+        git(self.main, "add", "gitconfig")
+        git(self.main, "commit", "-qm", "track a global config")
+        remote = Path(self.tmp.name) / "deps.git"
+        clone = self.wt / "local-deps/library"
+        git(self.main, "clone", "-q", "--bare", str(self.main), str(remote))
+        git(self.main, "clone", "-q", str(remote), str(clone))
+        (self.main / ".git/info/exclude").write_text("/local-deps/\n")
+        config = clone.resolve() / "gitconfig"
+        config.write_text("")
+        (clone / ".git/info/exclude").write_text("*.pyc\n")
+        (clone / "app.pyc").write_bytes(b"")
+
+        with (patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}),
+              patch.object(rmcheck, "processes_in", return_value=[])):
+            code, result = self.run_main("--restore-nested", "local-deps/library", "--apply-restore-nested")
+
+        self.assertEqual(code, 1, result)
+        self.assertIn("無視ルールに使われています", " ".join(result["reasons"]))
+        self.assertEqual(config.read_text(), "")
 
     def test_restore_keeps_edits_if_parent_ignore_changes_after_the_last_match(self) -> None:
         (self.main / ".gitignore").write_text("/local-deps/\n")
