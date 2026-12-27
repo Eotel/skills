@@ -3539,6 +3539,14 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     removal_candidates: list[tuple[dict, list[dict]]] = []
     asks_by_id = {ask.report["id"]: ask for ask in open_asks}
     waits: list[tuple[dict, aged_waits.Questions]] = []
+    answers = ask_answers(answers_file) if answers_file else {}
+    recent_answers: dict[str, datetime] = {}
+    for answer_id, answer in answers.items():
+        if (at := parse_time(answer["at"])) and at >= now - aged_waits.AGE:
+            ask_id = answer_id.partition(":")[0]
+            recent_answers[ask_id] = max(at, recent_answers.get(ask_id, EPOCH))
+    recently_answered = [(item, recent_answers[item["id"]]) for item in entries
+                         if item.get("kind") == "ask" and item.get("id") in recent_answers]
 
     def moment(at: str) -> datetime:
         return lead_decisions.moment(at) or EPOCH
@@ -3569,6 +3577,16 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
             aged_waits.Question(f"提示済み・未回答 {key}", parse_time(listed[key].get("presented_at")),
                                 str(listed[key].get("text") or ""))
             for key, owner in presented.items() if presented_for_row(key, owner, names, row)])
+        row_keys = {form for key, item in listed.items() if presented_for_row(key, item.get("owner"), names, row)
+                    for form in hourly_state.key_forms(key)}
+        waking = tuple(f"{kind}:{name}" for kind in ("wake", "owner") for name in names)
+        questions.answered_at.extend(filter(None, [
+            *(at for item, at in recently_answered if ask_targets(item, row, tabs, tabs_in_scan)),
+            *(parse_time(item.decided_at) for key, item in decisions.items()
+              if key in row_keys or key in waking or key.startswith(tuple(f"{prefix}::" for prefix in waking))),
+            *(parse_time(question.get("answered_at")) for question in state.get("questions", {}).values()
+              if not row_keys.isdisjoint((question["decision"], *question.get("covers", ())))),
+            *(at for key, at in presented_answers.items() if key in row_keys)]))
         removal_asked = [question.blocker for question in questions.asked
                          if question.blocker.startswith("提示済み・未回答 remove:")]
         for ask in open_asks:

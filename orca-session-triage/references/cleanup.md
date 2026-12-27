@@ -27,14 +27,16 @@ rechecks holds after inspecting the Run. The target Mac asks the initiating
 process to recheck the board before archiving records or removing a worktree.
 
 `--close-finished` also removes a worktree on this Mac whose last conversation
-and every unanswered question are over seven days old, when it waits on an
-answer or a confirmation and has no PR. `scripts/aged_waits.py` holds the
+and every unanswered question are over seven days old, when its class is
+`waiting` or a question about it is unanswered, and it has no PR. `scripts/aged_waits.py` holds the
 conditions. The worktree stays when any of these holds:
 
 - it has uncommitted changes, a commit outside `origin/HEAD`, or a file
   `rm_check.py` holds;
 - a `lead_decisions.py` answer keeps it, its Orca comment contains 「残す」,
   「消さない」, 「保留」 or 「待ち」, or a question about removing it is open;
+- an answer to it (an ask, a presented question, `wake:` or `owner:`) arrived in
+  the last seven days, so its agent may still resume;
 - the time of its last conversation or its conversation ID is unknown. A stopped
   terminal alone never qualifies.
 

@@ -15,7 +15,7 @@ import lead_decisions
 import scan_sessions
 
 AGE = timedelta(days=7)
-WAITING_CLASSES = ("waiting", "blocked")
+WAITING_CLASS = "waiting"
 ACTIVE_CLASSES = ("working", "in_progress")
 COMMENT_KEEPS = ("残す", "消さない", "保留", "待ち")
 DEFAULT_BRANCH = "origin/HEAD"
@@ -24,8 +24,14 @@ WAITING_FOR_CHARS = 600
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
+class Session(TypedDict):
+    agent: str
+    id: str
+    path: str
+
+
 class AgedWait(TypedDict):
-    sessions: list[str]
+    sessions: list[Session]
     last_at: str
     waiting_for: list[str]
     asks: list[str]
@@ -44,22 +50,22 @@ class Question:
 @dataclass
 class Questions:
     asked: list[Question] = field(default_factory=list)
+    answered_at: list[datetime] = field(default_factory=list)
 
     def blockers(self) -> set[str]:
         return {question.blocker for question in self.asked}
 
 
-def session_ids(row: Mapping) -> list[str]:
+def sessions_of(row: Mapping) -> list[Session]:
     files = [
-        (row.get("claude") or {}).get("transcript"),
-        *(item.get("rollout") for item in row.get("codex") or []),
+        ("claude", (row.get("claude") or {}).get("transcript")),
+        *(("codex", item.get("rollout")) for item in row.get("codex") or []),
     ]
-    found = [
-        match[0]
-        for name in files
+    return [
+        {"agent": agent, "id": match[0], "path": name}
+        for agent, name in files
         if name and (match := SESSION_ID.search(Path(name).name))
     ]
-    return list(dict.fromkeys(found))
 
 
 def last_conversation(row: Mapping) -> datetime | None:
@@ -138,15 +144,17 @@ def find(
     ) or kept_by_decision(row, decisions):
         return None
     state = (row.get("verdict") or {}).get("class") or row["class"]
-    if state in ACTIVE_CLASSES or state not in WAITING_CLASSES and not questions.asked:
+    if state in ACTIVE_CLASSES or state != WAITING_CLASS and not questions.asked:
         return None
-    last, sessions = last_conversation(row), session_ids(row)
+    last, sessions = last_conversation(row), sessions_of(row)
     cutoff = now - AGE
     if last is None or last >= cutoff or not sessions:
         return None
     if any(
         question.at is None or question.at >= cutoff for question in questions.asked
     ):
+        return None
+    if any(at >= cutoff for at in questions.answered_at):
         return None
     said = scan_sessions.final_message(row)["text"]
     return {

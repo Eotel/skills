@@ -398,6 +398,8 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
         if (result.get("path") != path or (result.get("identity") or {}).get("key") != row["orca_identity"]
                 or result.get("isMainWorktree") or keep_note(result.get("comment"))):
             raise ValueError("作業場の識別子または保持指定が変わった")
+        if row.get("aged_wait") and aged_waits.kept_by_comment(result.get("comment")):
+            raise ValueError("作業場のコメントが保持を指定している")
         return result
 
     try:
@@ -503,8 +505,6 @@ def cleanup_locked(row: dict, args: argparse.Namespace, host: close_tabs.OrcaTab
             raise ValueError("7 日より前の回答待ちではなくなった")
         check_closed_pr()
         current_workspace = workspace()
-        if aged and aged_waits.kept_by_comment(current_workspace.get("comment")):
-            raise ValueError("作業場のコメントが保持を指定している")
         current_head = current_workspace.get("head")
         if no_pr_finished:
             has_done_report = verify_completion_basis(fresh, current_workspace.get("comment"),

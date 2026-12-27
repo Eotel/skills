@@ -3,6 +3,7 @@ from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -20,6 +21,7 @@ import pr_cleanup
 import scan_sessions
 
 SESSION = "0a1b2c3d-1111-4222-8333-444455556666"
+LISTED_SESSION = {"agent": "claude", "id": SESSION, "path": f"/p/{SESSION}.jsonl"}
 ASK = "9f9f9f9f-1111-4222-8333-444455556666"
 
 
@@ -44,10 +46,17 @@ class AgedWaitTests(unittest.TestCase):
         (harness / "orchestration_record.py").write_text(
             "PAUSED_HOLD_PHASES = ()\ndef read_state() -> dict: return {}\n"
         )
+        orca = harness / "orca"
+        orca.write_text(
+            "#!/bin/sh\n"
+            'echo \'{"ok": true, "result": {"automations": [], "terminals": [], "worktrees": []}}\'\n'
+        )
+        orca.chmod(0o755)
         environment = patch.dict(
             "os.environ",
             {
                 "ORCA_BRIEFS_BIN": str(harness),
+                "PATH": f"{harness}{os.pathsep}{os.environ['PATH']}",
                 "ORCA_BOARD_DB": str(self.board),
                 "TRIAGE_HOST": "fixture-mac",
                 "TRIAGE_HOLDS": str(self.root / "holds.sqlite"),
@@ -178,7 +187,7 @@ class AgedWaitTests(unittest.TestCase):
         claude = self.row()["claude"]
         self.assertEqual(
             (self.constrained(self.row()).get("aged_wait") or {}).get("sessions"),
-            [SESSION],
+            [LISTED_SESSION],
         )
         kept = {
             "talked within seven days": {
@@ -187,6 +196,7 @@ class AgedWaitTests(unittest.TestCase):
             "no conversation, only a stopped terminal": {"claude": None},
             "PR": {"pr": {"number": 1, "state": "OPEN"}},
             "not waiting": {"class": "stalled"},
+            "waiting on a merge or a review": {"class": "blocked"},
             "comment keeps it": {"comment": "残す: 検証で使う"},
             "comment holds it": {"comment": "保留: 日程の指示"},
             "main checkout": {"main": True},
@@ -224,6 +234,31 @@ class AgedWaitTests(unittest.TestCase):
                     self.decide(key, answer)
                 self.assertNotIn("aged_wait", self.constrained(self.row()))
 
+    def test_an_answer_from_the_last_seven_days_keeps_the_worktree_for_its_agent(self) -> None:
+        path = str(self.checkout)
+        item = {"text": "どちらの案か", "owner": path, "presented_at": ago(9), "closed_at": None}
+        (self.root / "state.json").write_text(json.dumps({"presented": {f"row:{path}": item}}))
+        for key in (f"row:{path}", f"wake:{path}"):
+            with self.subTest(key):
+                (self.root / "decisions").unlink(missing_ok=True)
+                self.assertIn("aged_wait", self.constrained(self.row()))
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.decide(key, "A 案で進めてください")
+                self.assertNotIn("aged_wait", self.constrained(self.row()))
+
+    def test_an_answer_that_arrives_after_the_scan_keeps_the_worktree(self) -> None:
+        self.make_checkout()
+        self.ask(8)
+        scanned = self.constrained(self.row())
+        self.assertIn("aged_wait", scanned)
+        with closing(sqlite3.connect(self.board)) as db, db:
+            db.execute("DELETE FROM commitment")
+        answer = {"id": ASK, "ts": ago(0), "how": "board", "note": "A 案"}
+        (self.root / "answers").write_text(json.dumps(answer) + "\n")
+        output, _ = self.clean(scanned)
+        self.assertRegex(output, "WORKTREE KEPT -> .*待機中")
+        self.assertTrue(self.checkout.exists())
+
     def test_an_unanswered_question_about_removing_the_worktree_keeps_it(self) -> None:
         item = {
             "text": "削除してよいか",
@@ -241,7 +276,7 @@ class AgedWaitTests(unittest.TestCase):
                 )
                 self.assertEqual("aged_wait" in self.constrained(self.row()), qualifies)
 
-    def clean(self, *, comment: str = "") -> tuple[str, list[dict]]:
+    def clean(self, scanned: dict | None = None, *, comment: str = "") -> tuple[str, list[dict]]:
         """Run the cleanup on the temporary checkout; Orca is replaced by one that removes it with git."""
         host = close_tabs.OrcaTabs("fixture-orca")
         args, listed = self.args(), self.root / aged_waits.LIST_NAME
@@ -278,7 +313,7 @@ class AgedWaitTests(unittest.TestCase):
             return real_check(target, *options)
 
         real_check = pr_cleanup.run_check
-        row = self.constrained(self.row())
+        row = scanned or self.constrained(self.row())
         with (
             patch.object(host, "run", side_effect=orca),
             patch.object(host, "terminals", return_value=[]),
@@ -307,7 +342,7 @@ class AgedWaitTests(unittest.TestCase):
                 "path": str(self.checkout),
                 "branch": "lane",
                 "head": head,
-                "sessions": [SESSION],
+                "sessions": [LISTED_SESSION],
             },
         )
         self.assertIn("A と B のどちらにしますか？", recorded[0]["waiting_for"])
@@ -326,19 +361,21 @@ class AgedWaitTests(unittest.TestCase):
                 "uncommitted",
                 lambda: (self.checkout / "note.txt").write_text("x"),
                 lambda: (self.checkout / "note.txt").unlink(),
+                "uncommitted",
             ),
             (
                 "ignored database",
                 lambda: (self.checkout / "data.sqlite3").write_text("x"),
                 lambda: (self.checkout / "data.sqlite3").unlink(),
+                "data.sqlite3",
             ),
-            ("pushed but not in main", commit, lambda: None),
+            ("pushed but not in main", commit, lambda: None, "origin/HEAD"),
         )
-        for name, change, undo in cases:
+        for name, change, undo, reason in cases:
             with self.subTest(name):
                 change()
                 output, _ = self.clean()
-                self.assertIn("WORKTREE KEPT", output)
+                self.assertRegex(output, f"WORKTREE KEPT -> .*{reason}")
                 self.assertTrue(self.checkout.exists())
                 self.assertFalse((self.root / aged_waits.LIST_NAME).exists())
                 undo()
@@ -348,7 +385,7 @@ class AgedWaitTests(unittest.TestCase):
         for comment in ("残す", "保留: 日程の指示"):
             with self.subTest(comment):
                 output, _ = self.clean(comment=comment)
-                self.assertIn("WORKTREE KEPT", output)
+                self.assertRegex(output, "WORKTREE KEPT -> .*保持")
                 self.assertTrue(self.checkout.exists())
 
     def test_the_report_counts_folders_orca_does_not_list(self) -> None:
