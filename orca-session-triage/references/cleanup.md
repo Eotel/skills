@@ -26,6 +26,26 @@ follow-ups, holds, and asks keep their worktrees out of `--rm-specs` and
 rechecks holds after inspecting the Run. The target Mac asks the initiating
 process to recheck the board before archiving records or removing a worktree.
 
+`--close-finished` also removes a worktree on this Mac whose last conversation
+and every unanswered ask it sent are over seven days old, when its class is
+`waiting` or a question about it is unanswered, and it has no PR. The time the
+hourly tab presented a question does not count: it lists old waits again. `scripts/aged_waits.py` holds the
+conditions. The worktree stays when any of these holds:
+
+- it has uncommitted changes, a commit outside `origin/HEAD`, or a file
+  `rm_check.py` holds;
+- a `lead_decisions.py` answer keeps it, its Orca comment contains 「残す」,
+  「消さない」, 「保留」 or 「待ち」, or a question about removing it is open;
+- an answer to it (an ask, a presented question, `wake:` or `owner:`) arrived in
+  the last seven days, so its agent may still resume;
+- the time of its last conversation or its conversation ID is unknown. A stopped
+  terminal alone never qualifies.
+
+Before the removal, cleanup appends the conversation IDs, what the worktree
+waited on, its branch and HEAD to `aged-waits.jsonl` beside `--state-file`, and
+prints `WORKTREE LISTED -> path`. An answer that arrives later wakes no agent:
+recreate the worktree at the same path and resume the listed conversation.
+
 `--close-finished` has a 600-second budget (`--cleanup-budget` overrides it).
 On expiration it reports the uninspected worktrees and any interrupted check.
 The next pass prioritizes the uninspected worktrees, then rechecks the

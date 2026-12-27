@@ -3476,7 +3476,9 @@ def board_cleanup_by_row(rows: list[dict], state_file: Path,
 
 
 def check_board_cleanup(row: dict, state_file: Path) -> None:
-    if blockers := board_cleanup_by_row([row], state_file).get(row_identity(row)):
+    waited = {f"{OPEN_BOARD_ITEM}ask {ask}" for ask in (row.get("aged_wait") or {}).get("asks", ())}
+    if blockers := [reason for reason in board_cleanup_by_row([row], state_file).get(row_identity(row), [])
+                    if reason not in waited]:
         raise ValueError("。".join(blockers))
 
 
@@ -3494,6 +3496,7 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     `after`, `discard`, and `compose_down`; a condition's PR is read from GitHub now, its state (or null when it
     cannot be read) in `after_state`.
     """
+    import aged_waits
     import hourly_state
     records = list(lead_decisions.records(decisions_file))
     decisions = lead_decisions.latest(records)
@@ -3507,7 +3510,8 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
     if state.get("presented") and answers_file:
         handoff_asks = hourly_state.bound_asks(lead_decisions.handed_off(lead_decisions.HANDED_OFF_LOG.expanduser()))
         presented_answers = hourly_state.presented_answer_times(state, entries, answers_file, handoff_asks)
-    presented = {key: item.get("owner") for key, item in state.get("presented", {}).items()
+    listed = state.get("presented", {})
+    presented = {key: item.get("owner") for key, item in listed.items()
                  if hourly_state.presented_state(state, key, item, decisions, presented_answers.get(key)) != "settled"}
     lead = (state.get("lead") or {}).get("worktree")
     requests = [(key, request.get("owner")) for key, request in state.get("requests", {}).items()
@@ -3533,12 +3537,23 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
                 if resolved != wt:
                     holds_by_worktree.setdefault((None, resolved), []).append(hold)
     removal_candidates: list[tuple[dict, list[dict]]] = []
+    asks_by_id = {ask.report["id"]: ask for ask in open_asks}
+    waits: list[tuple[dict, aged_waits.Questions]] = []
+    answers = ask_answers(answers_file) if answers_file else {}
+    recent_answers: dict[str, datetime] = {}
+    for answer_id, answer in answers.items():
+        if (at := parse_time(answer["at"])) and at >= now - aged_waits.AGE:
+            ask_id = answer_id.partition(":")[0]
+            recent_answers[ask_id] = max(at, recent_answers.get(ask_id, EPOCH))
+    recently_answered = [(item, recent_answers[item["id"]]) for item in entries
+                         if item.get("kind") == "ask" and item.get("id") in recent_answers]
 
     def moment(at: str) -> datetime:
         return lead_decisions.moment(at) or EPOCH
 
     for row in rows:
         restore_cleanup_row(row)
+        row.pop("aged_wait", None)
         environment = row.get("environment")
         if environment:
             names = {row_identity(row), row_name(row), f"{environment}::{row.get('repo')}/{Path(row['path']).name}"}
@@ -3558,11 +3573,34 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
         if row.get("scanned_at") and not row.get("agent_ownership_observed"):
             blockers.append("構造化セッションの情報がない走査です。再走査してください")
         blockers.extend(f"未解決の request {key} の owner" for key, owner in requests if owner == row_identity(row))
-        question_blockers = [f"提示済み・未回答 {key}" for key, owner in presented.items()
-                             if presented_for_row(key, owner, names, row)]
+        questions = aged_waits.Questions([
+            aged_waits.Question(f"提示済み・未回答 {key}", None, str(listed[key].get("text") or ""), presented=True)
+            for key, owner in presented.items() if presented_for_row(key, owner, names, row)])
+        row_keys = {form for key, item in listed.items() if presented_for_row(key, item.get("owner"), names, row)
+                    for form in hourly_state.key_forms(key)}
+        waking = tuple(f"{kind}:{name}" for kind in ("wake", "owner") for name in names)
+        questions.answered_at.extend(filter(None, [
+            *(at for item, at in recently_answered if ask_targets(item, row, tabs, tabs_in_scan)),
+            *(parse_time(item.decided_at) for key, item in decisions.items()
+              if key in row_keys or key in waking or key.startswith(tuple(f"{prefix}::" for prefix in waking))),
+            *(parse_time(question.get("answered_at")) for question in state.get("questions", {}).values()
+              if not row_keys.isdisjoint((question["decision"], *question.get("covers", ())))),
+            *(at for key, at in presented_answers.items() if key in row_keys)]))
+        removal_asked = [question.blocker for question in questions.asked
+                         if question.blocker.startswith("提示済み・未回答 remove:")]
         for ask in open_asks:
             if ask_targets(ask.report, row, tabs, tabs_in_scan):
-                question_blockers.append(f"開いた ask {ask.report['id']}")
+                questions.asked.append(aged_waits.Question(f"開いた ask {ask.report['id']}", ask.at,
+                                                           str(ask.report.get("text") or "")))
+        question_blockers = [question.blocker for question in questions.asked]
+        for reason in board_blockers:
+            if reason.startswith(f"{OPEN_BOARD_ITEM}ask "):
+                board_id = reason.removeprefix(f"{OPEN_BOARD_ITEM}ask ")
+                known = asks_by_id.get(board_id.removeprefix("ask:"))
+                questions.asked.append(aged_waits.Question(
+                    reason, known.at if known else None, str(known.report.get("text") or "") if known else "", board_id))
+        if not removal_asked:
+            waits.append((row, questions))
         if question_blockers:
             blockers.extend(question_blockers)
             protect_pending_questions(row, question_blockers)
@@ -3725,6 +3763,9 @@ def with_cleanup_constraints(rows: list[dict], state_file: Path, decisions_file:
             row["removal_candidates"] = candidates
         else:
             row.pop("removal_candidates", None)
+    for row, questions in waits:
+        if wait := aged_waits.find(row, now, questions, decisions.values()):
+            row["aged_wait"] = wait
     return rows
 
 
@@ -5460,12 +5501,13 @@ def close_finished(rows: list[dict], args: argparse.Namespace) -> int:
     completed_worktrees = []
     for row in rows:
         worktree_candidate = (row.get("orca_identity") and not row.get("main") and not row.get("automation_blocker")
-                              and (pr_cleanup.completed_pr(row) or pr_cleanup.removable_finished(row)))
+                              and (pr_cleanup.completed_pr(row) or pr_cleanup.removable_finished(row)
+                                   or bool(row.get("aged_wait"))))
         finished = ((row.get("verdict") or {}).get("class") or row["class"]) == "finished"
         shell_checkout = row.get("main") and row.get("reasons") == [NO_SESSION_REASON] and close_candidates(row)
         if not (worktree_candidate or finished or shell_checkout):
             continue
-        if board_blockers := row.get("board_cleanup_blockers"):
+        if (board_blockers := row.get("board_cleanup_blockers")) and not row.get("aged_wait"):
             print(f"{row_identity(row)}: {'。'.join(board_blockers)}", file=sys.stderr)
             continue
         if worktree_candidate:
