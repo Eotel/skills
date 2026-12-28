@@ -4500,7 +4500,9 @@ def add_inactive_tabs(rows: list[dict], terminals: list[dict], screens: Screens,
         elif handles:
             candidates.append((row, handles))
     missing = {handle for _, handles in candidates for handle in handles if (None, handle) not in screens}
-    observed = {**screens, **read_screens(orca, [connected[handle] for handle in missing])}
+    observed = screens
+    if missing:
+        observed = {**screens, **read_screens(orca, [connected[handle] for handle in missing])}
     for row, handles in candidates:
         row["inactive_tabs"] = {handle: inactive_screen(observed.get((None, handle))) for handle in handles}
 
