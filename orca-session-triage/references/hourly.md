@@ -350,9 +350,22 @@ For an individual read, `inbox_read.py open-asks --out FILE`,
 SCAN_JSON --out FILE` publish complete JSON atomically without stdout.
 `open-asks --out` implies JSON. `stale-asks --summary` is a separate text mode.
 To inspect saved results, run `scripts/hourly_read.py show NAME [--state STATE] [--key KEY]`.
-The commands at the end of the report specify the run directory with `--dir`.
+Completion lines use filenames relative to the run directory shown at the top.
+Run the two assignments at the end of the report once, then copy the command
+after `|` to inspect a saved file from that run with `--dir`.
 Without it, `show` uses the current run. Each line gives the key, state, JST
 timestamp if recorded, and the first 160 characters.
+For `ui-server-waits`, `tracker-gaps`, `project-exceptions`, and `unanswered`,
+use the same command. The first line lists new and gone keys when the run
+recorded them. Use `scripts/hourly_read.py show customer-reply-candidates --key KEY`
+to see the full saved draft, answer, and presentation history for one issue.
+`show unanswered` counts settled decisions. Use `--state settled` for their
+answers or `--key KEY` for one decision.
+
+`scripts/scan_sessions.py --summary` lists unfinished local worktrees with connected
+tabs and no observed Claude or Codex process in the worktree. The screen state,
+latest reply, and open questions or holds help identify which tabs need attention.
+Older scans without process observations cannot supply this list.
 
 `cleanup_hourly_tabs.py` checks Orca's run, terminal and agent records before closing previous
 scheduled tabs. Each per-tab `keep` or `closed` line includes the run's scheduled

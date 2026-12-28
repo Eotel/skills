@@ -1837,7 +1837,8 @@ def clock_seconds(value: str) -> float | None:
         return None
 
 
-def worktree_processes(paths: list[str], cpu_file: Path, now: float) -> dict[str, list[WorktreeProcess]]:
+def worktree_processes(paths: list[str], cpu_file: Path, now: float, *,
+                       agent_running: dict[str, bool] | None = None) -> dict[str, list[WorktreeProcess]]:
     """The processes of wait loops, timed waits, and agents' background jobs in each local worktree: by
     rm_check.py's rule (current directory or command inside it), those whose job a `sleep` or a shell running a
     command line or script started (see waits and job_root), and the children they started anywhere.
@@ -1849,6 +1850,12 @@ def worktree_processes(paths: list[str], cpu_file: Path, now: float) -> dict[str
     cwds = rm_check.process_cwds(table) if table else None
     if not paths or not table or cwds is None:
         return {}
+    if agent_running is not None and cwds:
+        agents = {pid for pid, (_, command) in table.items() if agent_cli(command)}
+        if agents <= cwds.keys():
+            directories = {cwds[pid] for pid in agents}
+            for path in paths:
+                agent_running[path] = any(cwd == path or cwd.startswith(path.rstrip("/") + "/") for cwd in directories)
     readers = rm_check.output_readers()
     found = {}
     for path in paths:
@@ -4465,6 +4472,41 @@ def write_review_queue(path: str, rows: list[dict], verdicts: dict | None = None
     write_json_atomically(target, payload)
 
 
+def inactive_screen(screen: dict | None) -> str:
+    if screen is None:
+        return "取得失敗"
+    lines = [line.strip() for line in screen_lines(rendered(screen) or {}) if line.strip()]
+    if not lines:
+        return "未描画"
+    text = "\n".join(lines)
+    if "belongs to another account" in text:
+        return "別のアカウントの選択画面"
+    if "Not logged in" in text or "token revoked" in text:
+        return "未ログイン"
+    return "シェル" if lines[-1] in BARE_PROMPTS or lines[-1].startswith("❯") else "不明"
+
+
+def add_inactive_tabs(rows: list[dict], terminals: list[dict], screens: Screens,
+                      agent_running: dict[str, bool], orca: str) -> None:
+    connected = {t["handle"]: t for t in terminals
+                 if not t.get("_environment") and t.get("connected") and t.get("handle")}
+    candidates = []
+    for row in rows:
+        if row.get("environment") or row.get("claude_sessions") or agent_running.get(row["path"]):
+            continue
+        handles = [t["handle"] for t in row["terminals"] if t.get("handle") in connected]
+        if handles and row["path"] not in agent_running:
+            row["inactive_tabs"] = None
+        elif handles:
+            candidates.append((row, handles))
+    missing = {handle for _, handles in candidates for handle in handles if (None, handle) not in screens}
+    observed = screens
+    if missing:
+        observed = {**screens, **read_screens(orca, [connected[handle] for handle in missing])}
+    for row, handles in candidates:
+        row["inactive_tabs"] = {handle: inactive_screen(observed.get((None, handle))) for handle in handles}
+
+
 def print_summary(rows: list[dict], verdicts: dict, *, force_review: bool = False,
                   scan_file: Path | None = None, decisions_file: Path = LEAD_DECISIONS) -> None:
     # The class --rows --class keeps (the verdict's, else the scan's), with the scan's own count where it differs.
@@ -4477,6 +4519,20 @@ def print_summary(rows: list[dict], verdicts: dict, *, force_review: bool = Fals
     for row in queue:
         print(f"  {row['repo']}/{Path(row['path']).name} [{row['class']}]")
     finished = [row for row in rows if ((row.get("verdict") or {}).get("class") or row["class"]) == "finished"]
+    checked = [row for row in rows if "inactive_tabs" in row
+               and ((row.get("verdict") or {}).get("class") or row["class"]) != "finished"]
+    inactive = [row for row in checked if row["inactive_tabs"]]
+    if len(checked) != len(inactive):
+        print("プロセス情報が不足しているため、一部の作業場で Claude・Codex の稼働状況を判定できません。")
+    if inactive:
+        print(f"接続中のタブがあり Claude・Codex のプロセスがない作業場（この Mac）: {len(inactive)}")
+    for row in inactive:
+        states = "、".join(f"{handle} {state}" for handle, state in row["inactive_tabs"].items())
+        said = final_message(row)
+        waits = [reason for reason in row.get("cleanup_blockers") or []
+                 if reason.startswith(("開いた ask ", f"{OPEN_BOARD_ITEM}ask ", "保留中:", "提示済み・未回答"))]
+        print(f"  {row['repo']}/{Path(row['path']).name} | {states} | {jst_timestamp(said['at']) or '-'} "
+              f"{' '.join(said['text'].split())[:80] or '-'} | {' '.join('、'.join(waits).split()) or '-'}")
     open_pr_cleanup = [row for row in rows if row.get("open_pr_cleanup")]
 
     if any(row.get("environment") and not removal_blocker(row)
@@ -5227,8 +5283,9 @@ def main(argv: list[str] | None = None) -> int:
     # Orca state read from files has no live tabs to read.
     screens = {} if args.ps_json else read_screens(args.orca, screen_targets(worktrees, terminals, set(codex)))
     claude_root = str(Path(args.claude_projects).expanduser())
+    agent_running: dict[str, bool] = {}
     processes = {} if args.ps_json else worktree_processes(
-        [w["path"] for w in worktrees if not w.get("_environment")], Path(PROCESS_CPU).expanduser(), time.time())
+        list(local.values()), Path(PROCESS_CPU).expanduser(), time.time(), agent_running=agent_running)
     live_sessions: dict[str, list[dict]] = {}
     live = {} if args.ps_json else running_claude_transcripts(
         list(local.values()), claude_session_dirs(), claude_root, process_table(), process_cwds,
@@ -5287,6 +5344,9 @@ def main(argv: list[str] | None = None) -> int:
         rows = with_automation_workspaces(rows, args.orca, worktrees=worktrees, terminals=terminals, screens=screens)
     rows = with_verdicts(rows, verdicts)
     rows = constrain(rows, known_tabs)
+    if not args.ps_json:
+        agent_running.update(dict.fromkeys(live, True))
+        add_inactive_tabs(rows, terminals, screens, agent_running, args.orca)
     for row in rows:
         decision = row.get("removal_decision") or {}
         if row.get("environment") or not decision.get("allows_removal") or not decision.get("restore_nested"):
