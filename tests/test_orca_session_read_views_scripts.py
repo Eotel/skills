@@ -32,6 +32,7 @@ class ReadViews(unittest.TestCase):
         self.assertIn("new", lines[0])
         self.assertIn("UI-2", lines[0])
         self.assertIn("api", lines[1])
+        self.assertNotIn("UI-2", self.show("ui-server-waits", [], "--key", "UI-1"))
         gaps = {"gaps": [{"key": "A", "state": "open", "title": "first"}, {"key": "B", "title": "second"}]}
         self.assertIn("first", self.show("tracker-gaps", gaps, "--state", "open"))
         self.assertNotIn("second", self.show("tracker-gaps", gaps, "--key", "A"))
@@ -39,6 +40,7 @@ class ReadViews(unittest.TestCase):
         self.assertIn("late", self.show("project-exceptions", portfolio))
         decisions = {"unanswered": [{"decision": "ask-A"}], "settled": [{"decision": "B", "answer": {"answer": "ok"}}]}
         self.assertIn("ask-A", self.show("unanswered", decisions))
+        self.assertNotIn("ok", self.show("unanswered", decisions))
         self.assertIn("ok", self.show("unanswered", decisions, "--state", "settled"))
 
     def test_only_the_requested_queue_item_is_shown_in_full(self) -> None:
@@ -51,24 +53,27 @@ class ReadViews(unittest.TestCase):
         for value in (reply, "approved", "shown", "prior", "ready"):
             self.assertIn(value, shown)
         self.assertNotIn("private", shown)
+        self.assertFalse(self.show("customer-reply-candidates", data, "--key", "A", "--state", "pending"))
         self.assertNotIn(reply, self.show("customer-reply-candidates", data))
 
     def test_summary_distinguishes_shell_tabs_from_running_agents(self) -> None:
-        names = ("shell", "busy", "detached", "other")
+        names = ("shell", "busy", "detached", "live", "done", "other")
         rows: list[dict] = [{"path": f"/w/{name}", "repo": "app", "class": "working", "terminals": [{"handle": name}]}
                             for name in names]
         rows[0].update(orca_message={"at": "2026-12-01T01:00:00Z", "text": "last\nreply"},
                        cleanup_blockers=["開いた ask id1", "保留中: time"])
         rows[-1].update(environment="remote")
+        rows[3].update(claude_sessions=[{"id": "current"}])
+        rows[4].update(verdict={"class": "finished"}, cleanup_blockers=["保留中: time"])
         tabs = [{"handle": name, "connected": name != "detached"} for name in names]
         screens: scan.Screens = {(None, name): {"source": "screen", "tail": ["❯"]} for name in names}
         table = {1: (0, "zsh"), 2: (1, "node /bin/codex.js")}
-        absent: set[str] = set()
+        running: dict[str, bool] = {}
         with patch.object(scan.rm_check, "process_table", return_value=table), \
-                patch.object(scan.rm_check, "process_cwds", return_value={1: "/w/shell", 2: "/w/busy"}), \
+                patch.object(scan.rm_check, "process_cwds", return_value={1: "/w/shell", 2: "/w/busy/src"}), \
                 patch.object(scan.rm_check, "output_readers", return_value=set()):
-            scan.worktree_processes([row["path"] for row in rows], self.root / "cpu", 0, without_agent=absent)
-        scan.add_inactive_tabs(rows, tabs, screens, absent, "orca")
+            scan.worktree_processes([row["path"] for row in rows], self.root / "cpu", 0, agent_running=running)
+        scan.add_inactive_tabs(rows, tabs, screens, running, "orca")
         with redirect_stdout(io.StringIO()) as out:
             scan.print_summary(rows, {})
         line, = [line for line in out.getvalue().splitlines() if "シェル" in line]
@@ -77,3 +82,15 @@ class ReadViews(unittest.TestCase):
         self.assertNotIn("app/busy", out.getvalue())
         self.assertNotIn("app/detached", out.getvalue())
         self.assertNotIn("app/other", out.getvalue())
+
+    def test_missing_agent_cwd_does_not_report_a_stopped_worktree(self) -> None:
+        running: dict[str, bool] = {}
+        with patch.object(scan.rm_check, "process_table", return_value={1: (0, "zsh"), 2: (1, "claude")}), \
+                patch.object(scan.rm_check, "process_cwds", return_value={1: "/w/app"}), \
+                patch.object(scan.rm_check, "output_readers", return_value=set()):
+            scan.worktree_processes(["/w/app"], self.root / "cpu", 0, agent_running=running)
+        rows = [{"path": "/w/app", "class": "working", "terminals": [{"handle": "tab"}]}]
+        scan.add_inactive_tabs(rows, [{"handle": "tab", "connected": True}], {}, running, "orca")
+        with redirect_stdout(io.StringIO()) as out:
+            scan.print_summary(rows, {})
+        self.assertIn("判定できません", out.getvalue())

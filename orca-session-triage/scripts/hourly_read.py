@@ -301,11 +301,13 @@ def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | No
         for item in data["gaps"] if isinstance(data, dict) else data:
             state = "ignored" if item.get("ignored") else item.get("state") or "-"
             detail = item.get("title") or item.get("text") or item["key"]
-            yield item["key"], name, state, item.get("since"), f"{detail} | {item.get('missing') or '-'}"
+            missing = "・".join(map(str, item.get("missing") or []))
+            yield item["key"], name, state, item.get("since"), f"{detail} | {missing or '-'}"
     elif name == "project-exceptions":
         for item in data["projects"]:
+            counts = "・".join(f"{key} {count}" for key, count in (item.get("counts") or {}).items())
             yield item["name"], "projects", item.get("status") or "-", data.get("at"), (
-                f"{item.get('reason') or '-'} | {item.get('counts') or {}}")
+                f"{item.get('reason') or '-'} | {counts or '-'}")
         for item in data["unmatched"]:
             yield item["id"], "unmatched", "unmatched", item.get("since"), item.get("title") or item["id"]
     elif name == "unanswered":
@@ -344,8 +346,12 @@ def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | No
 
 
 def saved_commands(directory: Path, *, available_only: bool = True) -> str:
-    return "\n".join(f"{shape} | " + shlex.join([str(Path(__file__).resolve()), "show", name, "--dir", str(directory)])
-                     for name, shape in SAVED_RESULTS.items() if not available_only or (directory / f"{name}.json").is_file())
+    commands = [f'{shape} | "$hourly_read" show {name} --dir "$hourly_dir"'
+                for name, shape in SAVED_RESULTS.items() if not available_only or (directory / f"{name}.json").is_file()]
+    if not commands:
+        return ""
+    return "\n".join([f"hourly_read={shlex.quote(str(Path(__file__).resolve()))}",
+                      f"hourly_dir={shlex.quote(str(directory))}", *commands])
 
 
 def has_partial_asana_output(directory: Path, record: dict) -> bool:
@@ -825,13 +831,16 @@ def read_failed(result: dict) -> bool:
     return result["exit_code"] != 0 and result.get("outcome") != "drift"
 
 
-def print_completion(result: dict, emit: Callable[[str], None] = print, gh_warning: str | None = None) -> None:
+def print_completion(result: dict, emit: Callable[[str], None] = print, gh_warning: str | None = None,
+                     *, directory: Path | None = None) -> None:
     if result["name"] in GH_READS:
         result["gh_warning"] = gh_warning
     drift = topic_drift_count(result)
     result["outcome"] = "drift" if drift else None
-    details = [str(field) for field in (result.get("result") or result.get("stdout"), result.get("error"))
-               if field]
+    artifact = result.get("result") or result.get("stdout")
+    if artifact and directory and Path(artifact).parent == directory:
+        artifact = Path(artifact).name
+    details = [str(field) for field in (artifact, result.get("error")) if field]
     if warning := result.get("gh_warning"):
         details.append(warning)
     outcome = (f"食い違い {drift} 件（読み取りは成功）" if drift
@@ -1274,8 +1283,11 @@ def main(argv: list[str] | None = None) -> int:
                 if isinstance(results, list):
                     for result in results:
                         if result.get("name") == args.name and (changes := result.get("changes")):
-                            parts = [f"{kind} {len(changes[kind])}: {' | '.join(changes[kind]) or '-'}"
-                                     for kind in ("new", "gone") if kind in changes]
+                            parts = []
+                            for kind in ("new", "gone"):
+                                if kind in changes:
+                                    keys = [key for key in changes[kind] if args.key in (None, key)]
+                                    parts.append(f"{kind} {len(keys)}: {' | '.join(keys) or '-'}")
                             if parts:
                                 print(" / ".join(parts))
             if args.name == "customer-reply-candidates" and args.key:
@@ -1287,9 +1299,16 @@ def main(argv: list[str] | None = None) -> int:
                                           candidate_base_kind(item.get("kind") or "")):
                             print(json.dumps(item, ensure_ascii=False, indent=2))
                     return 0
+            summarize_settled = args.name == "unanswered" and args.state is None and args.key is None
+            settled = 0
             for key, section, state, at, text in saved_lines(args.name, saved):
+                if summarize_settled and section == "settled":
+                    settled += 1
+                    continue
                 if args.state in (None, section, state) and (args.key is None or args.key == key):
                     print(f"{key} | {state} | {scan_sessions.jst_timestamp(at) or '-'} | {' '.join(text.split())[:160]}")
+            if summarize_settled:
+                print(f"settled: {settled}（回答の表示は --state settled または --key KEY）")
             return 0
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
             print(f"hourly read show: {args.name}: {error}", file=sys.stderr)
@@ -1324,8 +1343,9 @@ def main(argv: list[str] | None = None) -> int:
             latest.replace(root / "current")
         results_path = directory / "results.json"
         footer = f"results: {results_path}（命令ごとの記録の配列。各記録の鍵: {'・'.join(RECORD_KEYS)}）"
-        remaining = SUMMARY_BYTES - len((footer + "\n").encode()) - 128 - len(
-            saved_commands(directory, available_only=False).encode())
+        cleanup_note = f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）"
+        reserved = "\n".join([saved_commands(directory, available_only=False), cleanup_note, footer, ""])
+        remaining = SUMMARY_BYTES - len(reserved.encode()) - 128
         omitted = 0
 
         def emit(message: str) -> None:
@@ -1354,7 +1374,7 @@ def main(argv: list[str] | None = None) -> int:
             for result in results:
                 print_read(result, now, emit)
             print(saved_commands(directory))
-            print(f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）")
+            print(cleanup_note)
             print(footer, flush=True)
             start_cleanup(args, source, directory)
             return int(any(read_failed(result) for result in results))
@@ -1375,7 +1395,7 @@ def main(argv: list[str] | None = None) -> int:
             for _ in tasks:
                 result = completed.get().result()
                 finished[result["name"]] = result
-                print_completion(result, emit, gh_warning)
+                print_completion(result, emit, gh_warning, directory=directory)
                 if result["name"] == "open-asks":
                     for task in tasks:
                         if task.name in reads_answers:
@@ -1438,7 +1458,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"標準出力の上限により {omitted} 行省略。詳細は results の JSON を参照してください。")
         print(saved_commands(directory))
         if cleanup_source is not None:
-            print(f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）")
+            print(cleanup_note)
         print(footer, flush=True)
         if cleanup_source is not None:
             start_cleanup(args, cleanup_source, directory)
