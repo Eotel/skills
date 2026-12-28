@@ -59,7 +59,11 @@ SAVED_RESULTS = {
     "stale-asks": "list / id・state・since・question",
     "pending": "dict / 区分ごとの id・state・since・question",
     "asana99-status": "list / url・github.state・task",
-    "customer-reply-candidates": "dict / keys・rows・queue・summary",
+    "customer-reply-candidates": "dict / keys・rows・queue・summary（--key 課題キー で保存内容の全文を表示）",
+    "ui-server-waits": "list / key・title・server",
+    "tracker-gaps": "dict / gaps の key・state・since・title",
+    "project-exceptions": "dict / projects・unmatched",
+    "unanswered": "dict / unanswered・settled の decision・answer",
     "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
     "cleanup-ask": "dict / indefinite_retain・unanswered_removal・kept_worktrees",
 }
@@ -290,6 +294,28 @@ def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | No
         else:
             for key in data["keys"]:
                 yield key, "keys", "candidate", "-", key
+    elif name == "ui-server-waits":
+        for item in data:
+            yield item["key"], name, "waiting", None, f"{item['server']} | {item['title']}"
+    elif name == "tracker-gaps":
+        for item in data["gaps"] if isinstance(data, dict) else data:
+            state = "ignored" if item.get("ignored") else item.get("state") or "-"
+            detail = item.get("title") or item.get("text") or item["key"]
+            yield item["key"], name, state, item.get("since"), f"{detail} | {item.get('missing') or '-'}"
+    elif name == "project-exceptions":
+        for item in data["projects"]:
+            yield item["name"], "projects", item.get("status") or "-", data.get("at"), (
+                f"{item.get('reason') or '-'} | {item.get('counts') or {}}")
+        for item in data["unmatched"]:
+            yield item["id"], "unmatched", "unmatched", item.get("since"), item.get("title") or item["id"]
+    elif name == "unanswered":
+        for item in data["unanswered"]:
+            asking = "、".join(f"{ask['by']} ({ask['at']})" for ask in item.get("asking") or [])
+            yield item["decision"], name, name, item.get("handed_off_at"), asking or "-"
+        for item in data["settled"]:
+            answer = item["answer"]
+            yield item["decision"], "settled", "settled", answer.get("decided_at") or answer.get("ts"), (
+                str(answer.get("answer") or answer))
     elif name == "asana99-status":
         for item in data:
             github = item.get("github") or {}
@@ -1243,6 +1269,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"cleanup-ask: 片付けの結果を確認してください | {cleanup_result}", file=sys.stderr)
                 return 1
         try:
+            if args.name in ("ui-server-waits", "tracker-gaps"):
+                results = scan_sessions.read_json_file(directory / "results.json")
+                if isinstance(results, list):
+                    for result in results:
+                        if result.get("name") == args.name and (changes := result.get("changes")):
+                            parts = [f"{kind} {len(changes[kind])}: {' | '.join(changes[kind]) or '-'}"
+                                     for kind in ("new", "gone") if kind in changes]
+                            if parts:
+                                print(" / ".join(parts))
+            if args.name == "customer-reply-candidates" and args.key:
+                queue = json.loads(saved.read_text(encoding="utf-8")).get("queue", [])
+                matches = [item for item in queue if item["key"] == args.key]
+                if matches:
+                    for item in matches:
+                        if args.state in (None, item.get("status"), item.get("kind"),
+                                          candidate_base_kind(item.get("kind") or "")):
+                            print(json.dumps(item, ensure_ascii=False, indent=2))
+                    return 0
             for key, section, state, at, text in saved_lines(args.name, saved):
                 if args.state in (None, section, state) and (args.key is None or args.key == key):
                     print(f"{key} | {state} | {scan_sessions.jst_timestamp(at) or '-'} | {' '.join(text.split())[:160]}")
