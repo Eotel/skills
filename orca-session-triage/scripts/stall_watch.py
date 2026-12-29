@@ -82,7 +82,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -1314,17 +1314,59 @@ def saved_items(path: Path) -> list[dict]:
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
 
-def backlog_topics(path: str, deadline: float) -> set[str]:
+def backlog_topics(path: str, deadline: float) -> set[str] | None:
     remaining = deadline - monotonic()
     if remaining <= 0:
-        return set()
+        return None
     try:
         output = subprocess.run([str(BIN / "topic"), "find", path], capture_output=True, text=True,
                                 check=True, timeout=min(PROBE_TIMEOUT, remaining)).stdout
     except (OSError, subprocess.SubprocessError):
         print(f"stall_watch: {path} の topic を確認できません", file=sys.stderr)
-        return set()
+        return None
     return set(re.findall(r"(?m)^  ([A-Z][A-Z0-9_]*-\d+)（", output))
+
+
+def issue_status(key: str, deadline: float) -> tuple[str, bool]:
+    unknown = (f"{key} 状態は未確認", False)
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return unknown
+    try:
+        output = subprocess.run(["bee", "issue", "view", key, "--json", "status,updated"],
+                                capture_output=True, text=True, check=True, timeout=min(PROBE_TIMEOUT, remaining))
+        issue = json.loads(output.stdout)
+        status, updated = issue["status"], parse(issue["updated"])
+        if not updated or not status["name"]:
+            return unknown
+        return f"{key} {status['name']}（更新 {short(updated)}）", status["id"] == 4
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return unknown
+
+
+def add_idle_status(signals: list[Signal], rows: Sequence[Mapping], records: Records, deadline: float) -> None:
+    lanes = {work_name(row): row for row in rows}
+    issues: dict[int, tuple[list[str], bool]] = {}
+    for index, item in enumerate(signals):
+        if item.signal != "idle_after_report":
+            continue
+        lane = lanes[item.work]
+        last = next(report for report in reversed(lane_reports(lane, records)) if sent_from(report, lane))
+        mentioned = set(re.findall(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*-\d+(?![A-Za-z0-9_])", last.text))
+        linked = backlog_topics(item.path, deadline)
+        if mentioned or linked or linked is None:
+            issues[index] = (sorted(mentioned.union(linked or ())), linked is not None)
+    keys = sorted({key for group, _ in issues.values() for key in group})
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = dict(zip(keys, pool.map(lambda key: issue_status(key, deadline), keys)))
+    for index, (group, known) in issues.items():
+        details = [statuses[key][0] for key in group]
+        if not known:
+            details.append("topic の課題の状態は未確認")
+        elif all(statuses[key][1] for key in group):
+            details.append("課題は完了済み。閉じる候補")
+        item = signals[index]
+        signals[index] = replace(item, reason=item.reason + "。Backlog " + "、".join(details))
 
 
 def backlog_signals(rows: Sequence[Mapping], verdicts: Mapping[str, dict], records: Records, now: datetime,
@@ -1515,6 +1557,7 @@ def run(args: argparse.Namespace) -> int:
     deadline = min(started + BACKLOG_FINISH_BY, monotonic() + BACKLOG_TIMEOUT)
     found.extend(backlog_signals(fresh, verdicts, records, now, deadline))
     new = [item for item in found if key_of(asdict(item)) not in seen]
+    add_idle_status(new, fresh, records, deadline)
     if args.dry_run:
         print(ask_text(new) if new else "新しい合図はありません", f"(scan: {source})", sep="\n")
         report_hook_failures(fresh, now, dry_run=True)

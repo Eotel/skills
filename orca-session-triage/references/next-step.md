@@ -70,7 +70,7 @@ After a new lane takes the work, close the signal with
 (one pair per lane the ask named; a bare name is in the old work's repository
 and on its Mac, else write it as the ask does, `<environment>::repo/name`):
 the new lane then carries the work's recoveries.
-| No error (`idle_after_report`, or `busy_without_progress` whose calls succeed) | read its screen, then continue it with one line, close it, or wait |
+| No error (`idle_after_report`, or `busy_without_progress` whose calls succeed) | Read the screen. For `idle_after_report`, check the Backlog status in the alert and verify any unknown status before deciding whether to resume, close or wait. |
 
 A work recovered twice is not recovered a third time. When its signal says
 「…に立て直した。3 回目はせず、この作業を外して計画を立て直す」, take the work out
