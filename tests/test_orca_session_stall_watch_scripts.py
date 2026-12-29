@@ -894,6 +894,41 @@ class RunTests(unittest.TestCase):
             clock.now.return_value = now
             return stall.main(["run", "--scan", str(self.scan)])
 
+    def test_idle_report_checks_both_linked_and_mentioned_issues_before_suggesting_closure(self) -> None:
+        topic = self.dir / "topic"
+        topic.write_text("#!/bin/sh\ncase \"$2\" in */offline) exit 1 ;; esac\necho '  TEST-2（backlog-post）'\n")
+        topic.chmod(0o755)
+        bee = self.dir / "bee"
+        bee.write_text("""#!/bin/sh
+case "$3" in
+  TEST-1|TEST-2) echo '{"status":{"id":4,"name":"完了"},"updated":"2026-11-16T01:00:00Z"}' ;;
+  TEST-4) echo '{"status":{"id":2,"name":"処理中"},"updated":"2026-11-16T01:00:00Z"}' ;;
+  *) exit 1 ;;
+esac
+""")
+        bee.chmod(0o755)
+        reports = {"finished": "TEST-1 を UTF-8 で保存。ADR-12 GPT-5 指摘 M-2", "unknown": "TEST-3",
+                   "offline": "TEST-1", "partial": "TEST-1・4", "range": "TEST-2〜5",
+                   "summary": "TEST-1・4 完了", "branch": "fix/TEST-4-login を更新。TEST-1 完了",
+                   "slash": "TEST-1/4 を修正", "pair": "TEST-1と4を修正", "large": "TEST-1〜999 完了"}
+        self.inbox.write_text("".join(json.dumps({"id": name, "worktree": name, "kind": "info",
+                              "ts": "2026-11-15T19:22:08+09:00", "text": "作業 " + key}) + "\n"
+                              for name, key in reports.items()))
+        self.scan.write_text(json.dumps([row(name) for name in reports]))
+        with patch.dict(os.environ, {"PATH": f"{self.dir}:{os.environ['PATH']}"}):
+            self.assertEqual(self.run_watch(NOW), 0)
+        reasons = {r["work"]: r["reason"] for r in json.loads(stall.CHECKS.read_text())
+                   if r["signal"] == "idle_after_report"}
+        self.assertIn("TEST-1 完了", reasons["app/finished"])
+        self.assertIn("TEST-2 完了", reasons["app/finished"])
+        self.assertIn("11/16 10:00", reasons["app/finished"])
+        self.assertIn("閉じる候補", reasons["app/finished"])
+        for name in ("unknown", "offline", "large"):
+            self.assertIn("状態は未確認", reasons[f"app/{name}"])
+        for name in ("partial", "range", "summary", "branch", "slash", "pair"):
+            self.assertIn("TEST-4 処理中", reasons[f"app/{name}"])
+        self.assertEqual([key for key, reason in reasons.items() if "閉じる候補" in reason], ["app/finished"])
+
     def test_open_ask_choices_are_not_promises_but_the_same_text_in_another_lane_is(self) -> None:
         said = "2026-11-15T19:22:08+09:00"
         option = "明日の朝に確認します。"
@@ -1097,7 +1132,7 @@ class RunTests(unittest.TestCase):
             return run_command(command, timeout=timeout, **kwargs)
 
         with patch.object(stall, "judge", wraps=stall.judge) as judge, \
-                patch.object(stall, "monotonic", side_effect=[0, 80, 80, 80, 85]), \
+                patch.object(stall, "monotonic", side_effect=[0, 80, 80, 80, 85, 90]), \
                 patch.object(stall.subprocess, "run", side_effect=run_with_backlog_timeout):
             self.assertEqual(self.run_watch(NOW), 0)
 
@@ -1109,7 +1144,7 @@ class RunTests(unittest.TestCase):
 
     def test_backlog_is_skipped_when_core_checks_used_its_budget(self) -> None:
         self.backlog_candidate()
-        with patch.object(stall, "monotonic", side_effect=[0, 91, 91]), \
+        with patch.object(stall, "monotonic", side_effect=[0, 91, 91, 91]), \
                 patch.object(stall.subprocess, "run", wraps=subprocess.run) as run_command:
             self.assertEqual(self.run_watch(NOW), 0)
 

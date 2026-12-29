@@ -12832,6 +12832,69 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_cleanup_records_failure_when_a_scan_path_is_null(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            work = Path(root)
+            source = work / "scan.json"
+            source.write_text('[{"path": null}]')
+            args = Namespace(state_file=work / "state.json", orca="fixture-orca")
+            self.assertEqual(hourly.run_cleanup(args, source, work), 1)
+            result = json.loads((work / "cleanup-result.json").read_text())
+            self.assertEqual(result["exit_code"], 1)
+            self.assertTrue(result["error"])
+
+    def test_cleanup_worker_does_not_run_if_the_parent_never_publishes_running(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source = work / "scan.json"
+            source.write_text("[]")
+            worker = subprocess.run([sys.executable, str(hourly.__file__), "--cleanup-from", str(source), root,
+                                     "--state-file", str(work / "state.json"), "--orca", "fixture-orca"],
+                                    input=b"", capture_output=True, timeout=15)
+            self.assertEqual(worker.returncode, 1)
+            self.assertFalse((work / "cleanup-result.json").exists())
+            self.assertFalse((work / "close-finished.stdout").exists())
+
+    def test_cleanup_wait_reports_a_failed_scan_without_waiting_for_a_worker(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root, redirect_stderr(io.StringIO()) as err:
+            (Path(root) / "results.json").write_text(json.dumps([
+                {"name": "close-finished", "result": None, "error": "skipped: scan failed"}]))
+            self.assertEqual(hourly.main(["show", "cleanup-result", "--dir", root, "--wait", "1"]), 1)
+            self.assertIn("scan failed", err.getvalue())
+
+    def test_cleanup_result_tracks_the_worker_until_it_publishes_the_result(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            result = work / "cleanup-result.json"
+            source = work / "scan.json"
+            source.write_text("[]")
+            args = Namespace(state_file=work / "state.json", orca="fixture-orca")
+            with (work / "state.json.close-finished.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                worker = hourly.start_cleanup(args, source, work)
+                self.addCleanup(worker.wait, timeout=15)
+                running = json.loads(result.read_text())
+                self.assertEqual(running["status"], "running")
+                self.assertTrue(Path(running["log"]).is_file())
+                self.assertGreater(running["started_at"], 0)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(hourly.main(["show", "cleanup-result", "--dir", root, "--wait", "15"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["status"], "skipped")
+            result.write_text(json.dumps({**running, "pid": os.getpid()}))
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(hourly.main(["show", "cleanup-ask", "--dir", root]), 3)
+            self.assertIn("片付けの結果待ち", err.getvalue())
+            with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+                child.wait()
+            result.write_text(json.dumps({**running, "pid": child.pid}))
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(hourly.main(["show", "cleanup-result", "--dir", root]), 1)
+            self.assertIn("失敗", err.getvalue())
+
     def test_cleanup_lock_contention_does_not_publish_a_completed_cleanup_ask(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:

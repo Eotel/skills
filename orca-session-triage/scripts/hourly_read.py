@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 from queue import SimpleQueue
@@ -66,6 +67,7 @@ SAVED_RESULTS = {
     "unanswered": "dict / unanswered・settled の decision・answer",
     "requests-needing-owner": "dict / needs_owner・closed_issues の id・opened_at・original",
     "cleanup-ask": "dict / indefinite_retain・unanswered_removal・kept_worktrees",
+    "cleanup-result": "dict / status・pid・log（実行中）または exit_code・elapsed_seconds",
 }
 LOAD_TIMEOUT_FACTOR = 2.5
 CLOSE_FINISHED_WATCHDOG = 1800
@@ -1184,24 +1186,77 @@ def run_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> int:
             _, summary = write_cleanup_ask(rows, lines, directory, state_file=args.state_file.expanduser())
             print(summary)
             print(workspace_counts(rows, WORKSPACES))
-    except (OSError, ValueError) as error:
+    except Exception as error:
         result.update(exit_code=1, error=str(error))
         print(f"cleanup-ask: {error}", file=sys.stderr)
-    finally:
-        json_output.emit(result, directory / "cleanup-result.json")
+    json_output.emit(result, directory / "cleanup-result.json")
     return result["exit_code"]
 
 
-def start_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> None:
+def start_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> subprocess.Popen[bytes] | None:
     command = [sys.executable, str(Path(__file__).resolve()), "--cleanup-from", str(source), str(directory),
                "--state-file", str(args.state_file.expanduser()), "--orca", args.orca]
     try:
         with (directory / "cleanup-summary.log").open("w", encoding="utf-8") as output:
-            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                             start_new_session=True)
+            worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+                                      start_new_session=True)
+            assert worker.stdin is not None
+            with worker.stdin:
+                json_output.emit({**cleanup_reference(args, source, directory), "status": "running",
+                                  "pid": worker.pid, "started_at": time.time(), "log": output.name},
+                                 directory / "cleanup-result.json")
+                worker.stdin.write(b"1")
+            return worker
     except OSError as error:
         json_output.emit({**dict.fromkeys(RECORD_KEYS), "name": "close-finished", "command": command,
                           "exit_code": 127, "error": str(error)}, directory / "cleanup-result.json")
+        return None
+
+
+def cleanup_status(path: Path, wait: float, *, show_result: bool) -> int | None:
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            results = scan_sessions.read_json_file(path.with_name("results.json"))
+            if isinstance(results, list):
+                for task in results:
+                    if isinstance(task, dict) and task.get("name") == "close-finished" and not task.get("result"):
+                        print(f"片付けは起動していません | {task.get('error')}", file=sys.stderr)
+                        return 1
+            result = None
+        except (OSError, ValueError) as error:
+            print(f"片付けの結果を確認できません | {error}", file=sys.stderr)
+            return 1
+        if isinstance(result, dict) and result.get("status") == "running":
+            pid = result.get("pid")
+            try:
+                if not isinstance(pid, int) or pid <= 0:
+                    raise ProcessLookupError
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                if scan_sessions.read_json_file(path) != result:
+                    continue
+                print(f"片付けに失敗しました。プロセスが終了しています | {result.get('log')}", file=sys.stderr)
+                return 1
+            except PermissionError:
+                pass
+        elif isinstance(result, dict) and isinstance(result.get("exit_code"), int):
+            if not show_result:
+                return None
+            json_output.emit(result)
+            return int(result["exit_code"] != 0)
+        elif result is not None:
+            print(f"片付けの結果を確認できません | {path}", file=sys.stderr)
+            return 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if show_result and result:
+                json_output.emit(result)
+            print(f"片付けの結果待ち | {path}", file=sys.stderr)
+            return 3
+        time.sleep(min(0.25, remaining))
 
 
 def print_scan_recovery(args: argparse.Namespace, root: Path, scan: dict, emit: Callable[[str], None]) -> None:
@@ -1230,6 +1285,7 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--dir", type=Path, help="saved run directory (default: current under --output-root)")
     show.add_argument("--state", help="match the state or section name")
     show.add_argument("--key", help="match a result key")
+    show.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="wait for cleanup-result")
     parser.add_argument("--workspace", default=hourly_runtime.workspace_path(
         os.environ.get("ORCA_WORKTREE_ID") or os.environ.get("ORCA_WORKTREE_PATH")),
         help="the hourly workspace whose old scheduled tabs cleanup may close")
@@ -1254,8 +1310,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.action == "show":
         root = args.output_root.expanduser().resolve()
-        directory = (args.dir or root / "current").expanduser()
+        if not math.isfinite(args.wait) or args.wait < 0 or (args.wait and args.name != "cleanup-result"):
+            parser.error("--wait requires cleanup-result and a nonnegative finite duration")
+        directory = (args.dir or root / "current").expanduser().resolve()
         saved = directory / f"{args.name}.json"
+        cleanup_result = directory / "cleanup-result.json"
+        if args.name == "cleanup-result":
+            return cleanup_status(cleanup_result, args.wait, show_result=True) or 0
+        if args.name == "cleanup-ask" and cleanup_result.exists():
+            if (code := cleanup_status(cleanup_result, 0, show_result=False)) is not None:
+                return code
         if args.name == "cleanup-ask" and args.dir is None:
             latest = max((path for path in root.glob("*/cleanup-ask.json") if not path.parent.is_symlink()),
                          default=None)
@@ -1263,7 +1327,6 @@ def main(argv: list[str] | None = None) -> int:
                 saved = latest
                 print(f"cleanup-ask: {saved}", file=sys.stderr)
         if args.name == "cleanup-ask" and not saved.is_file():
-            cleanup_result = directory / "cleanup-result.json"
             results = scan_sessions.read_json_file(directory / "results.json")
             if isinstance(results, list) and any(
                     isinstance(item, dict) and item.get("name") == "close-finished"
@@ -1317,6 +1380,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--workspace (or ORCA_WORKTREE_ID) and a positive --timeout are required")
     try:
         if args.cleanup_from:
+            if sys.stdin.buffer.read(1) != b"1":
+                return 1
             source, directory = args.cleanup_from
             return run_cleanup(args, source, directory)
         if args.scan_prs:
@@ -1343,7 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
             latest.replace(root / "current")
         results_path = directory / "results.json"
         footer = f"results: {results_path}（命令ごとの記録の配列。各記録の鍵: {'・'.join(RECORD_KEYS)}）"
-        cleanup_note = f"close-finished: {directory / 'cleanup-result.json'}（片付け完了時）"
+        cleanup_note = 'close-finished: "$hourly_read" show cleanup-result --dir "$hourly_dir" --wait 360'
         reserved = "\n".join([saved_commands(directory, available_only=False), cleanup_note, footer, ""])
         remaining = SUMMARY_BYTES - len(reserved.encode()) - 128
         omitted = 0

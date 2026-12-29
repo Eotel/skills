@@ -333,7 +333,13 @@ If Claude Code moves the command to the background, wait for its final
 
 After publishing that line, the reader starts `close-finished` in a separate
 process using the same scan. The `close-finished` record in `results.json` links
-to `cleanup-result.json` for the final exit code and timing. See
+to `cleanup-result.json`. While cleanup runs, the file contains `status: running`,
+the worker PID, start time and log path. The worker replaces it with the final
+exit code and timing. Run
+`"$hourly_read" show cleanup-result --dir "$hourly_dir" --wait 360` to wait
+up to 360 seconds. Exit 3 means the result is pending. Exit 1 means cleanup
+failed to start or finish, or the result could not be read. Exit 0 with
+`status: skipped` means another cleanup held the lock and this run did no cleanup. See
 `cleanup-summary.log` for the summary and
 `close-finished.stdout` for individual outcomes and the deferred count.
 `close-finished.stderr` records exclusions for open board items. The cleanup
@@ -344,8 +350,9 @@ the error in `cleanup-result.json` and does not publish a cleanup ask.
 `cleanup-summary.log` also reports the number of worktrees Orca lists beside the
 number of checkouts under `~/orca/workspaces`. Report both numbers: a checkout
 made with `git worktree add` is missing from Orca's list, and cleanup leaves it.
-`hourly_read.py show cleanup-ask` selects the newest completed cleanup. With
-`--dir` it uses that run and exits 3 for a pending result or lock contention.
+`hourly_read.py show cleanup-ask` reports a running worker before selecting
+the latest completed cleanup. With `--dir` it uses that run and exits 3
+for a pending result or lock contention.
 An overlapping run leaves the previous completed cleanup available. Group the
 remaining requests into one ask for Miura-san and include the recommended
 choice first. See `cleanup.md` for the checks performed before closing tabs or
