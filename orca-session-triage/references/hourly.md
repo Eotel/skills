@@ -106,6 +106,9 @@ with the exact answer and a `send --ask … --decision-from-board` command.
 Questions with unconfirmed delivery remain in the regular list. Confirmed failures
 leave the lead's list when the answer arrives or the lead records it as answered.
 Resending part of an ask requires a `send` release that accepts numbered question references with `--decision-from-board`.
+`stale-asks` and `waiting-list` show confirmed failures under 回答済み・未配信.
+`inbox_read.py claim` refuses questions in that section and prints the resend command.
+When only part of an ask has a confirmed failure, use the question numbers to claim its unanswered questions.
 `scripts/retro.py status --pending` lists undecided proposal IDs, titles, and
 waiting minutes. `~/.agents/skills/adoption-triage/scripts/ledger.py list` prints one proposal per
 line; `list --json` returns `{"items": [...]}`, each keyed by `proposal_id` (its `id` is the

@@ -680,6 +680,21 @@ class UndeliveredAnswer(NamedTuple):
     answer: str
     received_at: str
 
+    def resend(self) -> str:
+        return shlex.join(["send", self.lane, "--ask", ",".join(self.asks), "--decision-from-board"])
+
+
+def undelivered_claims(ids: Iterable[str], failed: Iterable[UndeliveredAnswer]) -> dict[str, str]:
+    cases = [(ref.partition(":"), answer) for answer in failed for ref in answer.asks]
+    blocked = {}
+    for ident in ids:
+        ask, _, part = ident.partition(":")
+        commands = dict.fromkeys(answer.resend() for (base, _, number), answer in cases
+                                 if ask == base and (not part or not number or part == number))
+        if commands:
+            blocked[ident] = "回答済み・未配信。指揮に再送を依頼してください\n" + "\n".join(commands)
+    return blocked
+
 
 def undelivered_answers(entries: list[dict], closed: Collection[str]) -> list[UndeliveredAnswer]:
     notices = {item.get("text") for item in entries if item.get("kind") == "info"
@@ -2093,8 +2108,7 @@ def main(argv: list[str] | None = None) -> int:
             closed = frozenset(answers) | withdrawn
             failed = undelivered_answers(entries, closed) if args.action != "answered" else []
             if args.action == "open-asks" and args.undelivered:
-                pending = [{"asks": item.asks, "answer": item.answer,
-                            "command": shlex.join(["send", item.lane, "--ask", ",".join(item.asks), "--decision-from-board"])}
+                pending = [{"asks": item.asks, "answer": item.answer, "command": item.resend()}
                            for item in failed]
                 if args.json or args.out:
                     json_output.emit(pending, args.out)
@@ -2115,7 +2129,11 @@ def main(argv: list[str] | None = None) -> int:
                                          for key in ids))
                 by = args.by.strip()
                 pane = claimant_pane()
-                permissions = claim_permissions(ids, entries, by, args.since, now=now, claims=claims,
+                blocked = undelivered_claims(ids, failed)
+                for ident, reason in blocked.items():
+                    print(f"inbox-read: claim 拒否 {ident} | {reason}", file=sys.stderr)
+                permissions = claim_permissions((ident for ident in ids if ident not in blocked), entries, by, args.since,
+                                                now=now, claims=claims,
                                                 open_keys=open_keys, take_over=args.take_over)
                 claimed = 0
                 reviews = []
@@ -2144,7 +2162,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"claimed: {claimed} by {by}")
                 for review in reviews:
                     print(json.dumps(review, ensure_ascii=False))
-                return 0 if claimed == len(permissions) else 2 if claimed else 1
+                return 0 if claimed == len(ids) else 2 if claimed else 1
             elif args.action == "answered":
                 already_answered = 0
                 if args.ids is not None:

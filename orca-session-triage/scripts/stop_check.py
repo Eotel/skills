@@ -39,6 +39,7 @@ import re
 import runpy
 import shlex
 import socket
+import sqlite3
 import subprocess
 import sys
 from typing import Any
@@ -693,10 +694,17 @@ def claim_call(hook_input: dict, state_dir: Path, bindings: dict[int, list[str]]
     answers = inbox_read.answer_records(inbox_read.answers_path())
     withdrawn = set(inbox_read.withdrawal_times(entries)) | {key for key, answer in answers.items()
                                                               if answer.get("how") == "triage-notify --withdraws"}
-    open_asks = inbox_read.open_asks(entries, frozenset(answers) | withdrawn)
+    closed = frozenset(answers) | withdrawn
+    wanted = list(dict.fromkeys(key for keys in bindings.values() for key in keys))
+    try:
+        failed = inbox_read.undelivered_answers(entries, closed)
+    except (OSError, sqlite3.Error) as error:
+        return deny([f"ボードの配信結果を照合できません（{error}）"])
+    if blocked := inbox_read.undelivered_claims(wanted, failed):
+        return deny([f"ask {key} | {reason}" for key, reason in blocked.items()])
+    open_asks = inbox_read.unanswered_asks(entries, closed, failed)
     open_keys = inbox_read.open_claim_keys(open_asks)
     superseded = inbox_read.superseded_backlog_asks(entries)
-    wanted = list(dict.fromkeys(key for keys in bindings.values() for key in keys))
     originals = {item["id"]: item for item in previous if item.get("kind") == "ask" and item.get("id")}
     changes = []
     for key in wanted:
