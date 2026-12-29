@@ -98,6 +98,7 @@ from typing import Literal, Protocol
 from urllib.parse import unquote, urlparse
 
 import inbox_read
+from backlog_keys import reported_ranges
 from harness_github import use_harness_account
 from commitment_store import hold_rows, read_document, read_lines
 import scan_sessions as scan
@@ -1352,17 +1353,25 @@ def add_idle_status(signals: list[Signal], rows: Sequence[Mapping], records: Rec
             continue
         lane = lanes[item.work]
         last = next(report for report in reversed(lane_reports(lane, records)) if sent_from(report, lane))
-        mentioned = set(re.findall(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*-\d+(?![A-Za-z0-9_])", last.text))
         linked = backlog_topics(item.path, deadline)
-        if mentioned or linked or linked is None:
-            issues[index] = (sorted(mentioned.union(linked or ())), linked is not None)
+        mentioned = set(linked or ())
+        known = linked is not None
+        for prefix, first, end in reported_ranges(last.text):
+            if prefix in {"UTF", "ISO", "SHA", "RFC", "GPT", "ADR"}:
+                continue
+            if len(first) > 10 or not 0 <= int(end) - int(first) < 50:
+                known = False
+                continue
+            mentioned.update(f"{prefix}-{n}" for n in range(int(first), int(end) + 1))
+        if mentioned or not known:
+            issues[index] = (sorted(mentioned), known)
     keys = sorted({key for group, _ in issues.values() for key in group})
     with ThreadPoolExecutor(max_workers=6) as pool:
         statuses = dict(zip(keys, pool.map(lambda key: issue_status(key, deadline), keys)))
     for index, (group, known) in issues.items():
         details = [statuses[key][0] for key in group]
         if not known:
-            details.append("topic の課題の状態は未確認")
+            details.append("一部の課題の状態は未確認")
         elif all(statuses[key][1] for key in group):
             details.append("課題は完了済み。閉じる候補")
         item = signals[index]

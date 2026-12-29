@@ -45,6 +45,7 @@ from typing import Any
 import unicodedata
 
 import answer_evidence
+from backlog_keys import BACKLOG_KEY, reported_ranges
 from commitment_store import read_document
 import ask_state
 import customer_reply_queue
@@ -80,10 +81,6 @@ def read_json(path: Path) -> object:
 
 
 VERDICT_CLASSES = ("waiting", "blocked", "in_progress", "done_unmerged", "finished")
-KEY_SUFFIX = re.compile(
-    r"([・、〜～~]|[ \t　]+/[ \t　]+|[ \t　]*／[ \t　]*)([0-9]{1,10})(?:[〜～~]([0-9]{1,10}))?"
-    r"(?=[ \t　]*(?:$|[\r\nをはがとのにもでへ→⇒※_・、。！？!?\x60*|()（）「」【】\[\]<>]|[:：/／.,](?![0-9])|／[ \t　]*[0-9]))")
-BACKLOG_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]*-\d+(?![\w-])", re.ASCII)
 
 
 JAPANESE = ("HIRAGANA LETTER", "KATAKANA LETTER", "HALFWIDTH KATAKANA LETTER",
@@ -1023,20 +1020,12 @@ def decide(hook_input: dict, state_dir: str | Path, orca: str = "orca") -> dict[
 
 
 def reported_keys(report: str, expected: list[str]) -> set[str]:
-    found = set(BACKLOG_KEY.findall(report))
-    for match in BACKLOG_KEY.finditer(report):
-        prefix, _, number = match.group().rpartition("-")
-        offset = match.end()
-        while part := KEY_SUFFIX.match(report, offset):
-            offset = part.end()
-            if part[1] not in "〜～~":
-                number = part[2]
-                found.add(f"{prefix}-{number}")
-            if part[1] in "〜～~" or part[3]:
-                end = part[3] or part[2]
-                found.update(key for key in expected if key.startswith(prefix + "-")
-                             and int(number) <= int(key.split("-")[-1]) <= int(end))
-                number = end
+    found = set()
+    for prefix, first, last in reported_ranges(report):
+        found.add(f"{prefix}-{first}")
+        if first != last:
+            found.update(key for key in expected if key.startswith(prefix + "-")
+                         and int(first) <= int(key.split("-")[-1]) <= int(last))
     return found
 
 
