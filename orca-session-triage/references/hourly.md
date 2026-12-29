@@ -102,8 +102,10 @@ already have a lane in the ledger, naming the lane on stderr; `~/.agents/skills/
 <proposal id>` shows a proposal's lane, brief, and whether it is done.
 For the lead, `open-asks --undelivered` lists confirmed Board delivery failures
 with the exact answer and a `send --ask … --decision-from-board` command.
-Only questions awaiting an answer remain in the regular list. Delivery failures
+`watch` reminds the lead once a failure has been pending for 15 minutes.
+Questions with unconfirmed delivery remain in the regular list. Confirmed failures
 leave the lead's list when the answer arrives or the lead records it as answered.
+Resending part of an ask requires a `send` release that accepts numbered question references with `--decision-from-board`.
 `scripts/retro.py status --pending` lists undecided proposal IDs, titles, and
 waiting minutes. `~/.agents/skills/adoption-triage/scripts/ledger.py list` prints one proposal per
 line; `list --json` returns `{"items": [...]}`, each keyed by `proposal_id` (its `id` is the
@@ -832,8 +834,9 @@ once and allow notifications; a request from a terminal tab is refused.
 
 ## 毎時の確認
 
-1. `inbox_read.py open-asks --json`、`lead_decisions.py unanswered`、
-   `hourly_state.py pending` を実行する。指揮の最新の質問と未処理の
+1. `inbox_read.py open-asks --json`、`inbox_read.py open-asks --undelivered`、
+   `lead_decisions.py unanswered`、`hourly_state.py pending` を実行する。
+   未配信の回答は指揮に引き継ぐ。指揮の最新の質問と未処理の
    引き継ぎも照合する。受信箱の既読位置にかかわらず確認する。
 2. `backlog-watch` を毎回一度実行し、「こちらの番」「相手に頼んだのに自分が担当」「返信後も自分が担当」を
    Backlog の最新コメント、担当、関連 PR と作業場に照らす。Orca と GitHub

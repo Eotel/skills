@@ -138,7 +138,9 @@ class AskStateTests(unittest.TestCase):
         partial, unknown, delivered, closed, failed, unreported = ids
         outcomes = ["failed", "unknown", "delivered", "failed", "failed", "failed"]
         reports = [{"id": ask, "kind": "ask", "worktree": "worker", "ts": self.AT,
-                    "questions": [self.question] * (2 if ask == partial else 1)} for ask in ids]
+                    "waits_on": "三浦さん",
+                    "questions": [self.question, {**self.question, "question": "日付を変えますか？"}]
+                    if ask == partial else [self.question]} for ask in ids]
         rows = []
         wording = "修正を続ける\n確認事項を報告する"
         for ask, status in zip(ids, outcomes, strict=True):
@@ -167,6 +169,22 @@ class AskStateTests(unittest.TestCase):
             {"asks": [ref], "answer": wording, "command": f"send worker --ask {ref} --decision-from-board"}
             for ref in (f"{partial}:1", failed)
         ])
+        lines = self.python("import customer_reply_queue as queue; "
+                            "print(*queue.miura_ask_lines(frozenset()), sep='\\n')").stdout
+        self.assertNotIn(failed[:8], lines)
+        self.assertIn(f"{partial[:8]}` worker", lines)
+        self.assertIn("日付を変えますか？", lines)
+        self.assertIn(unknown[:8], lines)
+
+        cursor = self.root / "read-offset"
+        cursor.write_text(str(self.inbox.stat().st_size))
+        self.env["TRIAGE_READ_OFFSET"] = str(cursor)
+        reminder = self.run_tool("inbox_read.py", "watch", "--once", "--remind-after", "0")
+        self.assertEqual(reminder.returncode, 0, reminder.stderr)
+        self.assertIn("回答済み・未配信", reminder.stdout)
+        self.assertIn(f"ask {partial}:1", reminder.stdout)
+        self.assertIn(f"ask {failed}", reminder.stdout)
+        self.assertEqual(self.run_tool("inbox_read.py", "watch", "--once", "--remind-after", "0").stdout, "")
         self.write_lines(self.answers, [*settled, *({"id": ref, "ts": self.AT, "how": "send"}
                                                    for ref in (failed, f"{partial}:1"))])
         retried = self.run_tool("inbox_read.py", "open-asks", "--undelivered", "--json", "--orca", "false")

@@ -678,6 +678,7 @@ class UndeliveredAnswer(NamedTuple):
     asks: list[str]
     lane: str
     answer: str
+    received_at: str
 
 
 def undelivered_answers(entries: list[dict], closed: Collection[str]) -> list[UndeliveredAnswer]:
@@ -691,7 +692,7 @@ def undelivered_answers(entries: list[dict], closed: Collection[str]) -> list[Un
     try:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
             rows = db.execute(
-                "SELECT lane, ask_ids, message, status, json_extract(result, '$.notify_text') "
+                "SELECT lane, ask_ids, message, received_at, status, json_extract(result, '$.notify_text') "
                 "FROM ask_answer_delivery WHERE review IS NULL ORDER BY julianday(received_at) DESC, rowid DESC"
             ).fetchall()
     except sqlite3.OperationalError as error:
@@ -701,7 +702,7 @@ def undelivered_answers(entries: list[dict], closed: Collection[str]) -> list[Un
     asks = {ask.report["id"]: ask for ask in open_asks(entries, frozenset(closed))}
     seen: set[str] = set()
     failed = []
-    for lane, refs, answer, status, notice in rows:
+    for lane, refs, answer, received_at, status, notice in rows:
         pending = []
         for ref in refs.split(","):
             ask_id, _, part = ref.partition(":")
@@ -718,8 +719,12 @@ def undelivered_answers(entries: list[dict], closed: Collection[str]) -> list[Un
                     pending.extend(remaining)
         if (pending and status == "failed" and isinstance(notice, str) and notice in notices
                 and notice.split("\n", 1)[0].endswith("の伺いへの回答を送信できませんでした。")):
-            failed.append(UndeliveredAnswer(pending, lane, answer))
+            failed.append(UndeliveredAnswer(pending, lane, answer, received_at))
     return failed
+
+
+def unanswered_asks(entries: list[dict], closed: frozenset[str], failed: list[UndeliveredAnswer]) -> list[OpenAsk]:
+    return open_asks(entries, closed | {ref for item in failed for ref in item.asks})
 
 
 def open_asks(entries: list[dict], answered: frozenset[str], *, include_superseded: bool = False) -> list[OpenAsk]:
@@ -1847,7 +1852,16 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                 claims = read_claims(claims_path())
                 closed = answered_ids(answers) | withdrawal_times(entries).keys()
                 failed = undelivered_answers(entries, closed)
-                asks = open_asks(entries, closed | {ref for item in failed for ref in item.asks})
+                asks = unanswered_asks(entries, frozenset(closed), failed)
+                reminder_ids = {ask.report["id"] for ask in asks}
+                for item in failed:
+                    refs = ",".join(item.asks)
+                    key = f"board-answer {refs} {item.received_at}"
+                    reminder_ids.add(key)
+                    age = minutes_since(asked_at({"ts": item.received_at}), now)
+                    if age is not None and age >= options.remind_after and key not in reminded:
+                        reminded.add(key)
+                        lines.append(f"回答済み・未配信 {age} min: ask {refs} | {item.lane} | open-asks --undelivered")
                 for ask in asks:
                     claim = ask_claim(ask, claims)
                     if claim:
@@ -1868,7 +1882,7 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                         print(batch_line(batch), flush=True)
                         if options.exit_on_event:
                             last_exit = now.isoformat(timespec="seconds")
-                        save_watch_state(cursor, reminded, announced, {ask.report["id"] for ask in asks}, last_exit,
+                        save_watch_state(cursor, reminded, announced, reminder_ids, last_exit,
                                          position=position)
                     if batch or position != saved:
                         save(cursor, position)
@@ -2088,7 +2102,7 @@ def main(argv: list[str] | None = None) -> int:
                     for item in pending:
                         print(f"回答済み・未配信 {'、'.join(item['asks'])}\n{item['answer']}\n{item['command']}\n")
                 return 0
-            asks = open_asks(entries, closed | {ref for item in failed for ref in item.asks})
+            asks = unanswered_asks(entries, closed, failed)
             open_keys = open_claim_keys(asks)
             claims = {key: claim for key, claim in read_claims(claims_path()).items() if key in open_keys}
             now = datetime.now().astimezone()
