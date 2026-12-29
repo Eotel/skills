@@ -169,6 +169,37 @@ class AskStateTests(unittest.TestCase):
         self.assertIn("未提示 1 件", rendered.stdout)
         resend = f"send worker --ask {partial} --decision-from-board"
         self.assertIn(resend, report.read_text())
+
+        for kind, key in (("handed-off", f"answer:other::{whole}"), ("asked-many", f"answer:other::{whole}"),
+                          ("presented", whole), ("presented-with-owner", partial), ("presented-mixed", self.ASK)):
+            with self.subTest(kind=kind):
+                self.state.unlink(missing_ok=True)
+                self.handed.unlink(missing_ok=True)
+                if kind == "handed-off":
+                    self.write_lines(self.handed, [{"decision": key, "ask_id": whole, "handed_off_at": self.AT}])
+                elif kind == "asked-many":
+                    registered = self.run_tool("hourly_state.py", "asked-many", "--no-comment", stdin=json.dumps({
+                        "row": "/w/other", "decision": key, "final_message": ask["text"], "question": ask["text"],
+                        "header": self.question["header"], "asked_at": self.AT,
+                    }))
+                    self.assertEqual(registered.returncode, 0, registered.stderr)
+                else:
+                    owner = ("--owner", "/w/worker") if kind == "presented-with-owner" else ()
+                    registered = self.run_tool("hourly_state.py", "presented", "--key", key, "--since", self.AT, *owner)
+                    self.assertEqual(registered.returncode, 0, registered.stderr)
+                listed = self.run_tool("hourly_state.py", "stale-asks", "--from", str(scan), "--out", str(stale),
+                                       "--verdicts", str(self.root / "no-verdicts"), "--claude-projects", str(self.root / "projects"))
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                items = json.loads(stale.read_text())
+                expected = "提示済み・未回答" if kind == "presented-mixed" else "unanswered"
+                self.assertCountEqual([row["state"] for row in items],
+                                      ["undelivered_board_answer"] * 2 + [expected])
+                [pending] = [row for row in items if row["state"] == expected]
+                self.assertEqual(pending["ask"]["question_numbers"], [2])
+                self.assertEqual(pending["question"], second["question"])
+        self.state.unlink(missing_ok=True)
+        self.handed.unlink(missing_ok=True)
+
         blocked = self.run_tool("inbox_read.py", "claim", partial, self.ASK, "--by", "/w/hourly")
         self.assertEqual(blocked.returncode, 1, blocked.stdout)
         self.assertIn(resend, blocked.stderr)
