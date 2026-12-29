@@ -151,14 +151,14 @@ A failed `claude -p` call records its exit code and the `is_error`,
 `subtype`, `terminal_reason`, and `result` fields of its JSON output in
 `worker-state.json` and `service.log`; authentication errors appear only
 there (`subtype` stays `success` on an API error). When the same reason
-fails twice in a row, the worker sends one `triage-notify --kind ask`.
+fails twice in a row, the worker sends one `triage-notify --kind ask --waits-on 指揮`.
 `retro.py status` shows `last_failure`. After fixing the cause, run
 `retro.py retry --session-id UUID` for each failed session ID.
 
 An adoption or revocation the worker cannot apply is recorded as a `failed`
 execution and retried at the next checks. When it stops after the third
 failure (a script change stops at once), the worker sends one
-`triage-notify --kind ask` with the proposal ID, the target skill, and the
+`triage-notify --kind ask --waits-on 指揮` with the proposal ID, the target skill, and the
 reason.
 
 ## Service and morning review

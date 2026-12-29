@@ -131,6 +131,65 @@ class AskStateTests(unittest.TestCase):
         self.assertIn("Q1 回答済み", line.stdout)
         self.assertIn("Q2 伺い中 /w/lead", line.stdout)
 
+    def test_open_asks_separates_confirmed_delivery_failures(self) -> None:
+        board = self.root / "board.sqlite3"
+        self.env["ORCA_BOARD_DB"] = str(board)
+        ids = [f"{number:08x}-1234-4567-8888-123456789abc" for number in range(10, 16)]
+        partial, unknown, delivered, closed, failed, unreported = ids
+        outcomes = ["failed", "unknown", "delivered", "failed", "failed", "failed"]
+        reports = [{"id": ask, "kind": "ask", "worktree": "worker", "ts": self.AT,
+                    "waits_on": "三浦さん",
+                    "questions": [self.question, {**self.question, "question": "日付を変えますか？"}]
+                    if ask == partial else [self.question]} for ask in ids]
+        rows = []
+        wording = "修正を続ける\n確認事項を報告する"
+        for ask, status in zip(ids, outcomes, strict=True):
+            ref = f"{ask}:1" if ask == partial else ask
+            subject = {"failed": "を送信できませんでした", "unknown": "は到達未確認です",
+                       "delivered": "を送信しましたが利用上限に達しました"}[status]
+            notice = f"ボードで worker の伺いへの回答{subject}。\nask {ref}\n{wording}"
+            if ask != unreported:
+                reports.append({"kind": "info", "step": "board-answer", "text": notice})
+            rows.append(("worker", ref, wording, self.AT, status, json.dumps({"notify_text": notice})))
+        with closing(sqlite3.connect(board)) as db, db:
+            db.execute("CREATE TABLE ask_answer_delivery (lane, ask_ids, message, received_at, status, result, review)")
+            db.executemany("INSERT INTO ask_answer_delivery VALUES (?, ?, ?, ?, ?, ?, NULL)", rows)
+        self.write_lines(self.inbox, reports)
+        settled = [{"id": closed, "ts": self.AT, "how": "inbox_read.py answered"},
+                   {"id": delivered, "ts": self.AT, "how": "send"}]
+        self.write_lines(self.answers, settled)
+
+        opened = self.run_tool("inbox_read.py", "open-asks", "--json", "--orca", "false")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertEqual({row["id"]: [part["number"] for part in row["open_questions"]]
+                          for row in json.loads(opened.stdout)}, {partial: [2], unknown: [1], unreported: [1]})
+        pending = self.run_tool("inbox_read.py", "open-asks", "--undelivered", "--json", "--orca", "false")
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        self.assertCountEqual(json.loads(pending.stdout), [
+            {"asks": [ref], "answer": wording, "command": f"send worker --ask {ref} --decision-from-board"}
+            for ref in (f"{partial}:1", failed)
+        ])
+        lines = self.python("import customer_reply_queue as queue; "
+                            "print(*queue.miura_ask_lines(frozenset()), sep='\\n')").stdout
+        self.assertNotIn(failed[:8], lines)
+        self.assertIn(f"{partial[:8]}` worker", lines)
+        self.assertIn("日付を変えますか？", lines)
+        self.assertIn(unknown[:8], lines)
+
+        cursor = self.root / "read-offset"
+        cursor.write_text(str(self.inbox.stat().st_size))
+        self.env["TRIAGE_READ_OFFSET"] = str(cursor)
+        reminder = self.run_tool("inbox_read.py", "watch", "--once", "--remind-after", "0")
+        self.assertEqual(reminder.returncode, 0, reminder.stderr)
+        self.assertIn("回答済み・未配信", reminder.stdout)
+        self.assertIn(f"ask {partial}:1", reminder.stdout)
+        self.assertIn(f"ask {failed}", reminder.stdout)
+        self.assertEqual(self.run_tool("inbox_read.py", "watch", "--once", "--remind-after", "0").stdout, "")
+        self.write_lines(self.answers, [*settled, *({"id": ref, "ts": self.AT, "how": "send"}
+                                                   for ref in (failed, f"{partial}:1"))])
+        retried = self.run_tool("inbox_read.py", "open-asks", "--undelivered", "--json", "--orca", "false")
+        self.assertEqual(json.loads(retried.stdout), [])
+
     def python(self, code: str) -> subprocess.CompletedProcess[str]:
         result = subprocess.run([sys.executable, "-c", code], cwd=SCRIPTS, env=self.env,
                                 capture_output=True, text=True, timeout=30)

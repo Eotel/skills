@@ -136,7 +136,7 @@ class HandoffTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         sent = json.loads(self.sent.read_text())
-        self.assertEqual(sent[:2], ["--kind", "ask"])
+        self.assertEqual(sent[:4], ["--kind", "ask", "--waits-on", "指揮"])
         body = sent[-1]
         self.assertTrue(body.startswith("定時の引き継ぎ: A を消してよいか"))
         self.assertIn("走査の開始後に届いた報告: 2 件", body)
@@ -930,9 +930,6 @@ class HandoffTests(unittest.TestCase):
                     "args = sys.argv[1:]\n"
                     "if '--check-only' in args:\n"
                     "    sys.exit(0)\n"
-                    "if '--appendix-file' in args:\n"
-                    "    at = args.index('--appendix-file')\n"
-                    "    del args[at:at + 2]\n"
                     f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
                     "    out.write(json.dumps(args, ensure_ascii=False) + '\\n')\n",
                     encoding="utf-8",
@@ -974,11 +971,10 @@ class HandoffTests(unittest.TestCase):
                 else:
                     self.assertFalse(send_log.exists())
                 notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
-                escalations = [args for args in notified if "--waits-on" in args and "指揮" in args]
+                escalations = [args for args in notified if "--appendix-file" not in args]
                 self.assertEqual(len(escalations), 1, notified)
                 ask_args = escalations[0]
-                self.assertIn("--kind", ask_args)
-                self.assertEqual(ask_args[ask_args.index("--kind") + 1], "ask")
+                self.assertEqual(ask_args[:4], ["--kind", "ask", "--waits-on", "指揮"])
                 ask_text = ask_args[-1]
                 for token in ("PROJ-456", "2026/12/21 09:45", expected_url, "/w/app/fix-proj-456", str(send_bin)):
                     self.assertIn(token, ask_text)
@@ -996,9 +992,6 @@ class HandoffTests(unittest.TestCase):
             "args = sys.argv[1:]\n"
             "if '--check-only' in args:\n"
             "    sys.exit(0)\n"
-            "if '--appendix-file' in args:\n"
-            "    at = args.index('--appendix-file')\n"
-            "    del args[at:at + 2]\n"
             f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
             "    out.write(json.dumps(args, ensure_ascii=False) + '\\n')\n",
             encoding="utf-8",
@@ -1034,7 +1027,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(len(send_log.read_text(encoding="utf-8").splitlines()), 1)
         notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([args for args in notified if "--waits-on" in args], [], notified)
+        self.assertEqual([args for args in notified if "--appendix-file" not in args], [], notified)
         self.assertRegex(notified[0][-1], r"担当へ送達（\d{2}:\d{2}・利用上限で処理停止中）")
 
         second = self.run_tool("--since", "0", "--orca", str(orca), "--notify", str(notify_bin), "--send", str(send_bin))
@@ -1171,10 +1164,7 @@ class HandoffTests(unittest.TestCase):
             "args = sys.argv[1:]\n"
             "if '--check-only' in args:\n"
             "    sys.exit(0)\n"
-            "if '--appendix-file' in args:\n"
-            "    at = args.index('--appendix-file')\n"
-            "    del args[at:at + 2]\n"
-            "if '--waits-on' in args and 'PROJ-301' in args[-1]:\n"
+            "if '--appendix-file' not in args and 'PROJ-301' in args[-1]:\n"
             "    print('transient notify error', file=sys.stderr)\n"
             "    sys.exit(1)\n"
             f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
@@ -1194,7 +1184,7 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("NEXT_OFFSET=", result.stdout)
         self.assertTrue(list(self.handoffs.glob("*.json")))
         notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
-        escalations = [args[-1] for args in notified if "--waits-on" in args]
+        escalations = [args[-1] for args in notified if "--appendix-file" not in args]
         self.assertEqual(len(escalations), 1)
         self.assertIn("PROJ-302", escalations[0])
         self.assertIn("PROJ-301", result.stderr)
@@ -1284,9 +1274,6 @@ class HandoffTests(unittest.TestCase):
             "args = sys.argv[1:]\n"
             "if '--check-only' in args:\n"
             "    sys.exit(0)\n"
-            "if '--appendix-file' in args:\n"
-            "    at = args.index('--appendix-file')\n"
-            "    del args[at:at + 2]\n"
             f"with Path({str(notify_log)!r}).open('a', encoding='utf-8') as out:\n"
             "    out.write(json.dumps(args, ensure_ascii=False) + '\\n')\n",
             encoding="utf-8",
@@ -1321,7 +1308,7 @@ class HandoffTests(unittest.TestCase):
             "PROJ-603 に社外からコメントがありました。https://spindd.backlog.com/view/PROJ-603#comment-123 を確認してください。",
         ]])
         notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
-        asks = [args[-1] for args in notified if "--waits-on" in args]
+        asks = [args[-1] for args in notified if "--appendix-file" not in args]
         self.assertEqual(len(asks), 2, asks)
         proj601 = next(text for text in asks if "PROJ-601" in text)
         self.assertIn("/w/repo-a/lane", proj601)
@@ -1348,7 +1335,7 @@ class HandoffTests(unittest.TestCase):
         res_scan = self.run_tool("--since", "0", "--read-dir", str(read_dir), "--orca", str(orca), "--notify", str(notify_bin))
         self.assertEqual(res_scan.returncode, 0, res_scan.stderr)
         notified = [json.loads(row) for row in notify_log.read_text(encoding="utf-8").splitlines()]
-        proj604 = next(args[-1] for args in notified if "--waits-on" in args and "PROJ-604" in args[-1])
+        proj604 = next(args[-1] for args in notified if "--appendix-file" not in args and "PROJ-604" in args[-1])
         self.assertIn("環境: ローカル / 作業場: /local/app/lane", proj604)
         self.assertIn("環境: mac-b / 作業場: /remote/app/lane", proj604)
         self.assertNotIn("send lane", proj604)

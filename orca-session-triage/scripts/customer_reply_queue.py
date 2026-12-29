@@ -1448,8 +1448,9 @@ def miura_ask_lines(skip: frozenset[str]) -> list[str]:
     except FileNotFoundError:
         return []
     answered = inbox_read.answered_ids(inbox_read.answers_path()) | frozenset(inbox_read.withdrawal_times(entries))
+    failed = inbox_read.undelivered_answers(entries, answered)
     lines = []
-    for ask in inbox_read.open_asks(entries, answered):
+    for ask in inbox_read.unanswered_asks(entries, answered, failed):
         report = ask.report
         if (not (_addressed_to_miura_only(report) or inbox_read.backlog_confirmation(report))
                 or any(inbox_read.names(report["id"], ref) for ref in skip)):
