@@ -12832,6 +12832,27 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_cleanup_worker_does_not_run_if_the_parent_never_publishes_running(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            source = work / "scan.json"
+            source.write_text("[]")
+            worker = subprocess.run([sys.executable, str(hourly.__file__), "--cleanup-from", str(source), root,
+                                     "--state-file", str(work / "state.json"), "--orca", "fixture-orca"],
+                                    input=b"", capture_output=True, timeout=15)
+            self.assertEqual(worker.returncode, 1)
+            self.assertFalse((work / "cleanup-result.json").exists())
+            self.assertFalse((work / "close-finished.stdout").exists())
+
+    def test_cleanup_wait_reports_a_failed_scan_without_waiting_for_a_worker(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root, redirect_stderr(io.StringIO()) as err:
+            (Path(root) / "results.json").write_text(json.dumps([
+                {"name": "close-finished", "result": None, "error": "skipped: scan failed"}]))
+            self.assertEqual(hourly.main(["show", "cleanup-result", "--dir", root, "--wait", "1"]), 1)
+            self.assertIn("scan failed", err.getvalue())
+
     def test_cleanup_result_tracks_the_worker_until_it_publishes_the_result(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:

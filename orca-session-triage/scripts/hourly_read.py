@@ -1186,11 +1186,10 @@ def run_cleanup(args: argparse.Namespace, source: Path, directory: Path) -> int:
             _, summary = write_cleanup_ask(rows, lines, directory, state_file=args.state_file.expanduser())
             print(summary)
             print(workspace_counts(rows, WORKSPACES))
-    except (OSError, ValueError) as error:
+    except Exception as error:
         result.update(exit_code=1, error=str(error))
         print(f"cleanup-ask: {error}", file=sys.stderr)
-    finally:
-        json_output.emit(result, directory / "cleanup-result.json")
+    json_output.emit(result, directory / "cleanup-result.json")
     return result["exit_code"]
 
 
@@ -1220,6 +1219,12 @@ def cleanup_status(path: Path, wait: float, *, show_result: bool) -> int | None:
         try:
             result = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
+            results = scan_sessions.read_json_file(path.with_name("results.json"))
+            if isinstance(results, list):
+                for task in results:
+                    if isinstance(task, dict) and task.get("name") == "close-finished" and not task.get("result"):
+                        print(f"片付けは起動していません | {task.get('error')}", file=sys.stderr)
+                        return 1
             result = None
         except (OSError, ValueError) as error:
             print(f"片付けの結果を確認できません | {error}", file=sys.stderr)

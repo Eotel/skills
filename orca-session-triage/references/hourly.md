@@ -332,7 +332,8 @@ the worker PID, start time and log path. The worker replaces it with the final
 exit code and timing. Run
 `"$hourly_read" show cleanup-result --dir "$hourly_dir" --wait 360` to wait
 up to 360 seconds. Exit 3 means the result is pending. Exit 1 means cleanup
-failed, the worker exited without a result, or the result could not be read. See
+failed to start or finish, or the result could not be read. Exit 0 with
+`status: skipped` means another cleanup held the lock and this run did no cleanup. See
 `cleanup-summary.log` for the summary and
 `close-finished.stdout` for individual outcomes and the deferred count.
 `close-finished.stderr` records exclusions for open board items. The cleanup
