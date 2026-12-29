@@ -275,6 +275,32 @@ class AskStateTests(unittest.TestCase):
         retried = self.run_tool("inbox_read.py", "open-asks", "--undelivered", "--json", "--orca", "false")
         self.assertEqual(json.loads(retried.stdout), [])
 
+    def test_combined_board_answer_has_no_resend_command_after_one_part_is_settled(self) -> None:
+        board = self.root / "board.sqlite3"
+        self.env["ORCA_BOARD_DB"] = str(board)
+        notice = f"ボードで worker の伺いへの回答を送信できませんでした。\nask {self.ASK}"
+        wording = "青にします。\n日付順にします。"
+        with closing(sqlite3.connect(board)) as db, db:
+            db.execute("CREATE TABLE ask_answer_delivery (lane, ask_ids, message, received_at, status, result, review)")
+            db.execute("INSERT INTO ask_answer_delivery VALUES (?, ?, ?, ?, 'failed', ?, NULL)",
+                       ("worker", self.ASK, wording, self.AT, json.dumps({"notify_text": notice})))
+        self.write_lines(self.inbox, [
+            {"id": self.ASK, "kind": "ask", "worktree": "worker", "ts": self.AT,
+             "questions": [self.question, {**self.question, "question": "順番は？"}]},
+            {"kind": "info", "step": "board-answer", "text": notice},
+        ])
+        self.write_lines(self.answers, [{"id": f"{self.ASK}:1", "ts": self.AT, "how": "send"}])
+
+        opened = self.run_tool("inbox_read.py", "open-asks", "--undelivered", "--json", "--orca", "false")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        row, = json.loads(opened.stdout)
+        self.assertEqual((row["asks"], row["answer"], row["command"]), ([f"{self.ASK}:2"], wording, None))
+        self.assertIn("未配信の質問を指定してボードで回答を保存", row["resend_guidance"])
+        claimed = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:2", "--by", "lead")
+        self.assertNotEqual(claimed.returncode, 0)
+        self.assertIn("未配信の質問を指定してボードで回答を保存", claimed.stderr)
+        self.assertNotIn("--decision-from-board", claimed.stderr)
+
     def python(self, code: str) -> subprocess.CompletedProcess[str]:
         result = subprocess.run([sys.executable, "-c", code], cwd=SCRIPTS, env=self.env,
                                 capture_output=True, text=True, timeout=30)

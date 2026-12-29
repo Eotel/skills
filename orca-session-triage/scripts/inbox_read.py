@@ -679,9 +679,16 @@ class UndeliveredAnswer(NamedTuple):
     lane: str
     answer: str
     received_at: str
+    saved_asks: list[str]
 
-    def resend(self) -> str:
+    def resend(self) -> str | None:
+        if self.asks != self.saved_asks:
+            return None
         return shlex.join(["send", self.lane, "--ask", ",".join(self.asks), "--decision-from-board"])
+
+    def resend_guidance(self) -> str:
+        return (f"保存時の対象は {'、'.join(self.saved_asks)} です。一括回答の一部だけが未配信です。"
+                "未配信の質問を指定してボードで回答を保存してください。")
 
 
 def undelivered_claims(ids: Iterable[str], failed: Iterable[UndeliveredAnswer]) -> dict[str, str]:
@@ -689,7 +696,7 @@ def undelivered_claims(ids: Iterable[str], failed: Iterable[UndeliveredAnswer]) 
     blocked = {}
     for ident in ids:
         ask, _, part = ident.partition(":")
-        commands = dict.fromkeys(answer.resend() for (base, _, number), answer in cases
+        commands = dict.fromkeys(answer.resend() or answer.resend_guidance() for (base, _, number), answer in cases
                                  if ask == base and (not part or not number or part == number))
         if commands:
             blocked[ident] = "回答済み・未配信。指揮に再送を依頼してください\n" + "\n".join(commands)
@@ -734,7 +741,7 @@ def undelivered_answers(entries: list[dict], closed: Collection[str]) -> list[Un
                     pending.extend(remaining)
         if (pending and status == "failed" and isinstance(notice, str) and notice in notices
                 and notice.split("\n", 1)[0].endswith("の伺いへの回答を送信できませんでした。")):
-            failed.append(UndeliveredAnswer(pending, lane, answer, received_at))
+            failed.append(UndeliveredAnswer(pending, lane, answer, received_at, refs.split(",")))
     return failed
 
 
@@ -2108,13 +2115,19 @@ def main(argv: list[str] | None = None) -> int:
             closed = frozenset(answers) | withdrawn
             failed = undelivered_answers(entries, closed) if args.action != "answered" else []
             if args.action == "open-asks" and args.undelivered:
-                pending = [{"asks": item.asks, "answer": item.answer, "command": item.resend()}
-                           for item in failed]
                 if args.json or args.out:
+                    pending = []
+                    for item in failed:
+                        command = item.resend()
+                        report = {"asks": item.asks, "answer": item.answer, "command": command}
+                        if command is None:
+                            report["resend_guidance"] = item.resend_guidance()
+                        pending.append(report)
                     json_output.emit(pending, args.out)
                 else:
-                    for item in pending:
-                        print(f"回答済み・未配信 {'、'.join(item['asks'])}\n{item['answer']}\n{item['command']}\n")
+                    for item in failed:
+                        guidance = item.resend() or item.resend_guidance()
+                        print(f"回答済み・未配信 {'、'.join(item.asks)}\n{item.answer}\n{guidance}\n")
                 return 0
             asks = unanswered_asks(entries, closed, failed)
             open_keys = open_claim_keys(asks)
