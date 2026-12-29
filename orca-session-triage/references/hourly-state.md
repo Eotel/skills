@@ -194,7 +194,9 @@ AskUserQuestion call, and a permission prompt's is the tool call it asks about.
   claim. Check that state before `claim --take-over`.
 - `undelivered_board_answer`: the board saved an answer and confirmed that delivery
   failed. `waiting-list` groups it under 回答済み・未配信 and displays
-  `resend_command` for the lead. Keep any unanswered question numbers in the
+  `resend_command` for the lead. If a combined answer cannot be resent in its
+  original scope, `resend_command` is null and `resend_guidance` describes what
+  to record on the board. Keep any unanswered question numbers in the
   waiting list. Use `inbox_read.py open-asks --undelivered` to see the original answer.
 - `stopped_after_answer`: an answer came after the lane's last message and the
   lane has not spoken since. A `done` or `info` from the same repository and worktree after the newest answer also proves progress, even when the transcript still shows an older final message; that row is omitted. Relay `answer` (the newest) to a lane still listed.

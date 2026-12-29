@@ -1166,9 +1166,12 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
     for delivery in failed:
         refs = ",".join(delivery.asks)
         at = scan_sessions.parse_time(delivery.received_at) or now
-        found.append((at, {"id": f"board-answer:{refs}", "state": "undelivered_board_answer", "row": None,
-                           "name": delivery.lane, "since": at.isoformat(), "question": f"ask {refs}",
-                           "ask": None, "answer": None, "resend_command": delivery.resend()}))
+        item = {"id": f"board-answer:{refs}", "state": "undelivered_board_answer", "row": None,
+                "name": delivery.lane, "since": at.isoformat(), "question": f"ask {refs}",
+                "ask": None, "answer": None, "resend_command": delivery.resend()}
+        if item["resend_command"] is None:
+            item["resend_guidance"] = delivery.resend_guidance()
+        found.append((at, item))
         failed_refs.extend(delivery.asks)
     failed_asks = {ref.partition(":")[0] for ref in failed_refs}
     entries = [item for item in entries if not inbox_read.is_handoff(item)]
@@ -1476,7 +1479,8 @@ def waiting_list(rows: list[dict], destination: Path) -> str:
             tail = "".join(f" / {part}" for part in details if part and part != "-")
             lines.append(f"{index + 1}. {stamp}　{label_text}{tail}")
             if label == UNDELIVERED_BOARD_ANSWER:
-                lines.append(f"   - `{row['resend_command']}`")
+                command = row["resend_command"]
+                lines.append(f"   - `{command}`" if command else f"   - {row['resend_guidance']}")
             if label == SETTLED_CANDIDATES:
                 lines.extend(f"   - 根拠: {scan_sessions.jst_timestamp(proof.get('at')) or '時刻不明'} {proof['source']} {excerpt(proof['text'])}"
                              for proof in row["resolution_candidates"])
