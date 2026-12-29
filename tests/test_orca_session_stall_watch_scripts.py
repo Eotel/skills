@@ -907,8 +907,10 @@ case "$3" in
 esac
 """)
         bee.chmod(0o755)
-        reports = {"finished": "TEST-1 を UTF-8 で保存。ADR-12 GPT-5", "unknown": "TEST-3",
-                   "offline": "TEST-1", "partial": "TEST-1・4", "range": "TEST-2〜5"}
+        reports = {"finished": "TEST-1 を UTF-8 で保存。ADR-12 GPT-5 指摘 M-2", "unknown": "TEST-3",
+                   "offline": "TEST-1", "partial": "TEST-1・4", "range": "TEST-2〜5",
+                   "summary": "TEST-1・4 完了", "branch": "fix/TEST-4-login を更新。TEST-1 完了",
+                   "slash": "TEST-1/4 を修正", "pair": "TEST-1と4を修正", "large": "TEST-1〜999 完了"}
         self.inbox.write_text("".join(json.dumps({"id": name, "worktree": name, "kind": "info",
                               "ts": "2026-11-15T19:22:08+09:00", "text": "作業 " + key}) + "\n"
                               for name, key in reports.items()))
@@ -921,9 +923,9 @@ esac
         self.assertIn("TEST-2 完了", reasons["app/finished"])
         self.assertIn("11/16 10:00", reasons["app/finished"])
         self.assertIn("閉じる候補", reasons["app/finished"])
-        for name in ("unknown", "offline"):
+        for name in ("unknown", "offline", "large"):
             self.assertIn("状態は未確認", reasons[f"app/{name}"])
-        for name in ("partial", "range"):
+        for name in ("partial", "range", "summary", "branch", "slash", "pair"):
             self.assertIn("TEST-4 処理中", reasons[f"app/{name}"])
         self.assertEqual([key for key, reason in reasons.items() if "閉じる候補" in reason], ["app/finished"])
 

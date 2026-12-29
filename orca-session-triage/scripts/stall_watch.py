@@ -1356,10 +1356,10 @@ def add_idle_status(signals: list[Signal], rows: Sequence[Mapping], records: Rec
         linked = backlog_topics(item.path, deadline)
         mentioned = set(linked or ())
         known = linked is not None
-        for prefix, first, end in reported_ranges(last.text):
-            if prefix in {"UTF", "ISO", "SHA", "RFC", "GPT", "ADR"}:
+        for prefix, first, end in reported_ranges(last.text, for_alert=True):
+            if len(prefix) == 1 or prefix in {"UTF", "ISO", "SHA", "RFC", "GPT", "ADR"}:
                 continue
-            if len(first) > 10 or not 0 <= int(end) - int(first) < 50:
+            if max(len(first), len(end)) > 10 or not 0 <= int(end) - int(first) < 50:
                 known = False
                 continue
             mentioned.update(f"{prefix}-{n}" for n in range(int(first), int(end) + 1))

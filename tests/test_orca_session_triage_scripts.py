@@ -12832,6 +12832,18 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_cleanup_records_failure_when_a_scan_path_is_null(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            work = Path(root)
+            source = work / "scan.json"
+            source.write_text('[{"path": null}]')
+            args = Namespace(state_file=work / "state.json", orca="fixture-orca")
+            self.assertEqual(hourly.run_cleanup(args, source, work), 1)
+            result = json.loads((work / "cleanup-result.json").read_text())
+            self.assertEqual(result["exit_code"], 1)
+            self.assertTrue(result["error"])
+
     def test_cleanup_worker_does_not_run_if_the_parent_never_publishes_running(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root:
