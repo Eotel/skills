@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -672,6 +672,54 @@ def superseded_backlog_asks(entries: list[dict]) -> dict[str, str]:
         if latest != entry["id"]:
             superseded[entry["id"]] = latest
     return superseded
+
+
+class UndeliveredAnswer(NamedTuple):
+    asks: list[str]
+    lane: str
+    answer: str
+
+
+def undelivered_answers(entries: list[dict], closed: Collection[str]) -> list[UndeliveredAnswer]:
+    notices = {item.get("text") for item in entries if item.get("kind") == "info"
+               and item.get("step") == "board-answer" and isinstance(item.get("text"), str)}
+    if not notices:
+        return []
+    path = Path(os.environ.get("ORCA_BOARD_DB") or "~/.local/share/orca-board/board.sqlite3").expanduser()
+    if not path.is_file():
+        return []
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            rows = db.execute(
+                "SELECT lane, ask_ids, message, status, json_extract(result, '$.notify_text') "
+                "FROM ask_answer_delivery WHERE review IS NULL ORDER BY julianday(received_at) DESC, rowid DESC"
+            ).fetchall()
+    except sqlite3.OperationalError as error:
+        if str(error) == "no such table: ask_answer_delivery":
+            return []
+        raise
+    asks = {ask.report["id"]: ask for ask in open_asks(entries, frozenset(closed))}
+    seen: set[str] = set()
+    failed = []
+    for lane, refs, answer, status, notice in rows:
+        pending = []
+        for ref in refs.split(","):
+            ask_id, _, part = ref.partition(":")
+            if (ask := asks.get(ask_id)) is None:
+                continue
+            questions = [f"{ask_id}:{number}" for number in ask.open_questions]
+            scope = [ref] if part and ref in questions else (questions or [ask_id]) if not part else []
+            remaining = [key for key in scope if key not in seen]
+            seen.update(scope)
+            if remaining:
+                if remaining == scope and (part or len(questions) == len(questions_of(ask.report))):
+                    pending.append(ref)
+                else:
+                    pending.extend(remaining)
+        if (pending and status == "failed" and isinstance(notice, str) and notice in notices
+                and notice.split("\n", 1)[0].endswith("の伺いへの回答を送信できませんでした。")):
+            failed.append(UndeliveredAnswer(pending, lane, answer))
+    return failed
 
 
 def open_asks(entries: list[dict], answered: frozenset[str], *, include_superseded: bool = False) -> list[OpenAsk]:
@@ -1797,7 +1845,9 @@ def watch(inbox: Path, cursor: Path, answers: Path, options: WatchOptions, *, se
                 position += complete
                 now = datetime.now().astimezone()
                 claims = read_claims(claims_path())
-                asks = open_asks(entries, answered_ids(answers))
+                closed = answered_ids(answers) | withdrawal_times(entries).keys()
+                failed = undelivered_answers(entries, closed)
+                asks = open_asks(entries, closed | {ref for item in failed for ref in item.asks})
                 for ask in asks:
                     claim = ask_claim(ask, claims)
                     if claim:
@@ -1910,6 +1960,8 @@ def main(argv: list[str] | None = None) -> int:
                               help="print a JSON list of {id, ts, host, source, handle, text, open_questions, "
                                    "age_minutes} instead; open_questions holds each unanswered question's "
                                    "number, header, question, options, and recommended")
+    open_command.add_argument("--undelivered", action="store_true",
+                              help="list the lead's confirmed board delivery failures with exact answers and resend commands")
     open_command.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"))
     open_command.add_argument("--out", type=Path, metavar="FILE",
                               help="atomically write JSON to FILE instead of stdout (implies --json)")
@@ -2024,7 +2076,19 @@ def main(argv: list[str] | None = None) -> int:
             withdrawn = set(withdrawal_times(entries))
             answered = frozenset(key for key, record in answers.items()
                                  if record.get("how") != "triage-notify --withdraws" and key not in withdrawn)
-            asks = open_asks(entries, frozenset(answers) | withdrawn)
+            closed = frozenset(answers) | withdrawn
+            failed = undelivered_answers(entries, closed) if args.action != "answered" else []
+            if args.action == "open-asks" and args.undelivered:
+                pending = [{"asks": item.asks, "answer": item.answer,
+                            "command": shlex.join(["send", item.lane, "--ask", ",".join(item.asks), "--decision-from-board"])}
+                           for item in failed]
+                if args.json or args.out:
+                    json_output.emit(pending, args.out)
+                else:
+                    for item in pending:
+                        print(f"回答済み・未配信 {'、'.join(item['asks'])}\n{item['answer']}\n{item['command']}\n")
+                return 0
+            asks = open_asks(entries, closed | {ref for item in failed for ref in item.asks})
             open_keys = open_claim_keys(asks)
             claims = {key: claim for key, claim in read_claims(claims_path()).items() if key in open_keys}
             now = datetime.now().astimezone()

@@ -192,7 +192,8 @@ def triage_notify(executable: Path) -> Deliver:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt") as file:
             file.write(appendix)
             file.flush()
-            subprocess.run([str(executable), "--kind", kind, "--appendix-file", file.name,
+            subprocess.run([str(executable), "--kind", kind, *(["--waits-on", "指揮"] if kind == "ask" else []),
+                            "--appendix-file", file.name,
                             *(["--check-only"] if check_only else []), text],
                            check=True, capture_output=True, text=True, timeout=60)
     return deliver

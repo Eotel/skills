@@ -1384,7 +1384,8 @@ def failure_repeated(data: dict[str, Any], reason: str) -> bool:
 def notify(message: str) -> None:
     """Ask the triage lead to look; a missing notifier must not stop the worker."""
     try:
-        subprocess.run([str(NOTIFY), "--kind", "ask", message], capture_output=True, text=True, timeout=30)
+        subprocess.run([str(NOTIFY), "--kind", "ask", "--waits-on", "指揮", message],
+                       check=True, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"triage-notify failed: {exc}", file=sys.stderr, flush=True)
 

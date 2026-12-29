@@ -1464,7 +1464,7 @@ def notify(text: str) -> str | None:
     SENDER.mkdir(parents=True, exist_ok=True)
     env = {key: value for key, value in os.environ.items() if key not in ("ORCA_WORKTREE_ID", "ORCA_TERMINAL_HANDLE")}
     before = len(read_jsonl(INBOX))
-    result = subprocess.run([str(NOTIFY), "--kind", "ask", "--no-follow-up", text], cwd=SENDER, env=env,
+    result = subprocess.run([str(NOTIFY), "--kind", "ask", "--waits-on", "指揮", "--no-follow-up", text], cwd=SENDER, env=env,
                             capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise RuntimeError(f"triage-notify: {(result.stderr or result.stdout).strip()[:300]}")

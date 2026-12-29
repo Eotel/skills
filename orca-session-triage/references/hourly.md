@@ -100,6 +100,10 @@ way (on another Mac, by the user in the lane, or no longer asked), and
 reads it). It first records answered each board adoption notice whose proposals
 already have a lane in the ledger, naming the lane on stderr; `~/.agents/skills/adoption-triage/scripts/ledger.py owner
 <proposal id>` shows a proposal's lane, brief, and whether it is done.
+For the lead, `open-asks --undelivered` lists confirmed Board delivery failures
+with the exact answer and a `send --ask … --decision-from-board` command.
+Only questions awaiting an answer remain in the regular list. Delivery failures
+leave the lead's list when the answer arrives or the lead records it as answered.
 `scripts/retro.py status --pending` lists undecided proposal IDs, titles, and
 waiting minutes. `~/.agents/skills/adoption-triage/scripts/ledger.py list` prints one proposal per
 line; `list --json` returns `{"items": [...]}`, each keyed by `proposal_id` (its `id` is the
@@ -895,7 +899,7 @@ Stop hook は同じ定時の回の `customer-reply-candidates.json` を照合す
 同じ read に対する後続の発言や後続の turn では再照合しない。
 後の定時の回が既読位置を所有している場合は照合せず、後続回の注意を通知して終了を許可する。
 
-指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask`
+指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask --waits-on 指揮`
 で引き継ぐ。ask と tracker 差分を引き継ぐ場合は `handoff.py send --delivery` を使用する。
 `handoff.py send` は、本文が「連絡済」への変更を求める課題の担当者の役割を backlog-watch の `handoff_status.py` で照合する。開発者の番の課題と、役割か状態を確認できない課題が残っていれば送信しない。
 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
