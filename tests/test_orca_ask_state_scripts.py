@@ -131,6 +131,91 @@ class AskStateTests(unittest.TestCase):
         self.assertIn("Q1 回答済み", line.stdout)
         self.assertIn("Q2 伺い中 /w/lead", line.stdout)
 
+    def test_hourly_waiting_list_and_claim_respect_confirmed_partial_delivery_failure(self) -> None:
+        ask = json.loads(self.inbox.read_text())
+        whole = "b1234567-1234-4567-8888-123456789abc"
+        partial = f"{self.ASK}:1"
+        second = {**self.question, "question": "並び順を変更しますか？"}
+        wording = "修正を続けてください。"
+        board = self.root / "board.sqlite3"
+        self.env["ORCA_BOARD_DB"] = str(board)
+        notices = {ref: f"ボードで {lane} の伺いへの回答を送信できませんでした。\nask {ref}\n{wording}"
+                   for ref, lane in ((partial, "worker"), (whole, "other"))}
+        with closing(sqlite3.connect(board)) as db, db:
+            db.execute("CREATE TABLE ask_answer_delivery (lane, ask_ids, message, received_at, status, result, review)")
+            db.executemany("INSERT INTO ask_answer_delivery VALUES (?, ?, ?, ?, 'failed', ?, NULL)",
+                           [(lane, ref, wording, self.AT, json.dumps({"notify_text": notices[ref]}))
+                            for ref, lane in ((partial, "worker"), (whole, "other"))])
+        self.write_lines(self.inbox, [{**ask, "questions": [self.question, second]},
+                                     {**ask, "id": whole, "worktree": "other"},
+                                     *({"kind": "info", "step": "board-answer", "text": notice}
+                                       for notice in notices.values())])
+        scan = self.root / "scan.json"
+        scan.write_text(json.dumps([{"path": f"/w/{lane}", "repo": "", "class": "waiting",
+                                     "claude": {"final_text": ask["text"], "final_at": ask["ts"]}}
+                                    for lane in ("worker", "other")]))
+        stale = self.root / "stale.json"
+        report = self.root / "waiting.md"
+        listed = self.run_tool("hourly_state.py", "stale-asks", "--from", str(scan), "--out", str(stale),
+                               "--verdicts", str(self.root / "no-verdicts"), "--claude-projects", str(self.root / "projects"))
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        items = json.loads(stale.read_text())
+        self.assertCountEqual([row["state"] for row in items], ["undelivered_board_answer"] * 2 + ["unanswered"])
+        [open_question] = [row for row in items if row["state"] == "unanswered"]
+        self.assertEqual(open_question["ask"]["question_numbers"], [2])
+        rendered = self.run_tool("hourly_state.py", "waiting-list", "--from", str(stale), "--out", str(report))
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        self.assertIn("回答済み・未配信 2 件", rendered.stdout)
+        self.assertIn("未提示 1 件", rendered.stdout)
+        resend = f"send worker --ask {partial} --decision-from-board"
+        self.assertIn(resend, report.read_text())
+
+        for kind, key in (("handed-off", f"answer:other::{whole}"), ("asked-many", f"answer:other::{whole}"),
+                          ("presented", whole), ("presented-with-owner", partial), ("presented-mixed", self.ASK)):
+            with self.subTest(kind=kind):
+                self.state.unlink(missing_ok=True)
+                self.handed.unlink(missing_ok=True)
+                if kind == "handed-off":
+                    self.write_lines(self.handed, [{"decision": key, "ask_id": whole, "handed_off_at": self.AT}])
+                elif kind == "asked-many":
+                    registered = self.run_tool("hourly_state.py", "asked-many", "--no-comment", stdin=json.dumps({
+                        "row": "/w/other", "decision": key, "final_message": ask["text"], "question": ask["text"],
+                        "header": self.question["header"], "asked_at": self.AT,
+                    }))
+                    self.assertEqual(registered.returncode, 0, registered.stderr)
+                else:
+                    owner = ("--owner", "/w/worker") if kind == "presented-with-owner" else ()
+                    registered = self.run_tool("hourly_state.py", "presented", "--key", key, "--since", self.AT, *owner)
+                    self.assertEqual(registered.returncode, 0, registered.stderr)
+                listed = self.run_tool("hourly_state.py", "stale-asks", "--from", str(scan), "--out", str(stale),
+                                       "--verdicts", str(self.root / "no-verdicts"), "--claude-projects", str(self.root / "projects"))
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                items = json.loads(stale.read_text())
+                expected = "提示済み・未回答" if kind == "presented-mixed" else "unanswered"
+                self.assertCountEqual([row["state"] for row in items],
+                                      ["undelivered_board_answer"] * 2 + [expected])
+                [pending] = [row for row in items if row["state"] == expected]
+                self.assertEqual(pending["ask"]["question_numbers"], [2])
+                self.assertEqual(pending["question"], second["question"])
+        self.state.unlink(missing_ok=True)
+        self.handed.unlink(missing_ok=True)
+
+        blocked = self.run_tool("inbox_read.py", "claim", partial, self.ASK, "--by", "/w/hourly")
+        self.assertEqual(blocked.returncode, 1, blocked.stdout)
+        self.assertIn(resend, blocked.stderr)
+        self.assertFalse(self.claims.exists())
+        self.hourly_automation()
+        hook = self.run_tool("stop_check.py", stdin=json.dumps({
+            "cwd": "/w/hourly", "session_id": "hourly-session", "tool_use_id": "toolu_402",
+            "tool_name": "AskUserQuestion", "hook_event_name": "PreToolUse",
+            "tool_input": {"questions": [{**self.question, "question": f"ask {partial} 公開しますか？"}]},
+        }))
+        self.assertIn(resend, hook.stdout)
+        self.assertFalse(self.claims.exists())
+        allowed = self.run_tool("inbox_read.py", "claim", f"{self.ASK}:2", "--by", "/w/hourly")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(self.claimed(), [(f"{self.ASK}:2", "/w/hourly")])
+
     def test_open_asks_separates_confirmed_delivery_failures(self) -> None:
         board = self.root / "board.sqlite3"
         self.env["ORCA_BOARD_DB"] = str(board)

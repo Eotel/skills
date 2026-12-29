@@ -17,7 +17,7 @@ open, `answered` and `withdraw` take a settled one off, and `comment --result TE
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -68,6 +68,7 @@ READ_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeEr
 # A lane's info that offers the user a choice; open-asks never lists one (2026-10-29: 14 hours unseen).
 PRESENTED = "提示済み・未回答"
 SETTLED_CANDIDATES = "解消の候補"
+UNDELIVERED_BOARD_ANSWER = "回答済み・未配信"
 NAMED_ID = re.compile(r"(?<![0-9A-Za-z-])[0-9a-f]{8}(?![0-9A-Za-z])")
 CHOICE = re.compile(r"【要(?:判断|承認|確認)】|どちら(?!も)|どれに|選択肢|選んで|(?:ます|です|でしょう)か[。？?]")
 # In a done report, any wording that leaves a decision to its reader, with or without a question mark.
@@ -502,20 +503,45 @@ def owner_reports(owner: str, since: datetime | None, entries: list[dict]) -> li
             and (at := scan_sessions.parse_time(entry.get("ts"))) is not None and at > since]
 
 
+def remaining_after_board_answer(
+    ref: tuple[str, frozenset[int]] | None, ask: dict | None, closed: Collection[str], failed: Collection[str],
+) -> list[tuple[int, str]] | None:
+    if ref is None or ask is None or not any(value.partition(":")[0] == ref[0] for value in failed):
+        return None
+    hidden = {*closed, *failed}
+    if ref[0] in hidden:
+        return []
+    return [(number, text) for number, text in enumerate(answer_evidence.questions_of(ask), 1)
+            if (not ref[1] or number in ref[1]) and f"{ref[0]}:{number}" not in hidden]
+
+
 def presented_now(data: dict, decisions: Mapping[str, lead_decisions.Decision], now: datetime,
-                  entries: list[dict] | None = None, answers: Mapping[str, datetime] | None = None) -> list[dict]:
+                  entries: list[dict] | None = None, answers: Mapping[str, datetime] | None = None, *,
+                  handoffs: Mapping[str, str] | None = None, closed: Collection[str] = (),
+                  failed: Collection[str] = ()) -> list[dict]:
     """Each item an hourly report listed that is still open (presented_state), as a stale-asks item. A `user:` item
     (the user's own action) lists in `waiting_reports` the done and info its owner sent after its `since` from the
     inbox `entries`: candidates that it is settled (2026-11-17 20:00, two login waits the lanes had reported done)."""
+    known = {row["id"]: row for row in entries or [] if row.get("kind") == "ask" and row.get("id")} if failed else {}
+    asks = list(known.values())
     items = []
     for key, item in data["presented"].items():
         if presented_state(data, key, item, decisions, (answers or {}).get(key)) != "open":
             continue
+        bound = item.get("ask_ref") or (handoffs or {}).get(presentation_key(key))
+        ref = ask_state.handoff_ref(bound, key, asks, data["questions"].values()) if known else None
+        ask = known.get(ref[0]) if ref else None
+        remaining = remaining_after_board_answer(ref, ask, closed, failed)
+        if remaining == []:
+            continue
+        question = "\n".join(text for _, text in remaining) if remaining else item["text"]
         since = scan_sessions.parse_time(item["since"]) or now
         items.append({"id": key, "row": item["owner"], "owner": item["owner"],
                       "name": Path(item["owner"].split("::", 1)[-1]).name if item["owner"] else "-",
-                      "state": PRESENTED, "since": item["since"], "question": excerpt(item["text"]),
-                      "link": item["link"], "presented_at": item["presented_at"], "ask": None, "answer": None,
+                      "state": PRESENTED, "since": item["since"], "question": excerpt(question),
+                      "link": item["link"], "presented_at": item["presented_at"],
+                      "ask": {**report_view(ask), "question_numbers": [number for number, _ in remaining]}
+                      if ask and remaining else None, "answer": None,
                       "waiting_reports": owner_reports(item["owner"], scan_sessions.parse_time(item["since"]),
                                                        entries or []) if key.startswith("user:") and item["owner"]
                       else [],
@@ -571,14 +597,17 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
     kept = list(rows)
     for item in presented:
         ref = key_ask(item["id"], known)
+        scope = item.get("ask") or {}
         text = normalized(item["question"])
         for candidate in kept:
             first, second = map(scan_sessions.parse_time, (item["since"], candidate["since"]))
             same_wait = (candidate["state"] == "unasked" and item["id"] == candidate["id"]
                          and first is not None and first == second)
-            if not same_wait and (not item["row"] or item["row"] != candidate["row"]):
-                continue
             ask = candidate.get("ask") or {}
+            same_scope = bool(scope and scope["id"] == ask.get("id")
+                              and scope["question_numbers"] == ask.get("question_numbers"))
+            if not (same_wait or same_scope) and (not item["row"] or item["row"] != candidate["row"]):
+                continue
             candidate_numbers = frozenset(ask.get("question_numbers") or [])
             ask_matches = bool(ref and ask.get("id") == ref[0]
                                and (not ref[1] or ref[1] == candidate_numbers))
@@ -590,7 +619,7 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
                 and set(GITHUB_REF.findall(item["question"])) == set(GITHUB_REF.findall(candidate["question"])))
             user_wait = (item["id"].startswith("user:") and candidate["state"] == "unasked" and same_subject)
             same_ask = candidate["state"] == "unanswered" and (
-                item["id"] in (candidate.get("decisions") or []) or ask_matches or (near and same_subject))
+                item["id"] in (candidate.get("decisions") or []) or ask_matches or same_scope or (near and same_subject))
             if same_wait or user_wait or same_ask:
                 kept.remove(candidate)
                 reports = item.get("waiting_reports") or []
@@ -609,7 +638,8 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
 
 def unpresented_handoffs(history: list[lead_decisions.HandOff], data: dict,
                          decisions: dict[str, list[lead_decisions.Decision]], answers: Mapping[str, dict],
-                         entries: list[dict], now: datetime) -> list[dict]:
+                         entries: list[dict], now: datetime, *, closed: Collection[str] = (),
+                         failed: Collection[str] = ()) -> list[dict]:
     registered = set(data["presented"])
     questions = list(data["questions"].values())
     registered.update(key for question in questions if not question.get("withdrawn_at")
@@ -631,9 +661,16 @@ def unpresented_handoffs(history: list[lead_decisions.HandOff], data: dict,
         since = scan_sessions.parse_time(items[0].handed_off_at) or now
         ref = ask_state.handoff_target(key, bound, list(asks.values()), questions)
         ask = asks.get(ref[0]) if ref else None
+        remaining = remaining_after_board_answer(ref, ask, closed, failed)
+        if remaining == []:
+            continue
+        question = "\n".join(text for _, text in remaining) if remaining else (ask or {}).get("text") or key
+        report = report_view(ask) if ask else None
+        if report and remaining:
+            report["question_numbers"] = [number for number, _ in remaining]
         rows.append({"id": key, "row": None, "name": (ask or {}).get("worktree") or key,
                      "state": "unpresented_handoff", "since": since.isoformat(), "handoff_count": len(items),
-                     "question": excerpt((ask or {}).get("text") or key), "ask": report_view(ask) if ask else None,
+                     "question": excerpt(question), "ask": report,
                      "age_minutes": int((now - since).total_seconds() // 60),
                      "present_command": shlex.join(["hourly_state.py", "presented", "--key", key,
                                                    "--since", since.isoformat(), "--text-file", "/dev/stdin"])})
@@ -1092,6 +1129,7 @@ def current_decisions(
 def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
                answers: list[answer_evidence.Answer], now: datetime, *, state: dict,
                handed: list[lead_decisions.HandOff],
+               failed: Iterable[inbox_read.UndeliveredAnswer] = (),
                bindings: dict[str, ask_state.HandoffBinding] | None = None,
                claimed: dict[str, inbox_read.Claim] | None = None,
                decided: dict[str, list[lead_decisions.Decision]] | None = None,
@@ -1124,6 +1162,15 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
     `undecided_proposals` (their 8-character IDs) and `undecided_count`.
     """
     found: list[tuple[datetime, dict[str, Any]]] = []
+    failed_refs = []
+    for delivery in failed:
+        refs = ",".join(delivery.asks)
+        at = scan_sessions.parse_time(delivery.received_at) or now
+        found.append((at, {"id": f"board-answer:{refs}", "state": "undelivered_board_answer", "row": None,
+                           "name": delivery.lane, "since": at.isoformat(), "question": f"ask {refs}",
+                           "ask": None, "answer": None, "resend_command": delivery.resend()}))
+        failed_refs.extend(delivery.asks)
+    failed_asks = {ref.partition(":")[0] for ref in failed_refs}
     entries = [item for item in entries if not inbox_read.is_handoff(item)]
     shared = answer_evidence.shared_questions(entries)
     latest_decisions = {key: items[-1] for key, items in (decided or {}).items() if items}
@@ -1147,6 +1194,8 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
     direct_ids = [f"{ask_id}:{number}" if number else ask_id for ask_id, proofs in direct.items()
                   for (_, numbers), _ in proofs for number in numbers or (0,)]
     all_answered = [*closed_ids, *direct_ids]
+    hidden = [*all_answered, *failed_refs]
+    hidden_handoffs = [*closed_ids, *failed_refs]
     questions = state.get("questions", {}).values()
     handoff_refs = {item.decision: ask_state.handoff_target(item.decision, item.ask_id, known_asks, questions)
                     for item in handed}
@@ -1154,23 +1203,23 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
         (item.decision, item.ask_id) for item in handed if item.ask_id)
     handoff_fallbacks = {item.decision: None if item.ask_id else answer_evidence.key_ask_id(item.decision)
                          for item in handed}
-    if closed_ids:
+    if hidden_handoffs:
         def cover_resolved(cover: str, item: dict) -> bool:
             if cover in handoff_refs:
                 ref = handoff_refs[cover]
                 return (not ask_state.same_bound_ask(item, bound_asks.get(cover), cover)
-                        or bool(ref and ask_state.covered(ref, closed_ids, known_asks)))
+                        or bool(ref and ask_state.covered(ref, hidden_handoffs, known_asks)))
             if ask_state.reference(cover, known_asks):
                 return True
             bound = ask_state.registered_ask_id(item, cover)
             ref = ask_state.handoff_ref(bound, cover, known_asks, [item]) if bound else None
-            return bool(ref and ask_state.covered(ref, closed_ids, known_asks))
+            return bool(ref and ask_state.covered(ref, hidden_handoffs, known_asks))
 
         handed = [item for item in handed if not ((ref := handoff_refs[item.decision])
-                                                  and ask_state.covered(ref, closed_ids, known_asks))]
+                                                  and ask_state.covered(ref, hidden_handoffs, known_asks))]
         pending = {key: item for key, item in state.get("questions", {}).items()
                    if not (refs := ask_state.references(item, known_asks, bindings=bound_asks))
-                   or not all(ask_state.covered(ref, closed_ids, known_asks) for ref in refs)
+                   or not all(ask_state.covered(ref, hidden_handoffs, known_asks) for ref in refs)
                    or any(not cover_resolved(cover, item)
                           and cover not in {answer.decision for answer in covering_answers(item, latest_decisions)}
                           for cover in item.get("covers") or [])}
@@ -1261,6 +1310,8 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
         for at, ask, proof in counted:
             answers_for_ask = direct.get(ask["id"], [])
             parts = retained_questions.get(ask["id"])
+            if ask["id"] in failed_asks and ask_state.covered((ask["id"], frozenset(parts or [])), hidden, known_asks):
+                continue
             if not answers_for_ask or not ask_state.covered((ask["id"], frozenset(parts or [])), all_answered, known_asks):
                 remaining_asks.append((at, ask, proof))
                 continue
@@ -1280,7 +1331,7 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
                 if (asked_at, ask) != oldest and not keys.get(ask["id"]):
                     continue
                 remaining = [(number, question) for number, question in enumerate(answer_evidence.questions_of(ask), 1)
-                             if not ask_state.covered((ask["id"], frozenset((number,))), all_answered, known_asks)]
+                             if not ask_state.covered((ask["id"], frozenset((number,))), hidden, known_asks)]
                 asked = "\n".join(question for _, question in remaining) or ask.get("text")
                 found.append((asked_at, {
                     **view, "state": "unanswered", "since": ask.get("ts"),
@@ -1360,9 +1411,11 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
         if not target and not any(ask_state.registered_ask_id(question, key) for question in registered):
             continue
         ask = ask_entries.get(ref[0] if ref else (target or "").partition(":")[0])
+        if ref and ref[0] in failed_asks and ask_state.covered(ref, hidden, known_asks):
+            continue
         remaining = [(number, question) for number, question in enumerate(answer_evidence.questions_of(ask or {}), 1)
                      if ref and (not ref[1] or number in ref[1])
-                     and not ask_state.covered((ref[0], frozenset((number,))), closed_ids, known_asks)]
+                     and not ask_state.covered((ref[0], frozenset((number,))), hidden_handoffs, known_asks)]
         since = scan_sessions.parse_time(item.handed_off_at) or now
         found.append((since, {"row": None, "name": (ask or {}).get("worktree") or target or key,
                               "state": "unanswered", "since": item.handed_off_at, "decisions": [key],
@@ -1391,10 +1444,13 @@ def stale_id(item: dict) -> str:
 
 
 def waiting_list(rows: list[dict], destination: Path) -> str:
-    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: [], SETTLED_CANDIDATES: [], "担当の未回答": [], "回答後の停滞": [], "予約の復旧確認": []}
+    groups: dict[str, list[dict]] = {"未提示": [], PRESENTED: [], UNDELIVERED_BOARD_ANSWER: [], SETTLED_CANDIDATES: [],
+                                   "担当の未回答": [], "回答後の停滞": [], "予約の復旧確認": []}
     for row in rows:
         state = row.get("state")
-        if state in ("stopped_after_answer", "回答済み・作業場なし"):
+        if state == "undelivered_board_answer":
+            groups[UNDELIVERED_BOARD_ANSWER].append(row)
+        elif state in ("stopped_after_answer", "回答済み・作業場なし"):
             groups["回答後の停滞"].append(row)
         elif state == "lost_schedule":
             groups["予約の復旧確認"].append(row)
@@ -1419,6 +1475,8 @@ def waiting_list(rows: list[dict], destination: Path) -> str:
             details = [row.get("name"), row.get("link"), excerpt(row.get("next_step"))]
             tail = "".join(f" / {part}" for part in details if part and part != "-")
             lines.append(f"{index + 1}. {stamp}　{label_text}{tail}")
+            if label == UNDELIVERED_BOARD_ANSWER:
+                lines.append(f"   - `{row['resend_command']}`")
             if label == SETTLED_CANDIDATES:
                 lines.extend(f"   - 根拠: {scan_sessions.jst_timestamp(proof.get('at')) or '時刻不明'} {proof['source']} {excerpt(proof['text'])}"
                              for proof in row["resolution_candidates"])
@@ -3259,6 +3317,8 @@ def summary(items: list[dict], now: datetime, kind: str = "") -> str:
             state = "三浦さんの問いに担当が未回答"
         elif state == "unpresented_answer":
             state = "未提示の答え"
+        elif state == "undelivered_board_answer":
+            state = UNDELIVERED_BOARD_ANSWER
         ask_id = (item.get("ask") or {}).get("id")
         info = item.get("info") or {}
         question = (item.get("question") or item.get("original") or item.get("task") or item.get("text")
@@ -3609,8 +3669,11 @@ def main(argv: list[str] | None = None) -> int:
                                                scan_sessions.absorb_verdicts(args.verdicts, write=False))
             entries = inbox_read.inbox_entries(inbox_read.paths()[0])
             answers_log = inbox_read.answers_path()
-            asks = inbox_read.open_asks(entries, inbox_read.answered_ids(answers_log))
-            open_ids = frozenset(ask.report["id"] for ask in asks)
+            closed = inbox_read.answered_ids(answers_log) | inbox_read.withdrawal_times(entries).keys()
+            failed = inbox_read.undelivered_answers(entries, closed)
+            failed_refs = {ref for delivery in failed for ref in delivery.asks}
+            open_ids = frozenset(ask.report["id"] for ask in inbox_read.open_asks(entries, frozenset(closed)))
+            asks = inbox_read.unanswered_asks(entries, frozenset(closed), failed)
             claims = inbox_read.read_claims(inbox_read.claims_path())
             open_keys = {key for ask in asks for key in (
                 ask.report["id"], *(f"{ask.report['id']}:{number}" for number in ask.open_questions))}
@@ -3635,7 +3698,7 @@ def main(argv: list[str] | None = None) -> int:
                         for item in answer_evidence.rejected_questions(answer_evidence.transcripts_of(
                             args.claude_projects.expanduser(), [worktree]), since)]
             result = stale_asks(rows, entries, open_ids, answer_evidence.from_arguments(args, answers_log),
-                                datetime.now(timezone.utc), state=data, handed=handed,
+                                datetime.now(timezone.utc), state=data, handed=handed, failed=failed,
                                 bindings=ask_state.handoff_bindings((item.decision, item.ask_id) for item in history if item.ask_id),
                                 claimed={ask.report["id"]: claim for ask in asks
                                          if (claim := inbox_read.ask_claim(ask, claims))},
@@ -3644,9 +3707,11 @@ def main(argv: list[str] | None = None) -> int:
                                     Path(row["path"]).name.startswith(CONSOLIDATE_PREFIX) for row in rows) else None)
             now = datetime.now(timezone.utc)
             presented = presented_now(data, {key: items[-1] for key, items in decided.items()}, now,
-                                      entries, presented_answers)
+                                      entries, presented_answers, handoffs=bound_asks(history),
+                                      closed=closed, failed=failed_refs)
             result = merge_presentations(result, presented, entries)
-            missing = {item["id"]: item for item in unpresented_handoffs(history, data, decided, evidence, entries, now)}
+            missing = {item["id"]: item for item in unpresented_handoffs(
+                history, data, decided, evidence, entries, now, closed=closed, failed=failed_refs)}
             for item in result:
                 missed = [missing.pop(key) for key in item.get("decisions", []) if key in missing]
                 if missed:
@@ -3672,7 +3737,7 @@ def main(argv: list[str] | None = None) -> int:
             for item in result:
                 item["pr"] = prs.get(item.get("row"), {"state": None, "head": None, "updatedAt": None})
             with_issue_states(result)
-        except READ_ERRORS as error:
+        except (*READ_ERRORS, sqlite3.Error) as error:
             print(f"hourly state: {error}", file=sys.stderr)
             return 1
         try:
