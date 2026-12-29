@@ -101,15 +101,17 @@ reads it). It first records answered each board adoption notice whose proposals
 already have a lane in the ledger, naming the lane on stderr; `~/.agents/skills/adoption-triage/scripts/ledger.py owner
 <proposal id>` shows a proposal's lane, brief, and whether it is done.
 For the lead, `open-asks --undelivered` lists confirmed Board delivery failures
-with the exact answer and a `send --ask … --decision-from-board` command.
+with the exact answer and either a `send --ask … --decision-from-board` command
+or instructions to record a new answer.
 `watch` reminds the lead once a failure has been pending for 15 minutes.
 Questions with unconfirmed delivery remain in the regular list. Confirmed failures
 leave the lead's list when the answer arrives or the lead records it as answered.
+Resending part of an ask requires a `send` release that accepts numbered question references with `--decision-from-board`.
 A resend command uses the same question scope the board saved. If a combined answer
 contains questions already settled or superseded, record the answer for the remaining
 questions separately on the board before resending.
 `stale-asks` and `waiting-list` show confirmed failures under 回答済み・未配信.
-`inbox_read.py claim` refuses questions in that section and prints the resend command.
+`inbox_read.py claim` refuses questions in that section and prints the resend command or instructions to record a new answer.
 When only part of an ask has a confirmed failure, use the question numbers to claim its unanswered questions.
 `scripts/retro.py status --pending` lists undecided proposal IDs, titles, and
 waiting minutes. `~/.agents/skills/adoption-triage/scripts/ledger.py list` prints one proposal per

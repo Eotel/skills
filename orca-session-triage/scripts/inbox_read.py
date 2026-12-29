@@ -696,10 +696,13 @@ def undelivered_claims(ids: Iterable[str], failed: Iterable[UndeliveredAnswer]) 
     blocked = {}
     for ident in ids:
         ask, _, part = ident.partition(":")
-        commands = dict.fromkeys(answer.resend() or answer.resend_guidance() for (base, _, number), answer in cases
-                                 if ask == base and (not part or not number or part == number))
-        if commands:
-            blocked[ident] = "回答済み・未配信。指揮に再送を依頼してください\n" + "\n".join(commands)
+        guidance = {}
+        for (base, _, number), answer in cases:
+            if ask == base and (not part or not number or part == number):
+                command = answer.resend()
+                guidance[("指揮に再送を依頼してください。\n" + command) if command else answer.resend_guidance()] = None
+        if guidance:
+            blocked[ident] = "回答済み・未配信。\n" + "\n".join(guidance)
     return blocked
 
 

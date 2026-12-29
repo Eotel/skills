@@ -300,6 +300,7 @@ class AskStateTests(unittest.TestCase):
         self.assertNotEqual(claimed.returncode, 0)
         self.assertIn("未配信の質問を指定してボードで回答を保存", claimed.stderr)
         self.assertNotIn("--decision-from-board", claimed.stderr)
+        self.assertNotIn("指揮に再送を依頼", claimed.stderr)
 
     def python(self, code: str) -> subprocess.CompletedProcess[str]:
         result = subprocess.run([sys.executable, "-c", code], cwd=SCRIPTS, env=self.env,
