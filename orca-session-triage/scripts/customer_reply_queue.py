@@ -1546,6 +1546,28 @@ def default_queue_file() -> Path:
     return hourly_state.DEFAULT_READS.expanduser() / "current" / "customer-reply-candidates.json"
 
 
+def decided_answers_in(text: str) -> dict[str, dict[str, Any]]:
+    """Find saved answers for the customer requests named in an ask."""
+    keys = set(BACKLOG_KEY.findall(text))
+    if not keys:
+        return {}
+    path = default_queue_file()
+    document = _read_queue_document(path)
+    if document.get("backlog_ok") is False:
+        raise ValueError(f"顧客依頼キューの Backlog 取得が失敗しています（{path}）")
+    answers = {}
+    for item in queue_items_from_document(document):
+        key = item["key"]
+        if key not in keys or not (answer := miura_answer_of(item)):
+            continue
+        request_at, _ = item_request_time(item)
+        answered_at = scan_sessions.parse_time(answer.get("answered_at"))
+        if request_at is not None and answered_at is not None and request_at > answered_at:
+            continue
+        answers[key] = answer
+    return answers
+
+
 def _read_queue_document(queue_path: Path) -> dict[str, Any]:
     document = json.loads(queue_path.read_text(encoding="utf-8"))
     if not isinstance(document, dict):

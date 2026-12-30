@@ -764,6 +764,13 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                 pane="p1", rows=[reply_row("DEMO-1", "comment-2")], now=second, run_dir="20261222T020200Z-c",
                 run_started=second, previous=json.loads(second_path.read_text(encoding="utf-8")))
             self.assertIsNone(renewed["queue"][0].get("miura_answer"))
+            with patch.object(customer_reply_queue, "default_queue_file", return_value=second_path):
+                answers = customer_reply_queue.decided_answers_in("DEMO-1 の対応はこれでよいですか？")
+                self.assertEqual(answers["DEMO-1"]["text"], "返信してください。")
+                self.assertEqual(answers["DEMO-1"]["answered_at"], "2026-12-22T11:10:00+09:00")
+                self.assertEqual(customer_reply_queue.decided_answers_in("DEMO-10 の対応はこれでよいですか？"), {})
+                second_path.write_text(json.dumps(renewed, ensure_ascii=False), encoding="utf-8")
+                self.assertEqual(customer_reply_queue.decided_answers_in("DEMO-1 の対応はこれでよいですか？"), {})
 
     def test_a_wait_on_the_lead_needs_an_ask_in_the_inbox_or_an_existing_lane(self) -> None:
         now = datetime(2026, 12, 22, 0, 2, 0, tzinfo=timezone.utc)
