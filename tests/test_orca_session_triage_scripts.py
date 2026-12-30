@@ -8085,6 +8085,27 @@ class RmCheckTests(unittest.TestCase):
         self.assertEqual((code, result["detached"]), (1, []))
         self.assertTrue(pushed.exists())
 
+    def test_worktrees_from_another_clone_block_removal_inside_builds_and_caches(self) -> None:
+        (self.main / ".git/info/exclude").write_text("build/\n")
+        clone = self.wt.parent / "clone"
+        git(self.main, "clone", "-q", str(self.main), str(clone))
+        for relative, dirty in (("build/job with space/merge", True), ("node_modules/cache/job/merge", False)):
+            with self.subTest(path=relative):
+                child = self.wt / relative
+                git(clone, "worktree", "add", "-q", "--detach", str(child))
+                if dirty:
+                    (child / "draft").write_text("keep\n")
+
+                code, result = self.run_main("--detach-nested")
+                self.assertEqual((code, result["ok"], result["detached"]), (1, False, []), result)
+                self.assertTrue(any(relative in reason for reason in result["reasons"]), result)
+                self.assertTrue(child.exists())
+                (child / "draft").unlink(missing_ok=True)
+                git(clone, "worktree", "remove", str(child))
+
+        code, result = self.run_main()
+        self.assertEqual((code, result["ok"]), (0, True), result)
+
     def nested_catalog(self, *, ref_format: str | None = None) -> Path:
         remote = Path(self.tmp.name) / "deps.git"
         git(Path(self.tmp.name), "init", "--bare", "-q", str(remote))
@@ -8304,6 +8325,26 @@ class RmCheckTests(unittest.TestCase):
 
                 self.assertEqual((code, result["detached"]), (1, []), result)
                 self.assertEqual(created.read_bytes(), b"private data")
+
+    def test_nested_detach_keeps_worktree_created_in_a_cache_after_preflight(self) -> None:
+        copy = self.nested_catalog().resolve()
+        deps = Path(self.tmp.name) / "deps"
+        (deps / ".git/info/exclude").write_text("node_modules/\n")
+        (copy / "stale.pyc").write_bytes(b"fixture bytecode")
+        child = copy / "node_modules/job/merge"
+        clean = rmcheck.clean_generated_untracked
+
+        def finish_cleanup(path: Path, files: dict[str, list[int]]) -> None:
+            clean(path, files)
+            git(deps, "worktree", "add", "-q", "--detach", str(child))
+            (child / "draft").write_text("keep\n")
+
+        with patch.object(rmcheck, "clean_generated_untracked", finish_cleanup):
+            code, result = self.run_main("--detach-nested")
+
+        self.assertEqual((code, result["detached"]), (1, []), result)
+        self.assertIn(str(child), " ".join(result["reasons"]))
+        self.assertEqual((child / "draft").read_text(), "keep\n")
 
     def test_nested_detach_keeps_a_detached_commit_created_during_bytecode_cleanup(self) -> None:
         copy = self.nested_catalog()

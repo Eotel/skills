@@ -348,6 +348,43 @@ def nested_worktrees(source: Path) -> list[Path]:
     return [path for path in candidates if (private := git_directories(path)) and private[0] != private[1]]
 
 
+def linked_worktree_blockers(root: Path, checked: Collection[Path] = (), *, skip_same_repository: bool = False) -> list[str]:
+    """Find linked worktrees outside the existing detach and restore paths."""
+    blockers: list[str] = []
+    parent_common = None
+
+    def scan_error(error: OSError) -> None:
+        blockers.append(f"could not check for nested worktrees: {error}")
+
+    for folder, dirs, files in os.walk(root, onerror=scan_error):
+        dirs[:] = [name for name in dirs if name.lower() != ".git"]
+        if folder == str(root) or not any(name.lower() == ".git" for name in files):
+            continue
+        copy = Path(folder)
+        if copy in checked:
+            continue
+        marker = copy / ".git"
+        try:
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                continue
+            with marker.open("rb") as stream:
+                if stream.read(8) != b"gitdir: ":
+                    continue
+            directories = git_directories(copy)
+            if directories is None:
+                blockers.append(f"could not verify the nested Git checkout at {copy}")
+            elif directories[0] != directories[1]:
+                if skip_same_repository and parent_common is None and (parent := git_directories(root)) is not None:
+                    parent_common = parent[1]
+                if directories[1] != parent_common:
+                    blockers.append(f"linked worktree remains inside: {copy}")
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError) as error:
+            blockers.append(f"could not verify the nested Git checkout at {copy}: {error}")
+    return sorted(blockers)
+
+
 def running(pid: int, started: str | None = None) -> bool:
     """Whether `pid` is a live process, not a zombie, and, given `started` as ps's lstart in UTC (the procStart of
     a lock), the process that started then rather than a later one given the same PID. True when ps cannot run."""
@@ -2020,7 +2057,8 @@ def check(worktree: str | Path, main: str | Path, base: str | None, compose_proj
         blockers.append(ignore_error)
     notes.extend(clone_notes)
     notes.extend(merge_notes)
-    local_deps = Path(worktree).resolve() / "local-deps"
+    root = Path(worktree).resolve()
+    local_deps = root / "local-deps"
     nested = [nested_check(copy, restore, hourly_local_deps=True)
               if hourly_local_deps and copy.is_relative_to(local_deps) else nested_check(copy, restore)
               for copy in dict.fromkeys([*untracked_nested, *nested])]
@@ -2031,7 +2069,9 @@ def check(worktree: str | Path, main: str | Path, base: str | None, compose_proj
                         "from their repositories first, so none is left as a prunable record" % ", ".join(ready))
     if held:
         blockers.append("worktrees of other repositories inside cannot be detached: " + ", ".join(held))
-    processes = processes_in(str(Path(worktree).resolve()), {pid: SCHEDULED_LOCK for pid in lock_holders})
+    blockers.extend(linked_worktree_blockers(root, {Path(item["path"]).resolve() for item in nested},
+                                              skip_same_repository=True))
+    processes = processes_in(str(root), {pid: SCHEDULED_LOCK for pid in lock_holders})
     if processes is None:
         blockers.append("processes could not be checked; check running processes before removing the worktree")
     else:
@@ -3296,7 +3336,9 @@ def main(argv: list[str] | None = None, worktree_notes: WorktreeNotes = OrcaNote
                 except (OSError, ValueError) as error:
                     detach_error = f"子 worktree {copy.relative_to(root)} を削除直前に確認できません（{error}）"
                     break
-                if ignored_blockers := nested_ignored_blockers(copy, item["repository"]):
+                ignored_blockers = nested_ignored_blockers(copy, item["repository"])
+                ignored_blockers.extend(linked_worktree_blockers(copy))
+                if ignored_blockers:
                     detach_error = f"子 worktree {copy.relative_to(root)} が削除直前に変わりました"
                     decided.extend(ignored_blockers)
                     break
