@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator
+from itertools import groupby
 from pathlib import Path
 import posixpath
 import re
@@ -33,7 +34,8 @@ SHEET_NAMESPACES = (
 )
 THREADED_COMMENT = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment"
 THREADED_NS = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"
-INTERNAL_TERMS = re.compile("仮定|前提|未確認|計算用|社内|メモ")
+INTERNAL_TERMS = re.compile("仮定|前提|未確認|計算用|社内|メモ(?!リ)")
+NOTE_PREFIX = re.compile(r"(?:\s|注[：:）)]|[※【（(・*＊])*")
 XML_TRUE = {"true", "1"}
 
 
@@ -155,6 +157,18 @@ def cell_text(cell: ET.Element, strings: list[str], ns: dict[str, str]) -> str:
     return ""
 
 
+def column_label(index: int) -> str:
+    letters = []
+    while index > 0:
+        index, offset = divmod(index - 1, 26)
+        letters.append(chr(ord("A") + offset))
+    return "".join(reversed(letters))
+
+
+def range_label(first: str, last: str) -> str:
+    return first if first == last else f"{first}–{last}"
+
+
 def inspect_worksheet(
     root: ET.Element, sheet: str, strings: list[str], ns: dict[str, str], names: re.Pattern[str] | None
 ) -> Iterator[str]:
@@ -163,18 +177,26 @@ def inspect_worksheet(
         yield f"{sheet}: 既定で行が非表示"
     for column in root.iterfind("cols/col", ns):
         if column.get("hidden") in XML_TRUE:
-            first, last = column.get("min", "?"), column.get("max", "?")
-            yield f"{sheet}: 非表示の列 {first if first == last else f'{first}–{last}'}"
+            first = column_label(int(column.attrib["min"]))
+            last = column_label(int(column.attrib["max"]))
+            yield f"{sheet}: 非表示の列 {range_label(first, last)}"
+    hidden_rows = []
+    number = 0
     for row in root.iterfind("sheetData/row", ns):
+        number = int(row.get("r", str(number + 1)))
         if row.get("hidden") in XML_TRUE:
-            yield f"{sheet}: 非表示の行 {row.get('r', '?')}"
+            hidden_rows.append(number)
         for cell in row.iterfind("c", ns):
             value = cell_text(cell, strings, ns).strip()
             location = f"{sheet}!{cell.get('r', '?')}"
-            if INTERNAL_TERMS.match(value.removeprefix("※").lstrip()):
-                yield f"{location}: 内部用の注記 {value}"
+            for line in value.splitlines():
+                if INTERNAL_TERMS.match(NOTE_PREFIX.sub("", line, count=1)):
+                    yield f"{location}: 内部用の注記 {line.strip()}"
             for finding in honorifics(value, names):
                 yield f"{location}: {finding}"
+    for _, consecutive in groupby(enumerate(hidden_rows), key=lambda item: item[1] - item[0]):
+        rows = [str(number) for _, number in consecutive]
+        yield f"{sheet}: 非表示の行 {range_label(rows[0], rows[-1])}"
 
 
 def lint_workbook(workbook: Path, names: re.Pattern[str] | None) -> Iterator[str]:

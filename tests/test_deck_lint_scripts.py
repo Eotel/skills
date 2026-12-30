@@ -109,10 +109,13 @@ class WorkbookLintTests(unittest.TestCase):
 
     def test_reports_internal_material_and_honorific_with_locations_and_exit_one(self) -> None:
         result = self.lint(
-            '<cols><col min="2" max="3" hidden="true"/></cols><sheetData><row r="1" hidden="1">'
+            '<cols><col min="26" max="28" hidden="true"/></cols><sheetData><row r="1" hidden="1">'
             '<c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>　※メモ：確認中</t></is></c>'
             '<c r="C1" t="str"><f>"仮定：暫定"</f><v>仮定：暫定</v></c>'
-            '<c r="D1" t="inlineStr"><is><t>架空テスト工業株式会社</t></is></c></row></sheetData>',
+            '<c r="D1" t="inlineStr"><is><t>架空テスト工業株式会社</t></is></c>'
+            '<c r="G1" t="inlineStr"><is><t>公開用の表題&#10;【前提】暫定</t></is></c>'
+            '<c r="H1" t="inlineStr"><is><t>注）未確認：数量</t></is></c></row>'
+            '<row r="2" hidden="true"/><row r="4" hidden="1"/></sheetData>',
             '<sheetData/>',
             internal=True,
         )
@@ -120,21 +123,25 @@ class WorkbookLintTests(unittest.TestCase):
         for finding in (
             "工程リスト（社内）: 非表示のシート",
             "工程リスト（社内）: 内部用のシート名",
-            "見積書: 非表示の列 2–3",
-            "見積書: 非表示の行 1",
+            "見積書: 非表示の列 Z–AB",
+            "見積書: 非表示の行 1–2",
+            "見積書: 非表示の行 4",
             "見積書!A1: 内部用の注記 前提：暫定金額",
             "見積書!B1: 内部用の注記 ※メモ：確認中",
             "見積書!C1: 内部用の注記 仮定：暫定",
             "見積書!D1: 「様」が続かない名前",
             "見積書!E1: セルのメモ",
             "見積書!F1: セルのコメント",
+            "見積書!G1: 内部用の注記 【前提】暫定",
+            "見積書!H1: 内部用の注記 注）未確認：数量",
         ):
             self.assertIn(finding, result.stdout)
 
     def test_accepts_clean_estimate_and_schedule(self) -> None:
         result = self.lint(
             '<cols><col min="2" max="3" hidden="false"/></cols><sheetData><row r="1" hidden="0">'
-            '<c r="A1" t="s"><v>1</v></c><c r="B1"><v>1000</v></c></row></sheetData>',
+            '<c r="A1" t="s"><v>1</v></c><c r="B1"><v>1000</v></c>'
+            '<c r="C1" t="inlineStr"><is><t>メモリ32GB</t></is></c></row></sheetData>',
             '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>作業前提を確認</t></is></c></row></sheetData>',
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
