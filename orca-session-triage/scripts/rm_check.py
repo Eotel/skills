@@ -348,13 +348,13 @@ def nested_worktrees(source: Path) -> list[Path]:
     return [path for path in candidates if (private := git_directories(path)) and private[0] != private[1]]
 
 
-def linked_worktree_blockers(root: Path, checked: Collection[Path] = (), *, skip_same_repository: bool = False) -> list[str]:
+def linked_worktree_blockers(root: Path, checked: Collection[Path] = ()) -> list[str]:
     """Find linked worktrees outside the existing detach and restore paths."""
     blockers: list[str] = []
-    parent_common = None
 
     def scan_error(error: OSError) -> None:
-        blockers.append(f"could not check for nested worktrees: {error}")
+        if not isinstance(error, FileNotFoundError):
+            blockers.append(f"could not check for nested worktrees: {error}")
 
     for folder, dirs, files in os.walk(root, onerror=scan_error):
         dirs[:] = [name for name in dirs if name.lower() != ".git"]
@@ -374,10 +374,7 @@ def linked_worktree_blockers(root: Path, checked: Collection[Path] = (), *, skip
             if directories is None:
                 blockers.append(f"could not verify the nested Git checkout at {copy}")
             elif directories[0] != directories[1]:
-                if skip_same_repository and parent_common is None and (parent := git_directories(root)) is not None:
-                    parent_common = parent[1]
-                if directories[1] != parent_common:
-                    blockers.append(f"linked worktree remains inside: {copy}")
+                blockers.append(f"linked worktree remains inside: {copy}")
         except FileNotFoundError:
             continue
         except (OSError, RuntimeError) as error:
@@ -1980,10 +1977,11 @@ def moved_since(worktree: Path, since: datetime, restored: dict[str, list[int]],
     return blockers
 
 
-def registered_children(root: Path, main: Path, checked: set[Path]) -> list[str]:
+def registered_children(root: Path, main: Path, checked: set[Path]) -> tuple[set[Path], list[str]]:
     listing = git(root, "worktree", "list", "--porcelain", "-z")
     if listing.returncode:
-        return ["Git worktree registration could not be checked"]
+        return set(), ["Git worktree registration could not be checked"]
+    found: set[Path] = set()
     blockers = []
     for record in listing.stdout.split("\0\0"):
         if not record.startswith("worktree "):
@@ -1991,13 +1989,14 @@ def registered_children(root: Path, main: Path, checked: set[Path]) -> list[str]
         child = Path(record.partition("\0")[0][9:]).resolve()
         if child == root or child in checked or not child.is_relative_to(root) or not child.is_dir():
             continue
+        found.add(child)
         status = git(child, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
         changes = "unknown" if status.returncode else ("yes" if status.stdout else "no")
         head = git(child, "rev-parse", "HEAD").stdout.strip()
         remote = "confirmed" if head and on_remote(child, head) else "unconfirmed"
         blockers.append(f"registered worktree {child} (uncommitted changes: {changes}, HEAD on remote: {remote}). "
                         f"After review: git -C {shlex.quote(str(main))} worktree remove {shlex.quote(str(child))}")
-    return blockers
+    return found, blockers
 
 
 def check(worktree: str | Path, main: str | Path, base: str | None, compose_projects: Sequence[ComposeProject], pr: dict | None = None, pr_head: str | None = None, head_ahead_of_pr: int | None = None,
@@ -2083,8 +2082,9 @@ def check(worktree: str | Path, main: str | Path, base: str | None, compose_proj
               if hourly_local_deps and copy.is_relative_to(local_deps) else nested_check(copy, restore)
               for copy in dict.fromkeys([*untracked_nested, *nested])]
     checked = {Path(item["path"]).resolve() for item in nested}
-    blockers.extend(registered_children(root, Path(main).resolve(), checked))
-    blockers.extend(linked_worktree_blockers(root, checked, skip_same_repository=True))
+    registered, registration_blockers = registered_children(root, Path(main).resolve(), checked)
+    blockers.extend(registration_blockers)
+    blockers.extend(linked_worktree_blockers(root, checked | registered))
     ready = [item["path"] for item in nested if not item["blockers"]]
     held = ["%s (%s)" % (item["path"], "; ".join(item["blockers"])) for item in nested if item["blockers"]]
     if ready:

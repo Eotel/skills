@@ -318,8 +318,10 @@ Run these per worktree, in order.
      while the worktree has other blockers, paths to review, or a copy with
      blockers, since a kept worktree still needs its copies.
      The check also looks for linked worktrees at any depth, including in ignored
-     caches. A linked worktree from another clone outside the existing detach
-     paths keeps the parent. Its path is listed in `reasons` for separate review.
+     caches and at paths missing from the Git worktree list. A linked worktree
+     outside the existing detach paths keeps the parent and blocks archiving
+     with `--archive-scratch` or `--archive-path`. Its path is listed in `reasons`
+     for separate review.
      Hourly cleanup also handles linked worktrees of other repositories under
      `local-deps/` after the parent PR has ended. Each child HEAD must resolve
      on GitHub. The check accepts generated gettext catalogs and preserves

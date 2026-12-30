@@ -5460,6 +5460,19 @@ class RmCheckTests(unittest.TestCase):
         self.assertIn("worktree remove", str(result["reasons"]))
         self.assertTrue((child / "draft").is_file())
 
+    def test_moved_child_blocks_removal_even_when_its_registration_lists_the_old_path(self) -> None:
+        cache = self.wt / "node_modules/cache"
+        child = cache / "job/merge"
+        git(self.wt, "worktree", "add", "-q", "--detach", str(child))
+        (child / "draft").write_text("keep\n")
+        moved = cache.rename(cache.with_name("old cache")) / "job/merge"
+
+        code, result = self.run_main("--detach-nested")
+
+        self.assertEqual((code, result["ok"], result["detached"]), (1, False, []), result)
+        self.assertIn(str(moved.resolve()), " ".join(result["reasons"]))
+        self.assertEqual((moved / "draft").read_text(), "keep\n")
+
     def test_held_directory_reports_clone_branches_changes_stash_and_size(self) -> None:
         (self.main / ".git/info/exclude").write_text("sandbox/\ndata/\n")
         sandbox = self.wt / "sandbox"
