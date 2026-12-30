@@ -764,6 +764,42 @@ class CustomerReplyQueueRegressionTests(unittest.TestCase):
                 pane="p1", rows=[reply_row("DEMO-1", "comment-2")], now=second, run_dir="20261222T020200Z-c",
                 run_started=second, previous=json.loads(second_path.read_text(encoding="utf-8")))
             self.assertIsNone(renewed["queue"][0].get("miura_answer"))
+            with patch.object(customer_reply_queue, "default_queue_file", return_value=second_path):
+                answers = customer_reply_queue.decided_answers_in("DEMO-1 の対応はこれでよいですか？")
+                self.assertEqual(answers["DEMO-1"]["text"], "返信してください。")
+                self.assertEqual(answers["DEMO-1"]["answered_at"], "2026-12-22T11:10:00+09:00")
+                self.assertEqual(customer_reply_queue.decided_answers_in("DEMO-10 の対応はこれでよいですか？"), {})
+                renewed["queue"][0]["request_at"] = "2026-12-22T12:00:00+09:00"
+                renewed["queue"][0]["miura_answer"] = answers["DEMO-1"]
+                customer_reply_queue.record_artifact(
+                    second_path, "DEMO-1", {"kind": "reply_draft", "draft": "ご依頼の内容を確認いたしました。"},
+                    now=datetime(2026, 12, 22, 2, 30, tzinfo=timezone.utc),
+                    handoff={"worktree": "repo/lane-1"},
+                )
+                self.assertEqual(customer_reply_queue.decided_answers_in("DEMO-1 の返信案を確認してください。"), {})
+                second_path.write_text(json.dumps(renewed, ensure_ascii=False), encoding="utf-8")
+                self.assertEqual(customer_reply_queue.decided_answers_in("DEMO-1 の対応はこれでよいですか？"), {})
+
+    def test_question_uses_last_completed_reply_queue_while_current_read_is_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            current = root / "current"
+            previous = root / "20261222T000200Z-completed"
+            pending = root / "20261222T010200Z-pending"
+            previous.mkdir()
+            pending.mkdir()
+            current.symlink_to(pending, target_is_directory=True)
+            answer = {"text": "この内容で返信してください。", "answered_at": "2026-12-22T09:30:00+09:00"}
+            (previous / "customer-reply-candidates.json").write_text(json.dumps({
+                "backlog_ok": True, "queue": [{"key": "DEMO-1", "miura_answer": answer}],
+            }), encoding="utf-8")
+            queue_path = current / "customer-reply-candidates.json"
+            with patch.object(customer_reply_queue, "default_queue_file", return_value=queue_path):
+                self.assertEqual(customer_reply_queue.decided_answers_in("DEMO-1 の確認"), {"DEMO-1": answer})
+                queue_path.write_text(json.dumps({"backlog_ok": False}), encoding="utf-8")
+                self.assertEqual(customer_reply_queue.decided_answers_in("DEMO-1 の確認"), {"DEMO-1": answer})
+                queue_path.write_text(json.dumps({"backlog_ok": True, "queue": []}), encoding="utf-8")
+                self.assertEqual(customer_reply_queue.decided_answers_in("DEMO-1 の確認"), {})
 
     def test_a_wait_on_the_lead_needs_an_ask_in_the_inbox_or_an_existing_lane(self) -> None:
         now = datetime(2026, 12, 22, 0, 2, 0, tzinfo=timezone.utc)
