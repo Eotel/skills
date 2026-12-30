@@ -144,9 +144,9 @@ The lead asks on Orca Board with `triage-notify --kind ask --waits-on 三浦さ�
 Split multiple selections into single-choice questions. Leave a lane’s answerable ask on the board.
 For an ordinary ask that requires the user's decision (for example a production write),
 a missing `waits_on` labels it as waiting on the lead even when the board can accept an answer.
-Use `"$ORCA_BRIEFS_BIN/send" "$handle" --file "$request"` without `--ask` to request
+Use `send "$handle" --file "$request"` without `--ask` to request
 re-registration from its author. State that this grants no approval. The author checks that
-the ask is still open and runs `"$ORCA_BRIEFS_BIN/triage-notify" --kind ask --waits-on 三浦さん --withdraws "$id" --questions "$questions" --file "$body"`
+the ask is still open and runs `triage-notify --kind ask --waits-on 三浦さん --withdraws "$id" --questions "$questions" --file "$body"`
 with the original text and choices. For partially answered asks, replace only the remaining parts by ID.
 To add advice to the current ask, run `python3 ~/ghq/github.com/Eotel/orca-board/orca_board/commitments.py annotate "$id" "$note"`.
 For a formal Backlog posting confirmation (`backlog_report` phase `review`),
@@ -863,7 +863,7 @@ once and allow notifications; a request from a terminal tab is refused.
 4. 定時の報告には、三浦さんの回答が必要な項目だけを `render` の冒頭の節に記載する。
    `waiting-list.md` のほかの項目は件数と一覧のパスを記載し、担当か指揮に引き継ぐ。
    「解消の候補」は根拠を確認し、解消済みなら一覧の `close_command` で閉じる。
-   報告の最後に、`"$ORCA_BRIEFS_BIN/cloud-lane" share` の 1 行（その日に始めた担当のクラウドと手元の件数）を記載する。
+   報告の最後に、`cloud-lane share` の 1 行（その日に始めた担当のクラウドと手元の件数）を記載する。
    「予約の復旧確認」では予定していた処理の実行履歴を確認し、未実行なら復旧の要否を報告する。
    保存済みの結果から再生成するには
    `scripts/hourly_state.py waiting-list --from stale-asks.json --out waiting-list.md` を使う。
