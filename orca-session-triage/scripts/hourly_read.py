@@ -118,6 +118,10 @@ def sleep_notice(name: str, seconds: float, elapsed: float, timeout: float) -> s
             f"処理の経過は {elapsed:.1f} 秒、上限は {timeout:g} 秒")
 
 
+class ReadTimeout(subprocess.TimeoutExpired):
+    reported_sleep: float
+
+
 class ReadProcess(subprocess.CompletedProcess[str]):
     reported_sleep: float = 0
 
@@ -139,7 +143,9 @@ def run_command(command: list[str], *, stdout: TextIO, stderr: TextIO, text: boo
                 except subprocess.TimeoutExpired:
                     elapsed = time.monotonic() - started
                     if elapsed >= timeout:
-                        raise subprocess.TimeoutExpired(command, timeout) from None
+                        error = ReadTimeout(command, timeout)
+                        error.reported_sleep = reported
+                        raise error from None
                     gap = time.time_ns() / 1e9 - wall - elapsed
                     if gap - reported > 60:
                         print(sleep_notice(Path(stdout.name).stem, gap, elapsed, timeout), flush=True)
@@ -166,6 +172,8 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
             if isinstance(completed, ReadProcess):
                 reported = completed.reported_sleep
         except subprocess.TimeoutExpired as error:
+            if isinstance(error, ReadTimeout):
+                reported = error.reported_sleep
             result.update(exit_code=124, error=str(error))
             errors.write(str(error) + "\n")
         except OSError as error:
@@ -1349,6 +1357,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.action == "show":
         root = args.output_root.expanduser().resolve()
+        if args.name == "close-finished":
+            args.name = "cleanup-result"
         if not math.isfinite(args.wait) or args.wait < 0 or (args.wait and args.name != "cleanup-result"):
             parser.error("--wait requires cleanup-result and a nonnegative finite duration")
         directory = (args.dir or root / "current").expanduser().resolve()
@@ -1390,6 +1400,8 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("保存した標準出力には --key と --state を指定できません")
                 result_path = None if args.name == "inbox" else record.get("result")
                 filename = Path(result_path or record.get("stdout") or "").name
+                if not filename:
+                    raise ValueError(record.get("error") or "保存済みの出力がありません")
                 if filename not in (args.name + ".json", args.name + ".stdout", args.name + ".retry.stdout"):
                     raise ValueError("保存した標準出力のファイル名が一致しません")
                 sys.stdout.write((directory / filename).read_text(encoding="utf-8"))
