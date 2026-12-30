@@ -1552,13 +1552,18 @@ def decided_answers_in(text: str) -> dict[str, dict[str, Any]]:
     if not keys:
         return {}
     path = default_queue_file()
-    document = _read_queue_document(path)
-    if document.get("backlog_ok") is False:
-        raise ValueError(f"顧客依頼キューの Backlog 取得が失敗しています（{path}）")
+    try:
+        document = _read_queue_document(path)
+    except FileNotFoundError:
+        document = None
+    if document is None or document.get("backlog_ok") is False:
+        document = latest_previous_document(path.parent.parent)
+    if document is None:
+        raise ValueError(f"参照できる顧客依頼キューがありません（{path}）")
     answers = {}
     for item in queue_items_from_document(document):
         key = item["key"]
-        if key not in keys or not (answer := miura_answer_of(item)):
+        if key not in keys or not (answer := miura_answer_of(item)) or asks_miura(item):
             continue
         request_at, _ = item_request_time(item)
         answered_at = scan_sessions.parse_time(answer.get("answered_at"))
