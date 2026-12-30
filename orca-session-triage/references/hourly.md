@@ -284,8 +284,9 @@ by hand.
 
 ## Decisions for the user reach the board as asks
 
-The board lists only `ask` entries; an `info` never appears there. A customer
-reply draft or an unanswered item that waits on 三浦さん goes out in the same run as
+The board lists only `ask` entries; an `info` never appears there. Save the
+customer reply draft with `customer_reply_queue.py record` before asking for approval.
+A draft or an unanswered item that waits on 三浦さん goes out in the same run as
 `triage-notify --kind ask --waits-on 三浦さん --questions …`, reusing the ID of
 an existing ask or decision key, and its ID is recorded with
 `customer_reply_queue.py present --channel board_ask --ref <ask id>`. For a
@@ -503,6 +504,10 @@ Start the final report with the output of `customer_reply_queue.py render` (see 
 The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
 `返信` and `担当確認` rows, tracker deadlines of today or earlier in Japan (`期限`), and unstarted (`未対応`) Backlog gaps assigned to me (`mine: 1`, `need: 対応`) with no workspace (`書いた workspace なし`) unless marked `ignored` by a `tracker:<KEY>` `放置` decision.
 For `返信` rows whose `request_id` matches the previous run, `queue` carries over `first_seen_at`, valid `artifact`, `miura_answer`, `handoff`, and `previous_presentations` while requiring a fresh presentation record for the current run; a newer customer comment resets the item to `pending`.
+When `triage-notify` supports `--reconsider-answer`, it checks the latest available customer reply queue
+for questions addressed to Miura. A question about an already decided request is refused with the saved answer and its time.
+A new customer request allows another question once the hourly read includes it. Use `--reconsider-answer`
+to revisit the saved answer or to ask about a different point that mentions the same issue.
 Before running reads, `hourly_read.py` checks `later_runs` and exits with code 3 when a later non-`skipped_precheck` scheduled run already started (pass `--force` to override).
 
 The 15-minute stall check also reports new external Backlog comments on issues
