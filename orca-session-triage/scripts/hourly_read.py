@@ -118,6 +118,10 @@ def sleep_notice(name: str, seconds: float, elapsed: float, timeout: float) -> s
             f"処理の経過は {elapsed:.1f} 秒、上限は {timeout:g} 秒")
 
 
+class ReadProcess(subprocess.CompletedProcess[str]):
+    reported_sleep: float = 0
+
+
 def run_command(command: list[str], *, stdout: TextIO, stderr: TextIO, text: bool,
                 timeout: float, env: dict[str, str] | None) -> subprocess.CompletedProcess[str]:
     with subprocess.Popen(command, stdout=stdout, stderr=stderr, text=text, env=env,
@@ -129,7 +133,9 @@ def run_command(command: list[str], *, stdout: TextIO, stderr: TextIO, text: boo
             while True:
                 remaining = timeout - (time.monotonic() - started)
                 try:
-                    return subprocess.CompletedProcess(command, process.wait(timeout=min(10, max(0, remaining))))
+                    completed = ReadProcess(command, process.wait(timeout=min(10, max(0, remaining))))
+                    completed.reported_sleep = reported
+                    return completed
                 except subprocess.TimeoutExpired:
                     elapsed = time.monotonic() - started
                     if elapsed >= timeout:
@@ -150,12 +156,15 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
     result = {**dict.fromkeys(RECORD_KEYS), "name": task.name, "command": task.command, "exit_code": 0,
               "stdout": str(stdout), "stderr": str(stderr)}
     started = time.monotonic()
+    reported = 0.0
     result["started_at"] = time.time()
     with stdout.open("w", encoding="utf-8") as output, stderr.open("w", encoding="utf-8") as errors:
         try:
             env = {**os.environ, "TOPIC_CHECK_FIXER_JSON": "1"} if task.name == "topic-check" else None
             completed = run_command(task.command, stdout=output, stderr=errors, text=True, timeout=timeout, env=env)
             result["exit_code"] = completed.returncode
+            if isinstance(completed, ReadProcess):
+                reported = completed.reported_sleep
         except subprocess.TimeoutExpired as error:
             result.update(exit_code=124, error=str(error))
             errors.write(str(error) + "\n")
@@ -178,7 +187,8 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
     gap = result["finished_at"] - result["started_at"] - result["elapsed_seconds"]
     if gap > 60:
         result["sleep_seconds"] = round(gap, 3)
-        print(sleep_notice(stem, gap, result["elapsed_seconds"], timeout), flush=True)
+        if gap - reported > 60:
+            print(sleep_notice(stem, gap, result["elapsed_seconds"], timeout), flush=True)
     return result
 
 
@@ -211,7 +221,7 @@ def retry_read(task: ReadTask, directory: Path, timeout: float, first: dict, rea
                        "first_exit_code": first["exit_code"], "first_stdout": first["stdout"],
                        "first_stderr": first["stderr"], "first_error": first["error"],
                        "first_started_at": first["started_at"], "first_finished_at": first["finished_at"],
-                       "first_elapsed_seconds": first["elapsed_seconds"]}
+                       "first_elapsed_seconds": first["elapsed_seconds"], "first_sleep_seconds": first.get("sleep_seconds")}
     return result
 
 
@@ -1374,10 +1384,12 @@ def main(argv: list[str] | None = None) -> int:
                 records = json.loads((directory / "results.json").read_text(encoding="utf-8"))
                 record = next((row for row in records if row.get("name") == args.name), None)
                 if not record or Path(args.name).name != args.name:
-                    raise ValueError("保存済みの出力がありません")
+                    choices = ", ".join(row["name"] for row in records if row.get("name"))
+                    raise ValueError(f"保存済みの出力がありません。候補は {choices} です")
                 if args.key or args.state:
                     raise ValueError("保存した標準出力には --key と --state を指定できません")
-                filename = Path(record.get("result") or record.get("stdout") or "").name
+                result_path = None if args.name == "inbox" else record.get("result")
+                filename = Path(result_path or record.get("stdout") or "").name
                 if filename not in (args.name + ".json", args.name + ".stdout", args.name + ".retry.stdout"):
                     raise ValueError("保存した標準出力のファイル名が一致しません")
                 sys.stdout.write((directory / filename).read_text(encoding="utf-8"))

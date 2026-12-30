@@ -5428,6 +5428,26 @@ class FakeWorktreeNotes:
 
 
 class RmCheckTests(unittest.TestCase):
+    def same_repo_child(self) -> Path:
+        (self.main / ".git/info/exclude").write_text("local-deps/\n")
+        child = self.wt / "local-deps/self"
+        git(self.main, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.main, "worktree", "add", "-q", "--detach", str(child))
+        return child
+
+    def test_same_repo_child_detaches_after_checks(self) -> None:
+        child = self.same_repo_child()
+        code, result = self.run_main("--detach-nested")
+        self.assertEqual(code, 0, result)
+        self.assertFalse(child.exists())
+
+    def test_same_repo_child_detaches_after_approved_restore(self) -> None:
+        child = self.same_repo_child()
+        (child / "app.txt").write_text("changed")
+        code, result = self.run_main("--restore-nested", "local-deps/self", "--apply-restore-nested")
+        self.assertEqual(code, 0, result)
+        self.assertFalse(child.exists())
+
     def test_deep_registered_worktree_blocks_removal(self) -> None:
         (self.main / ".git/info/exclude").write_text("build/\n")
         child = self.wt / "build/job with space/merge"
@@ -5437,7 +5457,7 @@ class RmCheckTests(unittest.TestCase):
         self.assertEqual(code, 1, result)
         self.assertFalse(result["ok"])
         self.assertIn("build/job with space/merge", str(result["reasons"]))
-        self.assertIn("git worktree remove", str(result["reasons"]))
+        self.assertIn("worktree remove", str(result["reasons"]))
         self.assertTrue((child / "draft").is_file())
 
     def test_held_directory_reports_clone_branches_changes_stash_and_size(self) -> None:
@@ -12851,15 +12871,16 @@ class HourlyReadTests(unittest.TestCase):
             (directory / "open-asks.json").write_text(json.dumps([
                 {"id": "a1", "ts": "2026-12-30T01:00:00Z", "source": "lane", "waits_on": "指揮",
                  "text": "判断を\nお願いします"}]))
-            (directory / "handoff-last.stdout").write_text("saved text")
+            (directory / "inbox.stdout").write_text("saved text")
+            (directory / "inbox.json").write_text('{"next_offset":3}')
             (directory / "results.json").write_text(json.dumps([
-                {"name": "handoff-last", "stdout": str(directory / "handoff-last.stdout")}]))
+                {"name": "inbox", "stdout": str(directory / "inbox.stdout"), "result": str(directory / "inbox.json")}]))
             self.assertEqual(hourly.main(["show", "open-asks", "--dir", root]), 0)
             self.assertIn("lane | 指揮 | 判断を お願いします", output.getvalue())
-            self.assertEqual(hourly.main(["show", "handoff-last", "--dir", root]), 0)
+            self.assertEqual(hourly.main(["show", "inbox", "--dir", root]), 0)
             self.assertTrue(output.getvalue().endswith("saved text"))
 
-    def test_sleep_does_not_count_toward_timeout(self) -> None:
+    def test_wall_clock_gap_records_estimated_sleep(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as output, (
             patch.object(hourly.time, "time", side_effect=[100, 225])

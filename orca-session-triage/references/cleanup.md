@@ -303,7 +303,11 @@ Run these per worktree, in order.
      listed here with `lock`, not as a path to review. The commands the check's
      output is piped into are not listed, including readers of a batch
      wrapper's output. Other processes in the same process group still count.
-   - `nested_worktrees` lists worktrees of other repositories inside the
+   - For the same repository, Git registrations anywhere below the checkout
+     also block removal. For a child outside the nested checks below, inspect
+     its changes and remote status before considering the displayed command.
+     The check never removes such a child.
+   - `nested_worktrees` lists worktrees inside the
      checkout (such as `local-deps/<repo>`), each with its own `blockers`
      (uncommitted changes, ignored paths to open, HEAD on no remote). A tracked
      `.mo` changed beside an unchanged `.po` is a recompiled catalog, not a

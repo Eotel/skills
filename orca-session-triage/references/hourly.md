@@ -313,7 +313,9 @@ each with the keys `name`, `command`, `exit_code`, `stdout` and `stderr` (paths
 of the command's output files), `result` (the path of its JSON result, or
 null), `error`, `retry`, `compared_to`, `changes`, `read_at` (Unix seconds),
 `next_offset`, `gh_warning`, `started_at`, `finished_at` (Unix seconds),
-`elapsed_seconds`, and `outcome`. A topic check that compares every record and
+`elapsed_seconds`, `sleep_seconds`, and `outcome`. A wall-clock gap over 60 seconds
+relative to monotonic time is an estimate of sleep. Clock adjustments can also
+cause a gap. A retry keeps the first estimate in `retry.first_sleep_seconds`. A topic check that compares every record and
 finds differences exits 1: its line reads
 `topic-check: 食い違い N 件（読み取りは成功）`, its `outcome` is `drift`, and the
 read counts as completed. Any other nonzero exit is a failed read. At startup
@@ -375,6 +377,10 @@ Run the two assignments at the end of the report once, then copy the command
 after `|` to inspect a saved file from that run with `--dir`.
 Without it, `show` uses the current run. Each line gives the key, state, JST
 timestamp if recorded, and the first 160 characters.
+For `show open-asks`, each line gives the ID, JST timestamp, source, addressee
+and message preview. For other commands without a summary, use the name in
+`results.json` to display the saved JSON or standard output. For example,
+`scripts/hourly_read.py show inbox` displays the saved messages.
 For `ui-server-waits`, `tracker-gaps`, `project-exceptions`, and `unanswered`,
 use the same command. The first line lists new and gone keys when the run
 recorded them. Use `scripts/hourly_read.py show customer-reply-candidates --key KEY`
