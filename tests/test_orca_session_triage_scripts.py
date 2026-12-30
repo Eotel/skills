@@ -9917,6 +9917,58 @@ class HandoffProposalTests(unittest.TestCase):
 
 
 class HourlyStateTests(unittest.TestCase):
+    def test_no_handoff_excludes_waits_until_the_worktree_speaks_again(self) -> None:
+        path = "/w/lane"
+        before, decision_at, after = ("2026-12-29T01:00:00+00:00", "2026-12-29T02:00:00+00:00",
+                                      "2026-12-29T03:00:00+00:00")
+        question = "Should we proceed with this task?"
+        answer = self.source("answer.txt", "この作業場の質問は引き継がない。")
+        body = self.source("body.txt", question)
+        scan = self.root / "scan.json"
+        rows = [{"path": path, "class": "waiting", "claude": {"final_text": question, "final_at": before}},
+                {"path": "/w/other", "class": "waiting", "claude": {"final_text": "Other question", "final_at": before}}]
+        scan.write_text(json.dumps(rows))
+        self.call("presented", "--key", f"row:{path}", "--owner", path, "--since", before, "--from", str(scan),
+                  "--text-file", body)
+        self.call("asked", "--row", path, "--decision", "question:lane", "--no-comment",
+                  "--final-message-file", body, "--question-file", body)
+        (self.root / "inbox.jsonl").touch()
+        decisions = self.root / "decisions.jsonl"
+        write_jsonl(decisions, [{"id": "legacy", "decision": "next:lane::question", "answer": Path(answer).read_text(),
+                                 "decided_at": decision_at}])
+        code, baseline = self.call("stale-asks", "--from", str(scan))
+        self.assertEqual(code, 0)
+        self.assertEqual({item["name"] for item in baseline}, {"lane", "other"})
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = hourly_state.lead_decisions.main(["--decisions-file", str(decisions), "record",
+                                                     "--no-handoff", "lane", "--from", str(scan),
+                                                     "--answer-file", answer, "--decided-at", decision_at])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["decision"], f"no-handoff:{path}")
+        _, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertEqual([item["name"] for item in stale if item["state"] != "no_handoff"], ["other"])
+        excluded = [item for item in stale if item["state"] == "no_handoff"]
+        self.assertTrue(excluded)
+        self.assertTrue(all(item["decided_at"] == decision_at and "question" not in item for item in excluded))
+        waiting = self.root / "waiting.md"
+        self.assertIn("引き継がない", hourly_state.waiting_list(stale, waiting))
+        self.assertNotIn(question, waiting.read_text())
+        _, pending = self.call("pending", "--from", str(scan))
+        self.assertFalse(pending["questions"])
+        self.assertFalse(pending["presented"])
+        self.assertEqual(len(pending["no_handoff"]), 2)
+
+        rows[0]["claude"]["final_at"] = after
+        scan.write_text(json.dumps(rows))
+        _, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertTrue(any(item["name"] == "lane" and item["question"] == question for item in stale))
+        _, pending = self.call("pending", "--from", str(scan))
+        self.assertEqual([item["row"] for item in pending["questions"]], [path])
+        self.assertEqual([item["row"] for item in pending["presented"]], [path])
+        self.assertFalse(pending.get("no_handoff"))
+
     def test_pending_summary_filters_each_kind_and_hides_withdrawals(self) -> None:
         body = self.source("body.txt", "Question marker")
         _, active = self.call("asked", "--row", "/w/lane", "--decision", "live", "--no-comment",

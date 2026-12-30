@@ -19,7 +19,8 @@ scheduled run: after the Mac sleeps, several run at once) or an answer to an ask
 and fix the body, then pass --seen ID for each one the body now reflects (a report's id, an answer's ask id, or
 their first 8 characters or more). It does not send either while a scheduled run of this workspace due after this
 tab's run began, or the precheck skipped one because this run was still working, and prints that run's time and
-pane: the later run owns the read position and the handoff. --force sends past every check as written.
+pane: the later run owns the read position and the handoff. --force skips those freshness checks.
+It refuses a body naming a worktree with a no-handoff decision until the worktree has a newer final message.
 It also stops once when the lead spoke after a scan that found it stopped by an API error or an unanswered question;
 the `--seen lead-resumed:TIME` it prints covers the lead's later messages until what stops the lead changes.
 An answer delivered by this same source worktree and session is labelled 「（この回の送信）」 and needs no --seen.
@@ -60,6 +61,7 @@ sends the body as written and says so on stderr.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -1435,6 +1437,26 @@ def record_handoff_keys(path: Path, entries: tuple[lead_decisions.HandOff, ...])
                 return
 
 
+def blocked_worktree_handoffs(body: str, keys: list[str], decisions: Mapping[str, lead_decisions.Decision],
+                              orca: str, projects: Path) -> list[str]:
+    blocked = []
+    for identity, decision in hourly_state.no_handoff_decisions(decisions).items():
+        environment, sep, raw_path = identity.partition("::")
+        path = Path(raw_path if sep else identity)
+        aliases = scan_sessions.row_aliases({"path": str(path), "repo": path.parent.name,
+                                            "environment": environment if sep else None})
+        names = "|".join(map(re.escape, aliases))
+        if not (re.search(rf"(?<![\w./-])(?<!::)(?:{names})(?![\w/-]|\.[\w-]|::)", body, re.ASCII)
+                or any(key == f"row:{identity}" or (
+                    key.startswith(("next:", "ask:")) and key.partition(":")[2].rpartition("::")[0] in aliases)
+                       for key in keys)):
+            continue
+        row = hourly_state.live_handoff_row(identity, orca, projects)
+        if row is not None and hourly_state.no_handoff_applies(decision, row):
+            blocked.append(f"{identity}（{decision.decided_at}） {decision.answer}")
+    return blocked
+
+
 def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) -> int:
     keys = list(dict.fromkeys(lead_decisions.checked_key(value, "--decision", "キーごとに --decision を繰り返してください")
                               for value in args.decision))
@@ -1457,6 +1479,10 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     body = args.body_file.read_text(encoding="utf-8").strip()
     if not body:
         raise ValueError(f"empty handoff: {args.body_file}")
+    if excluded := blocked_worktree_handoffs(body, keys, answered, args.orca, args.claude_projects):
+        print("handoff: 未送信。引き継がない決定のある作業場が含まれています。",
+              *excluded, sep="\n", file=sys.stderr)
+        return 1
     explicit_read_dir = args.read_dir.expanduser() if args.read_dir is not None else None
     saved = saved_read(args.reads_dir.expanduser(), inbox, offset=args.since) if explicit_read_dir is None else None
     read_dir = explicit_read_dir if explicit_read_dir is not None else (saved[0] if saved is not None else None)
@@ -1684,7 +1710,7 @@ def main(argv: list[str] | None = None) -> int:
     send_command.add_argument("--delivery", action="append", default=[], metavar="REF",
                               help="この回の ask または tracker 差分を本文に追加する（項目ごとに指定）")
     send_command.add_argument("--force", action="store_true",
-                              help="send past every check: a later scheduled run, another tab's reports, "
+                              help="skip freshness checks: a later scheduled run, another tab's reports, "
                                    "answers to the asks the body names, removal targets' new reports, and the "
                                    "lead's sends to worktrees the body names")
     send_command.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"),

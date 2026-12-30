@@ -173,7 +173,7 @@ def decisions(log: Path) -> Iterator[Answer]:
     yield from (Answer(at, f"lead_decisions {item.decision}", f"{item.decision}\n{item.answer}",
                       ask_id=key_ask_id(item.decision))
                 for item in lead_decisions.latest(lead_decisions.records(log)).values()
-                if not item.decision.startswith(NOT_ANSWERS)
+                if not item.decision.startswith((*NOT_ANSWERS, lead_decisions.NO_HANDOFF_PREFIX))
                 if (at := scan_sessions.parse_time(item.decided_at)) is not None)
 
 
