@@ -497,7 +497,7 @@ Start the final report with the output of `customer_reply_queue.py render` (see 
 The run saves `keys`, typed `rows` (kind, latest request, `request_id`, `request_at`, owner, recorded answer), and the persistent `queue` with `summary` in `customer-reply-candidates.json`. It includes Backlog Watch
 `返信` and `担当確認` rows, tracker deadlines of today or earlier in Japan (`期限`), and unstarted (`未対応`) Backlog gaps assigned to me (`mine: 1`, `need: 対応`) with no workspace (`書いた workspace なし`) unless marked `ignored` by a `tracker:<KEY>` `放置` decision.
 For `返信` rows whose `request_id` matches the previous run, `queue` carries over `first_seen_at`, valid `artifact`, `miura_answer`, `handoff`, and `previous_presentations` while requiring a fresh presentation record for the current run; a newer customer comment resets the item to `pending`.
-Harness checks the queue in the current read when registering a question addressed to Miura.
+`triage-notify` checks the queue in the current read when registering a question addressed to Miura.
 It displays the saved answer and its time if the named request is already decided.
 A newer customer request allows another question. To ask Miura to revise the saved answer,
 pass `triage-notify --reconsider-answer`.
