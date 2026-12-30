@@ -6,11 +6,10 @@ detail in references or scripts.
 
 ## Install
 
-For Eotel's shared Mac setup, declare the skill directories in
-[`chezmoi-dotfiles/dot_apm/apm.yml`](https://github.com/Eotel/chezmoi-dotfiles/blob/main/dot_apm/apm.yml)
-and follow its [APM recovery and propagation guide](https://github.com/Eotel/chezmoi-dotfiles/blob/main/docs/skills-pipeline.md).
-The guard backs up the installation, then refreshes the shared skills and
-rebuilds the deployment receipt. Install only the directories needed by the target
+Declare the skill directories in your project's APM manifest. See the
+[manifest schema](apm-usage/references/manifest-schema.md) for package selection
+and [deployment checks](apm-usage/references/deployment-verification.md) for
+verifying the installed files. Install only the directories needed by the target
 workflow. The Codex orchestration callers also require
 `codex-orchestration-core`.
 
@@ -24,6 +23,11 @@ See [`AGENTS.md`](AGENTS.md) for authoring decisions. Run
 skill metadata, use the installed skill-creator's `scripts/quick_validate.py`
 with PyYAML. It reports Claude Code extension keys as unexpected; the accepted
 extensions are listed in `tests/test_skill_frontmatter.py`.
+
+| Change | Edit | Verify |
+| --- | --- | --- |
+| Japanese wording checks | [Writing rules](natural-japanese/SKILL.md) and [revision guidance](yomiyasu/SKILL.md) | Check the [tool comparison](docs/research/2026-10-09-natural-japanese.md) for limitations. Run `python3 -m unittest discover -s tests -p test_natural_japanese_scripts.py` for the writing checks. |
+| Plan validation | [Plan checker](agentic-docs/scripts/check_plans.py) | Run `python3 -m unittest discover -s tests -p test_check_plans.py`. The [instruction study](docs/research/skills-text-audit-1208/README.md) describes what its scores can establish. |
 
 ## Python checks
 
