@@ -45,17 +45,20 @@ JSON の `findings` には位置、該当箇所、行全体、見直す理由、
 ほかの語でも、専門用語や自然な日常表現を候補として拾う場合がある。
 検出されなかった表現や、文章全体の自然さも別途確認する。
 
-## PPTX の検査
+## PPTX・XLSX の検査
 
-人に渡す PPTX は、提出する前に `scripts/deck_lint.py` で検査する。
+人に渡す PPTX・XLSX は、提出前に `deck_lint.py` で検査する。
 
 ```bash
-scripts/deck_lint.py --names-file ~/.claude/hooks/deck-honorifics.txt 資料.pptx
+~/.agents/skills/natural-japanese/scripts/deck_lint.py --names-file ~/.claude/hooks/deck-honorifics.txt 資料.pptx
+~/.agents/skills/natural-japanese/scripts/deck_lint.py --names-file ~/.claude/hooks/deck-honorifics.txt 資料.xlsx
 ```
 
-検査するのは、注記の残り・ノートに残った文・負の寸法・取引先の敬称と、
-スライドとノートの文に含まれる `word-choice.json` の表現。指摘があれば
-終了コード `1` を返す。表現の指摘は候補なので、文脈を読んで直すか残すかを決める。
+- 両形式で取引先の敬称を検査する。
+- PPTX では、注記、ノートに残った文、負の寸法、スライドとノートの文に含まれる `word-choice.json` の表現を検査する。表現の指摘は文脈を確認し、修正の要否を判断する。
+- XLSX では、セルのコメントとメモ、非表示のシート・行・列を指摘する。「仮定・前提・未確認・計算用・社内・メモ」を含むシート名と、これらの語で始まる注記のセルも指摘する。シート名と注記の指摘は、文脈を確認して修正の要否を判断する。
+
+指摘があれば終了コード `1` を返す。
 
 ## 候補を追加する場合
 
