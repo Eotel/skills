@@ -1351,6 +1351,7 @@ def open_ask_view(ask: OpenAsk, now: datetime, claims: dict[str, Claim] | None =
     report, claims = ask.report, claims or {}
     claimed = ask_claim(ask, claims)
     return {"id": report["id"], "ts": report.get("ts") or "", "host": report.get("host") or "",
+            "waits_on": report.get("waits_on") or "",
             "source": source_of(report), "handle": report.get("handle") or "", "text": report.get("text") or "",
             "open_questions": [{**questions_of(report)[number - 1], "number": number,
                                 "claimed": (found.view() if (found := question_claim(claims, report["id"], number))
