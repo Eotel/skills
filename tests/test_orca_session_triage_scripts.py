@@ -9931,7 +9931,7 @@ class HourlyStateTests(unittest.TestCase):
         self.call("presented", "--key", f"row:{path}", "--owner", path, "--since", before, "--from", str(scan),
                   "--text-file", body)
         self.call("asked", "--row", path, "--decision", "question:lane", "--no-comment",
-                  "--final-message-file", body, "--question-file", body)
+                  "--final-message-file", body, "--question-file", body, "--asked-at", before)
         (self.root / "inbox.jsonl").touch()
         decisions = self.root / "decisions.jsonl"
         write_jsonl(decisions, [{"id": "legacy", "decision": "next:lane::question", "answer": Path(answer).read_text(),
@@ -9968,6 +9968,61 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual([item["row"] for item in pending["questions"]], [path])
         self.assertEqual([item["row"] for item in pending["presented"]], [path])
         self.assertFalse(pending.get("no_handoff"))
+
+    def test_no_handoff_leaves_new_questions_and_untimed_messages_visible(self) -> None:
+        path = "/w/lane"
+        before, decision_at, after = ("2026-12-29T01:00:00+00:00", "2026-12-29T02:00:00+00:00",
+                                      "2026-12-29T03:00:00+00:00")
+        body = self.source("body.txt", "New question")
+        inbox = self.root / "inbox.jsonl"
+        inbox.touch()
+        decisions = self.root / "decisions.jsonl"
+        write_jsonl(decisions, [{"id": "decision", "decision": f"no-handoff:{path}", "answer": "Exclude old question",
+                                 "decided_at": decision_at}])
+        scan = self.root / "scan.json"
+        row = {"path": path, "repo": "w", "class": "waiting", "claude": {"final_text": "Old question", "final_at": before}}
+        scan.write_text(json.dumps([row]))
+        _, registered = self.call("asked", "--row", path, "--decision", "new-question", "--no-comment", "--asked-at", after,
+                                  "--final-message-file", body, "--question-file", body)
+        _, pending = self.call("pending", "--from", str(scan))
+        self.assertEqual([item["question"] for item in pending["questions"]], ["New question"])
+        self.call("withdraw", "--id", registered["id"], "--reason-file", body)
+        older = {"id": "ask-older", "kind": "ask", "repo": "w", "worktree": "lane", "ts": before, "text": "Earlier ask"}
+        newer = {**older, "id": "ask-newer", "ts": after, "text": "Newer ask"}
+        write_jsonl(inbox, [older, newer])
+        _, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertEqual([item["question"] for item in stale if item["state"] != "no_handoff"], ["Newer ask"])
+
+        inbox.write_text("")
+        row["claude"]["pending_question_at"] = after
+        scan.write_text(json.dumps([row]))
+        _, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertTrue(any(item["state"] != "no_handoff" for item in stale))
+        row["claude"] = {"final_text": "Untimed question"}
+        scan.write_text(json.dumps([row]))
+        _, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertTrue(any(item["state"] != "no_handoff" for item in stale))
+
+        row["claude"] = {"final_text": "Old question", "final_at": before}
+        scan.write_text(json.dumps([row]))
+        self.assertTrue(any(item["state"] == "no_handoff" for item in self.call("stale-asks", "--from", str(scan))[1]))
+        with redirect_stdout(io.StringIO()):
+            code = hourly_state.lead_decisions.main(["--decisions-file", str(decisions), "record", "--handoff", path,
+                                                     "--from", str(scan), "--answer-file", body, "--decided-at", after])
+        self.assertEqual(code, 0)
+        _, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertFalse(any(item["state"] == "no_handoff" for item in stale))
+
+    def test_pending_does_not_assign_an_unowned_question_to_a_remote_worktree(self) -> None:
+        self.call("presented", "--key", "ask:lane::wait", "--text-file", self.source("question.txt", "Which option?"),
+                  "--since", "2026-12-29T01:00:00Z")
+        write_jsonl(self.root / "decisions.jsonl", [{"id": "decision", "decision": "no-handoff:remote::/w/lane",
+                                                   "answer": "Exclude remote question", "decided_at": "2026-12-29T02:00:00Z"}])
+        with patch.object(hourly_state, "live_handoff_row") as read_row:
+            code, pending = self.call("pending")
+        self.assertEqual(code, 0)
+        self.assertEqual([item["id"] for item in pending["presented"]], ["ask:lane::wait"])
+        read_row.assert_not_called()
 
     def test_pending_summary_filters_each_kind_and_hides_withdrawals(self) -> None:
         body = self.source("body.txt", "Question marker")

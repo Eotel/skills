@@ -1179,6 +1179,7 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
     entries = [item for item in entries if not inbox_read.is_handoff(item)]
     shared = answer_evidence.shared_questions(entries)
     latest_decisions = {key: items[-1] for key, items in (decided or {}).items() if items}
+    suppressions = no_handoff_decisions(latest_decisions)
     ask_entries = {item["id"]: item for item in entries if item.get("kind") == "ask" and item.get("id")}
     known_asks = list(ask_entries.values())
     withdrawn = inbox_read.withdrawal_times(entries)
@@ -1330,10 +1331,15 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
             continue
         counted = remaining_asks
         unanswered = [(at, item) for at, item, proof in counted if not proof or keys.get(item["id"])]
+        decision = suppressions.get(identity)
+        prompt_at = prompt_question_at(row)
         if unanswered:
             oldest = min(unanswered, key=itemgetter(0))
+            first_new = (next((item for item in sorted(unanswered, key=itemgetter(0))
+                               if not no_handoff_applies(decision, row, item[1].get("ts"))), None)
+                         if decision and no_handoff_applies(decision, row) else None)
             for asked_at, ask in unanswered:
-                if (asked_at, ask) != oldest and not keys.get(ask["id"]):
+                if (asked_at, ask) not in (oldest, first_new) and not keys.get(ask["id"]):
                     continue
                 remaining = [(number, question) for number, question in enumerate(answer_evidence.questions_of(ask), 1)
                              if not ask_state.covered((ask["id"], frozenset((number,))), hidden, known_asks)]
@@ -1348,12 +1354,18 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
                             "question_numbers": [number for number, _ in remaining],
                             "claimed": (claim.view() if (claim := (claimed or {}).get(ask["id"])) else None)},
                     "candidates": [answer_view(answer) for answer in answer_evidence.related_to(ask, answers)[-3:]]}))
-            continue
+            if not (decision and first_new is None and no_handoff_applies(decision, row)
+                    and not no_handoff_applies(decision, row, prompt_at)):
+                continue
         if shared_pending or progress_question:
             item = min(shared_pending, key=lambda item: item.get("asked_at") or "") if shared_pending else {}
-            since_text = item.get("asked_at") or (row.get("prompt_waiting") or {}).get("asked_at") or final["at"]
+            if decision and no_handoff_applies(decision, row, item.get("asked_at")):
+                item = next((item for item in shared_pending
+                             if not no_handoff_applies(decision, row, item.get("asked_at"))), {})
+            since_text = item.get("asked_at") or prompt_at or final["at"]
             since = scan_sessions.parse_time(since_text) or now
             found.append((since, {**view, "state": "unanswered", "since": since_text or since.isoformat(),
+                                   "question_at": since_text,
                                    "id": item.get("id"), "question": excerpt(item.get("question")) or view["question"],
                                    "reissued": withdrawn_by(question_ask(item, entries), entries) if item else []}))
             continue
@@ -1393,7 +1405,6 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
             found.append((since, {**view, "state": "unanswered_user_comment", "since": since.isoformat(),
                                   "question": excerpt(next_step)}))
             continue
-        prompt_at = (row.get("prompt_waiting") or {}).get("asked_at")
         since = scan_sessions.parse_time(prompt_at) or said_at or scan_sessions.parse_time(row.get("scanned_at")) or now
         asked_directly = answer_evidence.related_to(
             {"worktree": name, "ts": final["at"], "text": f"{view['question']}\n{final['text']}"},
@@ -1401,6 +1412,7 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
         choices = [report_view(item) for at, item in lane if item.get("kind") == "info" and began and at >= began
                    and CHOICE.search(str(item.get("text") or ""))]
         found.append((since, {**view, "state": "unasked", "since": prompt_at or final["at"] or since.isoformat(),
+                              "question_at": prompt_at or final["at"],
                               "candidates": [answer_view(answer) for answer in asked_directly[-3:]],
                               "choices_in_info": choices}))
     listed = {key for _, item in found for key in item.get("decisions", [])}
@@ -1450,13 +1462,22 @@ def stale_id(item: dict) -> str:
 
 def no_handoff_decisions(decisions: Mapping[str, lead_decisions.Decision]) -> dict[str, lead_decisions.Decision]:
     prefix = lead_decisions.NO_HANDOFF_PREFIX
-    return {key.removeprefix(prefix): value for key, value in decisions.items() if key.startswith(prefix)}
+    return {key.removeprefix(prefix): value for key, value in decisions.items()
+            if key.startswith(prefix) and value.value is not False}
 
 
-def no_handoff_applies(decision: lead_decisions.Decision, row: dict) -> bool:
+def prompt_question_at(row: dict) -> str | None:
+    return ((row.get("prompt_waiting") or {}).get("asked_at")
+            or (row.get("claude") or {}).get("pending_question_at"))
+
+
+def no_handoff_applies(decision: lead_decisions.Decision, row: dict, *question_times: str | None) -> bool:
     decided = scan_sessions.parse_time(decision.decided_at)
-    spoke = scan_sessions.parse_time(scan_sessions.final_message(row)["at"])
-    return decided is not None and (spoke is None or spoke <= decided)
+    final = scan_sessions.final_message(row)
+    spoke = scan_sessions.parse_time(final["at"])
+    return (decided is not None and not (final["text"] and spoke is None)
+            and (spoke is None or spoke <= decided)
+            and not any((at := scan_sessions.parse_time(value)) and at > decided for value in question_times))
 
 
 def live_handoff_row(identity: str, orca: str, projects: Path) -> dict | None:
@@ -1469,31 +1490,40 @@ def live_handoff_row(identity: str, orca: str, projects: Path) -> dict | None:
         return None
 
 
+def handoff_owner(item: dict) -> str | None:
+    key = stale_id(item)
+    return item.get("row") or item.get("owner") or (key.removeprefix("row:") if key.startswith("row:") else None)
+
+
 def exclude_handoffs(items: list[dict], rows: list[dict], decisions: Mapping[str, lead_decisions.Decision],
-                     entries: list[dict]) -> tuple[list[dict], list[dict]]:
-    active = {identity: decision for row in rows if (decision := decisions.get(identity := scan_sessions.row_identity(row)))
+                     entries: list[dict], *, resolve_aliases: bool = True) -> tuple[list[dict], list[dict]]:
+    active = {identity: (decision, row) for row in rows
+              if (decision := decisions.get(identity := scan_sessions.row_identity(row)))
               and no_handoff_applies(decision, row)}
     if not active:
         return items, []
     kept, excluded = [], []
     asks = {item["id"]: item for item in entries if item.get("kind") == "ask" and item.get("id")}
     for item in items:
-        owner = item.get("row") or item.get("owner")
+        owner = handoff_owner(item)
         key = stale_id(item)
-        if not owner:
+        if not owner and resolve_aliases:
             keys = (key, *(item.get("decisions") or []))
             scope = next((name.partition(":")[2].rpartition("::")[0] for name in keys
                           if name.startswith(("next:", "ask:")) and "::" in name), None)
             ask = asks.get((item.get("ask") or {}).get("id") or item.get("ask_id"))
             if ask is None and (ref := key_ask(key, asks)):
                 ask = asks.get(ref[0])
-            if ask and ask.get("repo") and ask.get("worktree"):
-                scope = f"{ask['repo']}/{ask['worktree']}"
-            matches = scan_sessions.matching_rows(rows, scope) if scope else []
-            owner = (key.removeprefix("row:") if key.startswith("row:")
-                     else scan_sessions.row_identity(matches[0]) if len(matches) == 1 else None)
+            if ask:
+                matches = [row for row in rows if (ask.get("host") or not row.get("environment"))
+                           and scan_sessions.ask_targets(ask, row, set(), set())]
+            else:
+                matches = scan_sessions.matching_rows(same_environment_rows(rows, scope), scope) if scope else []
+            owner = scan_sessions.row_identity(matches[0]) if len(matches) == 1 else None
         if (isinstance(owner, str) and item["state"] in HANDOFF_QUESTIONS and not key.startswith("user:")
-                and (decision := active.get(owner))):
+                and (target := active.get(owner))
+                and no_handoff_applies(*target, item.get("question_at", item["since"]))):
+            decision, _ = target
             excluded.append({"id": key, "row": owner, "name": Path(owner.split("::", 1)[-1]).name, "state": NO_HANDOFF,
                              "since": item["since"], "decided_at": decision.decided_at, "answer": decision.answer})
         else:
@@ -3907,18 +3937,6 @@ def main(argv: list[str] | None = None) -> int:
                     sections = {"question": ("questions", "unrecorded_questions", "settled"), "presented": ("presented",),
                                 "user_wait": ("user_waits",), "request": ("requests",), "left": ("left",)}
                     pending_items = {kind: items for kind, items in pending_items.items() if kind in sections[args.kind]}
-                suppressions = no_handoff_decisions(decided)
-                waiting_sections = pending_items.keys() & {"questions", "presented"}
-                if suppressions and waiting_sections:
-                    rows = (scan_sessions.saved_rows(args.from_file) if args.from_file else
-                            [row for identity in suppressions
-                             if (row := live_handoff_row(identity, args.orca, args.claude_projects)) is not None])
-                    excluded = []
-                    for kind in sorted(waiting_sections):
-                        pending_items[kind], hidden = exclude_handoffs(pending_items[kind], rows, suppressions, entries)
-                        excluded.extend(hidden)
-                    if excluded:
-                        pending_items[NO_HANDOFF] = excluded
                 result = pending_items
             elif args.action in ("presented", "presented-many"):
                 decisions = lead_decisions.latest(lead_decisions.records(args.decisions_file.expanduser()))
@@ -4032,6 +4050,21 @@ def main(argv: list[str] | None = None) -> int:
                     if args.action == "comment":
                         raise ValueError(why)
                     notices.append(why + "。記録は済んでいる。その作業場で hourly_state.py comment を実行して書き直す")
+        if args.action == "pending":
+            suppressions = no_handoff_decisions(decided)
+            waiting_sections = pending_items.keys() & {"questions", "presented"}
+            if suppressions and waiting_sections:
+                owners = {handoff_owner(item) for kind in waiting_sections for item in pending_items[kind]}
+                rows = (scan_sessions.saved_rows(args.from_file) if args.from_file else
+                        [row for identity in suppressions.keys() & owners
+                         if (row := live_handoff_row(identity, args.orca, args.claude_projects)) is not None])
+                excluded = []
+                for kind in sorted(waiting_sections):
+                    pending_items[kind], hidden = exclude_handoffs(pending_items[kind], rows, suppressions, entries,
+                                                                  resolve_aliases=bool(args.from_file))
+                    excluded.extend(hidden)
+                if excluded:
+                    pending_items[NO_HANDOFF] = excluded
         if args.action in ("asked", "asked-many"):
             notices[:0] = [f"注意: {found['issue']} を閉じる・名指しする PR が、問いの根拠（{found['since'] or '時刻不明'}）"
                            "の後に merge されています: " + "、".join(f"{pr['pr']} {pr['merged_at']}" for pr in found["prs"])

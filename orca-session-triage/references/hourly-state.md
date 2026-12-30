@@ -285,13 +285,17 @@ is the scan row identity (`PATH` or `ENVIRONMENT::PATH`). A unique worktree
 name can be resolved with `--from SCAN_JSON` or the current pane's saved scan.
 `stale-asks`, `pending`, and `waiting-list` exclude that worktree's unanswered
 questions from their usual counts and report how many were excluded. The
-JSON entry uses `no_handoff` with the decision time and answer. When a final
-message is newer than the decision, the questions return to the usual lists.
+JSON entry uses `no_handoff` with the decision time and answer. A newer final
+message restores the questions to the usual lists. A question that arrives
+after the decision is eligible immediately. A final message with text and
+an unavailable timestamp leaves the worktree eligible for handoff.
 `scripts/handoff.py send` checks the worktree in Orca when the body names it.
+Name a remote worktree as `ENVIRONMENT::NAME` or `ENVIRONMENT::PATH`.
 If the decision still applies, it prints the decision and stops the send,
-including when `--force` is set. A worktree unavailable to the read cannot
-be excluded. A worktree that is present with no recorded final message can
-still be excluded.
+including when `--force` is set. The check needs the worktree to be present
+in Orca. A worktree that has yet to send any final message can be excluded.
+To lift the decision, use `scripts/lead_decisions.py record --handoff ROW
+--answer-file FILE` with the reason in FILE.
 
 `stale-asks` shows answered `spawn:` keys with no linked worktree after two hours. A
 `stale-asks` item whose ask is one of the appointed lead's `unseen_asks`

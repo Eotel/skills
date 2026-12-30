@@ -31,14 +31,15 @@ class HandoffTests(unittest.TestCase):
         self.decisions.write_text(json.dumps({"id": "decision", "decision": "no-handoff:other-mac::/w/lane",
                                               "answer": "この作業場の質問は引き継がない。",
                                               "decided_at": "2026-12-29T02:00:00Z"}) + "\n")
-        self.body.write_text("`lane` の質問を引き継ぎます。\n")
         orca, clock = self.root / "orca", self.root / "last-message.txt"
+        local_path = self.root / "home" / "lane"
         orca.write_text(
             f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
             "command = sys.argv[1:3]\n"
-            "if command == ['worktree', 'ps'] and '--environment' in sys.argv:\n"
+            "if command == ['worktree', 'ps']:\n"
             f"    ts = int(Path({str(clock)!r}).read_text())\n"
-            "    rows = [{'path': '/w/lane', 'worktreeId': 'repo::/w/lane', 'repo': 'repo', 'agents': "
+            f"    path = '/w/lane' if '--environment' in sys.argv else {str(local_path)!r}\n"
+            "    rows = [{'path': path, 'worktreeId': f'repo::{path}', 'repo': 'repo', 'agents': "
             "[{'agentType': 'claude', 'state': 'idle', 'updatedAt': ts, 'lastAssistantMessage': 'Question'}]}]\n"
             "    print(json.dumps({'worktrees': rows, 'truncated': False}))\n"
             "elif command == ['terminal', 'list']:\n"
@@ -47,21 +48,40 @@ class HandoffTests(unittest.TestCase):
             "    sys.exit(2)\n"
         )
         orca.chmod(0o755)
-        for hour in (1, 3):
-            with self.subTest(hour=hour):
+        def report() -> str:
+            return json.dumps({"id": "abcdefabcd12", "kind": "ask", "ts": "2026-12-29T03:00:00Z",
+                               "repo": "repo", "worktree": "lane", "host": "other-mac", "text": "New question"}) + "\n"
+
+        for body, hour, allow, ask in (("other-mac::lane", 1, False, ""), ("lane", 1, True, ""),
+                                       ("other-mac::lane", 1, True, report()), ("other-mac::lane", 3, True, "")):
+            with self.subTest(body=body, hour=hour, ask=bool(ask)):
+                self.body.write_text(f"`{body}` の質問を引き継ぎます。\n")
+                self.inbox.write_text(ask)
+                self.sent.unlink(missing_ok=True)
                 at = datetime(2026, 12, 29, hour, tzinfo=timezone.utc)
                 clock.write_text(str(int(at.timestamp() * 1000)))
                 result = self.run_tool("--since", "0", "--force", "--orca", str(orca))
-                if hour == 1:
+                if not allow:
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn("handoff: 未送信", result.stderr)
                     self.assertIn("この作業場の質問は引き継がない。", result.stderr)
                     self.assertIn("2026-12-29T02:00:00Z", result.stderr)
+                    self.assertIn("--handoff other-mac::/w/lane", result.stderr)
                     self.assertFalse(self.sent.exists())
                     self.assertFalse(self.handed_off.exists())
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertTrue(self.sent.exists())
+
+        self.sent.unlink()
+        clock.write_text(str(int(datetime(2026, 12, 29, 1, tzinfo=timezone.utc).timestamp() * 1000)))
+        self.decisions.write_text(json.dumps({"id": "local", "decision": f"no-handoff:{local_path}",
+                                              "answer": "Exclude local questions", "decided_at": "2026-12-29T02:00:00Z"}) + "\n")
+        self.body.write_text("`~/lane` の質問を引き継ぎます。\n")
+        result = self.run_tool("--since", "0", "--force", "--orca", str(orca))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Exclude local questions", result.stderr)
+        self.assertFalse(self.sent.exists())
 
     def test_send_refuses_fused_decision_keys_without_sending_or_recording(self) -> None:
         self.inbox.touch()

@@ -1437,23 +1437,60 @@ def record_handoff_keys(path: Path, entries: tuple[lead_decisions.HandOff, ...])
                 return
 
 
+def named_worktree(body: str, keys: list[str], alias: str) -> bool:
+    return (re.search(rf"(?<![\w./-])(?<!::){re.escape(alias)}(?![\w/-]|\.[\w-]|::)", body, re.ASCII) is not None
+            or any(key == f"row:{alias}" or (
+                key.startswith(("next:", "ask:")) and key.partition(":")[2].rpartition("::")[0] == alias)
+                   for key in keys))
+
+
 def blocked_worktree_handoffs(body: str, keys: list[str], decisions: Mapping[str, lead_decisions.Decision],
-                              orca: str, projects: Path) -> list[str]:
+                              args: argparse.Namespace) -> list[str]:
     blocked = []
+    open_asks = None
+    questions = None
+    local_paths = None
     for identity, decision in hourly_state.no_handoff_decisions(decisions).items():
         environment, sep, raw_path = identity.partition("::")
         path = Path(raw_path if sep else identity)
         aliases = scan_sessions.row_aliases({"path": str(path), "repo": path.parent.name,
                                             "environment": environment if sep else None})
-        names = "|".join(map(re.escape, aliases))
-        if not (re.search(rf"(?<![\w./-])(?<!::)(?:{names})(?![\w/-]|\.[\w-]|::)", body, re.ASCII)
-                or any(key == f"row:{identity}" or (
-                    key.startswith(("next:", "ask:")) and key.partition(":")[2].rpartition("::")[0] in aliases)
-                       for key in keys)):
+        qualified = {alias for alias in aliases if not sep or "::" in alias} | {identity}
+        if not sep and path.is_relative_to(Path.home()):
+            qualified.add(f"~/{path.relative_to(Path.home())}")
+        if any(named_worktree(body, keys, alias) for alias in qualified - {path.name}):
+            named = True
+        elif not sep and named_worktree(body, keys, path.name):
+            if local_paths is None:
+                try:
+                    local_paths = {Path(item["path"]) for item in
+                                   hourly_runtime.worktree_page(args.orca)["worktrees"] if item.get("path")}
+                except hourly_state.READ_ERRORS as error:
+                    print(f"作業場名を照合できません（{path.name}）: {error}", file=sys.stderr)
+                    local_paths = set()
+            named = {candidate for candidate in local_paths if candidate.name == path.name} == {path}
+        else:
+            named = False
+        if not named:
             continue
-        row = hourly_state.live_handoff_row(identity, orca, projects)
-        if row is not None and hourly_state.no_handoff_applies(decision, row):
-            blocked.append(f"{identity}（{decision.decided_at}） {decision.answer}")
+        row = hourly_state.live_handoff_row(identity, args.orca, args.claude_projects)
+        if row is None or not hourly_state.no_handoff_applies(decision, row, hourly_state.prompt_question_at(row)):
+            continue
+        if open_asks is None:
+            entries = inbox_read.inbox_entries(args.inbox.expanduser())
+            answered = inbox_read.answered_ids(inbox_read.answers_path()) | frozenset(inbox_read.withdrawal_times(entries))
+            open_asks = inbox_read.open_asks(entries, answered)
+            questions = hourly_state.read(args.state_file.expanduser())["questions"].values()
+        handles = {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
+        question_times = [item["asked_at"] for item in questions or () if item.get("row") == identity
+                          and item["answer"] is None and not item.get("withdrawn_at")]
+        question_times.extend(ask.report.get("ts") for ask in open_asks
+                              if (not sep or ask.report.get("host") or ask.report.get("handle") in handles)
+                              and scan_sessions.ask_targets(ask.report, row, handles,
+                                                            {(row.get("environment"), h) for h in handles}))
+        if hourly_state.no_handoff_applies(decision, row, *question_times):
+            cancel = f"lead_decisions.py record --handoff {shlex.quote(identity)} --answer-file FILE"
+            blocked.append(f"{identity}（{decision.decided_at}） {decision.answer}\n解除する場合は {cancel}")
     return blocked
 
 
@@ -1479,7 +1516,7 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     body = args.body_file.read_text(encoding="utf-8").strip()
     if not body:
         raise ValueError(f"empty handoff: {args.body_file}")
-    if excluded := blocked_worktree_handoffs(body, keys, answered, args.orca, args.claude_projects):
+    if excluded := blocked_worktree_handoffs(body, keys, answered, args):
         print("handoff: 未送信。引き継がない決定のある作業場が含まれています。",
               *excluded, sep="\n", file=sys.stderr)
         return 1
