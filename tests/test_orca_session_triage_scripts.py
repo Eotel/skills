@@ -5428,6 +5428,38 @@ class FakeWorktreeNotes:
 
 
 class RmCheckTests(unittest.TestCase):
+    def same_repo_child(self) -> Path:
+        (self.main / ".git/info/exclude").write_text("local-deps/\n")
+        child = self.wt / "local-deps/self"
+        git(self.main, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.main, "worktree", "add", "-q", "--detach", str(child))
+        return child
+
+    def test_same_repo_child_detaches_after_checks(self) -> None:
+        child = self.same_repo_child()
+        code, result = self.run_main("--detach-nested")
+        self.assertEqual(code, 0, result)
+        self.assertFalse(child.exists())
+
+    def test_same_repo_child_detaches_after_approved_restore(self) -> None:
+        child = self.same_repo_child()
+        (child / "app.txt").write_text("changed")
+        code, result = self.run_main("--restore-nested", "local-deps/self", "--apply-restore-nested")
+        self.assertEqual(code, 0, result)
+        self.assertFalse(child.exists())
+
+    def test_deep_registered_worktree_blocks_removal(self) -> None:
+        (self.main / ".git/info/exclude").write_text("build/\n")
+        child = self.wt / "build/job with space/merge"
+        git(self.wt, "worktree", "add", "-q", "--detach", str(child))
+        (child / "draft").write_text("keep")
+        code, result = self.run_main()
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result["ok"])
+        self.assertIn("build/job with space/merge", str(result["reasons"]))
+        self.assertIn("worktree remove", str(result["reasons"]))
+        self.assertTrue((child / "draft").is_file())
+
     def test_held_directory_reports_clone_branches_changes_stash_and_size(self) -> None:
         (self.main / ".git/info/exclude").write_text("sandbox/\ndata/\n")
         sandbox = self.wt / "sandbox"
@@ -12832,6 +12864,33 @@ class HourlyCleanupCommandTests(unittest.TestCase):
 
 
 class HourlyReadTests(unittest.TestCase):
+    def test_show_saved_asks_and_command_output(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as output:
+            directory = Path(root)
+            (directory / "open-asks.json").write_text(json.dumps([
+                {"id": "a1", "ts": "2026-12-30T01:00:00Z", "source": "lane", "waits_on": "指揮",
+                 "text": "判断を\nお願いします"}]))
+            (directory / "inbox.stdout").write_text("saved text")
+            (directory / "inbox.json").write_text('{"next_offset":3}')
+            (directory / "results.json").write_text(json.dumps([
+                {"name": "inbox", "stdout": str(directory / "inbox.stdout"), "result": str(directory / "inbox.json")}]))
+            self.assertEqual(hourly.main(["show", "open-asks", "--dir", root]), 0)
+            self.assertIn("lane | 指揮 | 判断を お願いします", output.getvalue())
+            self.assertEqual(hourly.main(["show", "inbox", "--dir", root]), 0)
+            self.assertTrue(output.getvalue().endswith("saved text"))
+
+    def test_wall_clock_gap_records_estimated_sleep(self) -> None:
+        hourly = load_script("hourly_read")
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as output, (
+            patch.object(hourly.time, "time", side_effect=[100, 225])
+        ):
+            result = hourly.read_task(hourly.ReadTask("probe", ["true"]), Path(root), 600)
+            self.assertEqual(result["exit_code"], 0)
+            self.assertGreater(result["sleep_seconds"], 120)
+            self.assertIn("スリープ", output.getvalue())
+
+
     def test_cleanup_records_failure_when_a_scan_path_is_null(self) -> None:
         hourly = load_script("hourly_read")
         with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -13697,7 +13756,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual(out.getvalue().splitlines()[-1],
                              f"results: {run_dir.resolve() / 'results.json'}（命令ごとの記録の配列。各記録の鍵: "
                              "name・command・exit_code・stdout・stderr・result・error・retry・compared_to・changes・"
-                             "read_at・next_offset・gh_warning・started_at・finished_at・elapsed_seconds・outcome）")
+                             "read_at・next_offset・gh_warning・started_at・finished_at・elapsed_seconds・sleep_seconds・outcome）")
 
     def test_a_skipped_stale_asks_record_has_every_key_of_a_run_record(self) -> None:
         hourly = load_script("hourly_read")
@@ -13738,7 +13797,7 @@ class HourlyReadTests(unittest.TestCase):
             self.assertEqual({tuple(item) for item in result},
                              {("name", "command", "exit_code", "stdout", "stderr", "result", "error",
                                "retry", "compared_to", "changes", "read_at", "next_offset", "gh_warning",
-                               "started_at", "finished_at", "elapsed_seconds", "outcome")})
+                               "started_at", "finished_at", "elapsed_seconds", "sleep_seconds", "outcome")})
             self.assertEqual({item["error"] for item in result[-4:]}, {"skipped: scan failed"})
 
 

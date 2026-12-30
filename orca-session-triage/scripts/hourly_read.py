@@ -5,7 +5,8 @@ Each invocation creates a unique directory under --output-root and ends by print
 the path of its results.json: a JSON array with one record per command, each with
 the keys name, command, exit_code, stdout and stderr (the paths of the command's
 output files), result (the path of its .json result, or null), error, retry,
-compared_to, changes, and outcome.
+compared_to, changes, timing and outcome. A wall-clock gap over 60 seconds is
+reported as estimated sleep_seconds. Clock adjustments can also cause a gap.
 At startup, reads/current points to the new run and NEXT_OFFSET is recorded. The
 lines `<name>: exit N | PATH` report each completed command. A topic check that
 compared every record and found differences exits 1; its line reads
@@ -53,10 +54,11 @@ from bash_timeout import LOAD_LIMIT
 from rm_check import TOPIC_FIXER_JSON, legacy_topic_worktree, topic_check_outputs, topic_fixer_record
 
 RECORD_KEYS = ("name", "command", "exit_code", "stdout", "stderr", "result", "error", "retry", "compared_to", "changes",
-               "read_at", "next_offset", "gh_warning", "started_at", "finished_at", "elapsed_seconds", "outcome")
+               "read_at", "next_offset", "gh_warning", "started_at", "finished_at", "elapsed_seconds", "sleep_seconds", "outcome")
 TOPIC_SUMMARY = re.compile(r"照合 \d+ 件・食い違い (\d+) 件.*・読めない (\d+) 件")
 DEFAULT_READS = Path("~/.cache/orca-session-triage/reads")
 SAVED_RESULTS = {
+    "open-asks": "list / id・ts・source・waits_on・text",
     "stale-asks": "list / id・state・since・question",
     "pending": "dict / 区分ごとの id・state・since・question",
     "asana99-status": "list / url・github.state・task",
@@ -111,12 +113,43 @@ class ReadTask:
     result_file: Path | None = None
 
 
+def sleep_notice(name: str, seconds: float, elapsed: float, timeout: float) -> str:
+    return (f"{name}: スリープ推定時間は合計 {seconds / 60:.1f} 分、"
+            f"処理の経過は {elapsed:.1f} 秒、上限は {timeout:g} 秒")
+
+
+class ReadTimeout(subprocess.TimeoutExpired):
+    reported_sleep: float
+
+
+class ReadProcess(subprocess.CompletedProcess[str]):
+    reported_sleep: float = 0
+
+
 def run_command(command: list[str], *, stdout: TextIO, stderr: TextIO, text: bool,
                 timeout: float, env: dict[str, str] | None) -> subprocess.CompletedProcess[str]:
     with subprocess.Popen(command, stdout=stdout, stderr=stderr, text=text, env=env,
                           start_new_session=True) as process:
         try:
-            return subprocess.CompletedProcess(command, process.wait(timeout=timeout))
+            started = time.monotonic()
+            wall = time.time_ns() / 1e9
+            reported = 0.0
+            while True:
+                remaining = timeout - (time.monotonic() - started)
+                try:
+                    completed = ReadProcess(command, process.wait(timeout=min(10, max(0, remaining))))
+                    completed.reported_sleep = reported
+                    return completed
+                except subprocess.TimeoutExpired:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= timeout:
+                        error = ReadTimeout(command, timeout)
+                        error.reported_sleep = reported
+                        raise error from None
+                    gap = time.time_ns() / 1e9 - wall - elapsed
+                    if gap - reported > 60:
+                        print(sleep_notice(Path(stdout.name).stem, gap, elapsed, timeout), flush=True)
+                        reported = gap
         except subprocess.TimeoutExpired:
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
@@ -129,13 +162,18 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
     result = {**dict.fromkeys(RECORD_KEYS), "name": task.name, "command": task.command, "exit_code": 0,
               "stdout": str(stdout), "stderr": str(stderr)}
     started = time.monotonic()
+    reported = 0.0
     result["started_at"] = time.time()
     with stdout.open("w", encoding="utf-8") as output, stderr.open("w", encoding="utf-8") as errors:
         try:
             env = {**os.environ, "TOPIC_CHECK_FIXER_JSON": "1"} if task.name == "topic-check" else None
             completed = run_command(task.command, stdout=output, stderr=errors, text=True, timeout=timeout, env=env)
             result["exit_code"] = completed.returncode
+            if isinstance(completed, ReadProcess):
+                reported = completed.reported_sleep
         except subprocess.TimeoutExpired as error:
+            if isinstance(error, ReadTimeout):
+                reported = error.reported_sleep
             result.update(exit_code=124, error=str(error))
             errors.write(str(error) + "\n")
         except OSError as error:
@@ -154,6 +192,11 @@ def read_task(task: ReadTask, directory: Path, timeout: float, *, retry: bool = 
                 errors.write(str(result["error"]) + "\n")
     result["read_at"] = result["finished_at"] = time.time()
     result["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    gap = result["finished_at"] - result["started_at"] - result["elapsed_seconds"]
+    if gap > 60:
+        result["sleep_seconds"] = round(gap, 3)
+        if gap - reported > 60:
+            print(sleep_notice(stem, gap, result["elapsed_seconds"], timeout), flush=True)
     return result
 
 
@@ -186,7 +229,7 @@ def retry_read(task: ReadTask, directory: Path, timeout: float, first: dict, rea
                        "first_exit_code": first["exit_code"], "first_stdout": first["stdout"],
                        "first_stderr": first["stderr"], "first_error": first["error"],
                        "first_started_at": first["started_at"], "first_finished_at": first["finished_at"],
-                       "first_elapsed_seconds": first["elapsed_seconds"]}
+                       "first_elapsed_seconds": first["elapsed_seconds"], "first_sleep_seconds": first.get("sleep_seconds")}
     return result
 
 
@@ -288,7 +331,11 @@ def comparison_data(path: Path, name: str) -> dict[str, dict | str | int]:
 
 def saved_lines(name: str, path: Path) -> Iterator[tuple[str, str, str, str | None, str]]:
     data = json.loads(path.read_text(encoding="utf-8"))
-    if name == "customer-reply-candidates":
+    if name == "open-asks":
+        for ask in data:
+            yield ask["id"], name, ask.get("source") or "-", ask.get("ts"), (
+                f"{ask.get('waits_on') or '-'} | {ask.get('text') or ''}")
+    elif name == "customer-reply-candidates":
         if isinstance(data.get("rows"), list):
             for row in data["rows"]:
                 kind = str(row.get("kind") or "candidate")
@@ -1281,7 +1328,7 @@ def print_scan_recovery(args: argparse.Namespace, root: Path, scan: dict, emit: 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     show = parser.add_subparsers(dest="action").add_parser("show", help="display a saved hourly read without running commands")
-    show.add_argument("name", choices=SAVED_RESULTS)
+    show.add_argument("name", help="saved command name or " + ", ".join(SAVED_RESULTS))
     show.add_argument("--dir", type=Path, help="saved run directory (default: current under --output-root)")
     show.add_argument("--state", help="match the state or section name")
     show.add_argument("--key", help="match a result key")
@@ -1310,6 +1357,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.action == "show":
         root = args.output_root.expanduser().resolve()
+        if args.name == "close-finished":
+            args.name = "cleanup-result"
         if not math.isfinite(args.wait) or args.wait < 0 or (args.wait and args.name != "cleanup-result"):
             parser.error("--wait requires cleanup-result and a nonnegative finite duration")
         directory = (args.dir or root / "current").expanduser().resolve()
@@ -1341,6 +1390,22 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"cleanup-ask: 片付けの結果を確認してください | {cleanup_result}", file=sys.stderr)
                 return 1
         try:
+            if args.name not in SAVED_RESULTS:
+                records = json.loads((directory / "results.json").read_text(encoding="utf-8"))
+                record = next((row for row in records if row.get("name") == args.name), None)
+                if not record or Path(args.name).name != args.name:
+                    choices = ", ".join(row["name"] for row in records if row.get("name"))
+                    raise ValueError(f"保存済みの出力がありません。候補は {choices} です")
+                if args.key or args.state:
+                    raise ValueError("保存した標準出力には --key と --state を指定できません")
+                result_path = None if args.name == "inbox" else record.get("result")
+                filename = Path(result_path or record.get("stdout") or "").name
+                if not filename:
+                    raise ValueError(record.get("error") or "保存済みの出力がありません")
+                if filename not in (args.name + ".json", args.name + ".stdout", args.name + ".retry.stdout"):
+                    raise ValueError("保存した標準出力のファイル名が一致しません")
+                sys.stdout.write((directory / filename).read_text(encoding="utf-8"))
+                return 0
             if args.name in ("ui-server-waits", "tracker-gaps"):
                 results = scan_sessions.read_json_file(directory / "results.json")
                 if isinstance(results, list):
@@ -1369,6 +1434,9 @@ def main(argv: list[str] | None = None) -> int:
                     settled += 1
                     continue
                 if args.state in (None, section, state) and (args.key is None or args.key == key):
+                    if args.name == "open-asks":
+                        print(f"{key} | {scan_sessions.jst_timestamp(at) or '-'} | {state} | {' '.join(text.split())[:160]}")
+                        continue
                     print(f"{key} | {state} | {scan_sessions.jst_timestamp(at) or '-'} | {' '.join(text.split())[:160]}")
             if summarize_settled:
                 print(f"settled: {settled}（回答の表示は --state settled または --key KEY）")
