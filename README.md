@@ -26,7 +26,7 @@ extensions are listed in `tests/test_skill_frontmatter.py`.
 
 | Change | Edit | Verify |
 | --- | --- | --- |
-| Japanese wording checks | [Writing rules](natural-japanese/SKILL.md) and [revision guidance](yomiyasu/SKILL.md) | Check the [tool comparison](docs/research/2026-10-09-natural-japanese.md) for limitations. Run `python3 -m unittest discover -s tests -p test_natural_japanese_scripts.py` for the writing checks. |
+| Japanese wording checks | [Scanner](natural-japanese/scripts/check_japanese.py), [writing rules](natural-japanese/SKILL.md) and [revision guidance](yomiyasu/SKILL.md) | Check the [tool comparison](docs/research/2026-10-09-natural-japanese.md) for limitations. Run `python3 -m unittest discover -s tests -p test_natural_japanese_scripts.py` for the writing checks. |
 | Plan validation | [Plan checker](agentic-docs/scripts/check_plans.py) | Run `python3 -m unittest discover -s tests -p test_check_plans.py`. The [instruction study](docs/research/skills-text-audit-1208/README.md) describes what its scores can establish. |
 
 ## Python checks
