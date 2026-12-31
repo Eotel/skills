@@ -317,6 +317,13 @@ Run these per worktree, in order.
      repository before `orca worktree rm`, so no prunable record is left. It removes nothing
      while the worktree has other blockers, paths to review, or a copy with
      blockers, since a kept worktree still needs its copies.
+     The check also looks for linked worktrees at any depth, including in ignored
+     caches and at paths missing from the Git worktree list. A linked worktree
+     outside the existing detach paths keeps the parent and blocks archiving
+     with `--archive-scratch` or `--archive-path`. Its path is listed in `reasons`
+     for separate review. An unreadable directory or a `.git` file that points
+     to missing metadata also blocks removal. Inspect the reported path and
+     resolve the problem before rerunning the check.
      Hourly cleanup also handles linked worktrees of other repositories under
      `local-deps/` after the parent PR has ended. Each child HEAD must resolve
      on GitHub. The check accepts generated gettext catalogs and preserves
