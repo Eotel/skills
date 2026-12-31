@@ -50,6 +50,7 @@ from harness_github import use_harness_account
 
 DEFAULT_LOG = Path(os.environ.get("TRIAGE_LEAD_DECISIONS", "~/.cache/orca-session-triage/lead-decisions.jsonl"))
 HANDED_OFF_LOG = Path(os.environ.get("TRIAGE_HANDED_OFF", "~/.cache/orca-session-triage/handed-off.jsonl"))
+NO_HANDOFF_PREFIX = "no-handoff:"
 # A PR a decision key names: `owner/repo#12`, or several of one repository as `owner/repo#12+#14`.
 PR_REFS = re.compile(r"(?P<repo>[A-Za-z0-9-]+/[A-Za-z0-9._-]+)#(?P<numbers>\d+(?:\+#?\d+)*)")
 REMOVAL_KEYS = ("after", "discard", "compose_down", "archive_path", "approve", "restore_nested")
@@ -797,8 +798,12 @@ def main(argv: list[str] | None = None, read_prs: PrStates = github_item_states)
     parser.add_argument("--decisions-file", type=Path, default=DEFAULT_LOG, help="append-only JSONL log")
     commands = parser.add_subparsers(dest="action", required=True)
     record = commands.add_parser("record", help="append the lead's answer to one handed-off question")
-    record.add_argument("--decision", required=True,
-                        help="the key the hourly handoff gave the question, e.g. remove:ENVIRONMENT::PATH")
+    subject = record.add_mutually_exclusive_group(required=True)
+    subject.add_argument("--decision", help="the key the hourly handoff gave the question, e.g. remove:ENVIRONMENT::PATH")
+    subject.add_argument("--no-handoff", metavar="ROW", help="exclude a worktree's current unanswered questions")
+    subject.add_argument("--handoff", metavar="ROW", help="cancel an earlier --no-handoff decision for a worktree")
+    record.add_argument("--from", dest="scan_file", metavar="SCAN_JSON",
+                        help="resolve worktree names using this scan (default: this pane's latest scan)")
     record.add_argument("--answer-file", type=Path, required=True,
                         help="UTF-8 file with the exact answer; {answered_at} in it becomes the recorded time "
                              "(JST HH:MM), and another {snake_case} placeholder is refused")
@@ -864,8 +869,18 @@ def main(argv: list[str] | None = None, read_prs: PrStates = github_item_states)
     warnings: list[str] = []
     try:
         if args.action == "record":
-            decision = checked_key(args.decision, "--decision",
-                                   "キーごとに record --decision を実行するか、record-many を使ってください")
+            target_arg = args.no_handoff if args.no_handoff is not None else args.handoff
+            if target_arg is not None:
+                scan = args.scan_file or handoff.hourly_state.saved_scan(handoff.hourly_state.DEFAULT_READS)
+                target = handoff.hourly_state.selected_worktree(
+                    target_arg, handoff.scan_sessions.saved_rows(scan) if scan else None,
+                    "--no-handoff" if args.no_handoff is not None else "--handoff")
+                decision = NO_HANDOFF_PREFIX + target
+            else:
+                if args.scan_file:
+                    raise ValueError("--from は --no-handoff または --handoff と一緒に指定してください")
+                decision = checked_key(args.decision, "--decision",
+                                       "キーごとに record --decision を実行するか、record-many を使ってください")
             at = decided_at(args.decided_at)
             answer = stamped(non_empty(args.answer_file), at)
             if decision.startswith("remove:") and not args.discard:
@@ -874,8 +889,9 @@ def main(argv: list[str] | None = None, read_prs: PrStates = github_item_states)
                 if paths:
                     options = " ".join(f"--discard {shlex.quote(path)}" for path in paths)
                     raise ValueError(f"破棄するファイルを確認し、同じ record コマンドに {options} を指定してください")
+            value = answer_value(decision, args.value)
             entry = Decision(id=uuid.uuid4().hex, decision=decision, answer=answer,
-                             decided_at=at, value=answer_value(decision, args.value),
+                             decided_at=at, value=False if args.handoff is not None else value,
                              removal=RemovalTerms.checked(decision, args.after, args.discard, args.compose_down,
                                                           archive_path=args.archive_path, approve=args.approve,
                                                           restore_nested=args.restore_nested),

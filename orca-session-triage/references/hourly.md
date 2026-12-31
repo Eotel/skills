@@ -646,8 +646,9 @@ both match this run is labelled 「（この回の送信）」 and needs no `--s
 Answer records from `send` and `inbox_read.py answered` now include that source;
 an older record or an unknown session keeps the usual check. It also refuses
 while a later scheduled run began or was skipped for this run, as `read`
-prints it. `--force` sends past every check as
-written, so use `--seen` for what the body already holds. Before writing the handoff, run `lead_decisions.py
+prints it. `--force` bypasses these freshness checks. Use `--seen` for events the body already reflects.
+A recorded [no-handoff decision](hourly-state.md) still blocks a send that names its worktree.
+Before writing the handoff, run `lead_decisions.py
 unanswered` without arguments: it prints `{"unanswered": [...], "settled": [...]}`.
 Each unanswered key includes `first_handed_off_at`, `handed_off_at`, and
 `handoff_count`. Settled keys include the decision or bound ask's answer record;

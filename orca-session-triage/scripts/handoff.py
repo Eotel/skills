@@ -19,7 +19,8 @@ scheduled run: after the Mac sleeps, several run at once) or an answer to an ask
 and fix the body, then pass --seen ID for each one the body now reflects (a report's id, an answer's ask id, or
 their first 8 characters or more). It does not send either while a scheduled run of this workspace due after this
 tab's run began, or the precheck skipped one because this run was still working, and prints that run's time and
-pane: the later run owns the read position and the handoff. --force sends past every check as written.
+pane: the later run owns the read position and the handoff. --force skips those freshness checks.
+It refuses a body naming a worktree with a no-handoff decision until the worktree has a newer final message.
 It also stops once when the lead spoke after a scan that found it stopped by an API error or an unanswered question;
 the `--seen lead-resumed:TIME` it prints covers the lead's later messages until what stops the lead changes.
 An answer delivered by this same source worktree and session is labelled 「（この回の送信）」 and needs no --seen.
@@ -60,6 +61,7 @@ sends the body as written and says so on stderr.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -1435,6 +1437,67 @@ def record_handoff_keys(path: Path, entries: tuple[lead_decisions.HandOff, ...])
                 return
 
 
+def named_worktree(body: str, keys: list[str], alias: str) -> bool:
+    return (re.search(rf"(?<![\w./-])(?<!::){re.escape(alias)}(?![\w/-]|\.[\w-]|::)", body, re.ASCII) is not None
+            or any(key == f"row:{alias}" or (
+                key.startswith(("next:", "ask:")) and key.partition(":")[2].rpartition("::")[0] == alias)
+                   for key in keys))
+
+
+def blocked_worktree_handoffs(body: str, keys: list[str], decisions: Mapping[str, lead_decisions.Decision],
+                              args: argparse.Namespace) -> list[str]:
+    blocked = []
+    open_asks = None
+    questions = None
+    local_paths = None
+    for identity, decision in hourly_state.no_handoff_decisions(decisions).items():
+        environment, sep, raw_path = identity.partition("::")
+        path = Path(raw_path if sep else identity)
+        aliases = scan_sessions.row_aliases({"path": str(path), "repo": path.parent.name,
+                                            "environment": environment if sep else None})
+        qualified = {alias for alias in aliases if not sep or "::" in alias} | {identity}
+        if not sep and path.is_relative_to(Path.home()):
+            qualified.add(f"~/{path.relative_to(Path.home())}")
+        if any(named_worktree(body, keys, alias) for alias in qualified - {path.name}):
+            named = True
+        elif not sep and named_worktree(body, keys, path.name):
+            if local_paths is None:
+                try:
+                    local_paths = {Path(item["path"]) for item in
+                                   hourly_runtime.worktree_page(args.orca)["worktrees"] if item.get("path")}
+                except hourly_state.READ_ERRORS as error:
+                    print(f"作業場名を照合できません（{path.name}）: {error}", file=sys.stderr)
+                    local_paths = set()
+            matches = {candidate for candidate in local_paths if candidate.name == path.name}
+            if len(matches) > 1:
+                print(f"同名の作業場が複数あるため {path.name} を照合できません。リポジトリ名かパスで指定してください。",
+                      file=sys.stderr)
+            named = matches == {path}
+        else:
+            named = False
+        if not named:
+            continue
+        row = hourly_state.live_handoff_row(identity, args.orca, args.claude_projects)
+        if row is None or not hourly_state.no_handoff_applies(decision, row, hourly_state.prompt_question_at(row)):
+            continue
+        if open_asks is None:
+            entries = inbox_read.inbox_entries(args.inbox.expanduser())
+            answered = inbox_read.answered_ids(inbox_read.answers_path()) | frozenset(inbox_read.withdrawal_times(entries))
+            open_asks = inbox_read.open_asks(entries, answered)
+            questions = hourly_state.read(args.state_file.expanduser())["questions"].values()
+        handles = {term["handle"] for term in row.get("terminals") or [] if term.get("handle")}
+        question_times = [item["asked_at"] for item in questions or () if item.get("row") == identity
+                          and item["answer"] is None and not item.get("withdrawn_at")]
+        question_times.extend(ask.report.get("ts") for ask in open_asks
+                              if (not sep or ask.report.get("host") or ask.report.get("handle") in handles)
+                              and scan_sessions.ask_targets(ask.report, row, handles,
+                                                            {(row.get("environment"), h) for h in handles}))
+        if hourly_state.no_handoff_applies(decision, row, *question_times):
+            cancel = f"lead_decisions.py record --handoff {shlex.quote(identity)} --answer-file FILE"
+            blocked.append(f"{identity}（{decision.decided_at}） {decision.answer}\n解除する場合は {cancel}")
+    return blocked
+
+
 def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) -> int:
     keys = list(dict.fromkeys(lead_decisions.checked_key(value, "--decision", "キーごとに --decision を繰り返してください")
                               for value in args.decision))
@@ -1457,6 +1520,10 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     body = args.body_file.read_text(encoding="utf-8").strip()
     if not body:
         raise ValueError(f"empty handoff: {args.body_file}")
+    if excluded := blocked_worktree_handoffs(body, keys, answered, args):
+        print("handoff: 未送信。引き継がない決定のある作業場が含まれています。",
+              *excluded, sep="\n", file=sys.stderr)
+        return 1
     explicit_read_dir = args.read_dir.expanduser() if args.read_dir is not None else None
     saved = saved_read(args.reads_dir.expanduser(), inbox, offset=args.since) if explicit_read_dir is None else None
     read_dir = explicit_read_dir if explicit_read_dir is not None else (saved[0] if saved is not None else None)
@@ -1684,7 +1751,7 @@ def main(argv: list[str] | None = None) -> int:
     send_command.add_argument("--delivery", action="append", default=[], metavar="REF",
                               help="この回の ask または tracker 差分を本文に追加する（項目ごとに指定）")
     send_command.add_argument("--force", action="store_true",
-                              help="send past every check: a later scheduled run, another tab's reports, "
+                              help="skip freshness checks: a later scheduled run, another tab's reports, "
                                    "answers to the asks the body names, removal targets' new reports, and the "
                                    "lead's sends to worktrees the body names")
     send_command.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND", "orca"),

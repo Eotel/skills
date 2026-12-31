@@ -935,7 +935,7 @@ def tasks_for(args: argparse.Namespace, directory: Path) -> list[ReadTask]:
         ReadTask("open-asks", [str(scripts / "inbox_read.py"), "open-asks", *orca,
                  "--out", str(asks_file)], True, asks_file),
         ReadTask("unanswered", [str(scripts / "lead_decisions.py"), "unanswered", *orca], True),
-        ReadTask("pending", [str(scripts / "hourly_state.py"), *state, "pending"], True),
+        ReadTask("pending", [str(scripts / "hourly_state.py"), *state, "pending", *orca], True),
         ReadTask("handoff-last", [str(scripts / "handoff.py"), "last"]),
         ReadTask("scan", [str(scripts / "scan_sessions.py"), *orca, *state,
                  "--review-out", str(directory / "review-queue.json")], True),
