@@ -34,13 +34,15 @@ class HandoffTests(unittest.TestCase):
         orca, clock = self.root / "orca", self.root / "last-message.txt"
         local_path = self.root / "home" / "lane"
         orca.write_text(
-            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+            f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
             "command = sys.argv[1:3]\n"
             "if command == ['worktree', 'ps']:\n"
             f"    ts = int(Path({str(clock)!r}).read_text())\n"
             f"    path = '/w/lane' if '--environment' in sys.argv else {str(local_path)!r}\n"
             "    rows = [{'path': path, 'worktreeId': f'repo::{path}', 'repo': 'repo', 'agents': "
             "[{'agentType': 'claude', 'state': 'idle', 'updatedAt': ts, 'lastAssistantMessage': 'Question'}]}]\n"
+            "    if os.environ.get('AMBIGUOUS_WORKTREES'):\n"
+            "        rows.append({'path': '/other/lane'})\n"
             "    print(json.dumps({'worktrees': rows, 'truncated': False}))\n"
             "elif command == ['terminal', 'list']:\n"
             "    print(json.dumps({'terminals': [], 'truncated': False}))\n"
@@ -82,6 +84,12 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("Exclude local questions", result.stderr)
         self.assertFalse(self.sent.exists())
+
+        self.body.write_text("lane の質問を引き継ぎます。\n")
+        result = self.run_tool("--since", "0", "--force", "--orca", str(orca), env={"AMBIGUOUS_WORKTREES": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("同名の作業場が複数", result.stderr)
+        self.assertTrue(self.sent.exists())
 
     def test_send_refuses_fused_decision_keys_without_sending_or_recording(self) -> None:
         self.inbox.touch()

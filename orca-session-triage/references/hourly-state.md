@@ -287,8 +287,8 @@ name can be resolved with `--from SCAN_JSON` or the current pane's saved scan.
 questions from their usual counts and report how many were excluded. The
 JSON entry uses `no_handoff` with the decision time and answer. A newer final
 message restores the questions to the usual lists. A question that arrives
-after the decision is eligible immediately. A final message with text and
-an unavailable timestamp leaves the worktree eligible for handoff.
+after the decision is eligible immediately. A final message or pending prompt
+with an unavailable timestamp leaves the worktree eligible for handoff.
 `scripts/handoff.py send` checks the worktree in Orca when the body names it.
 Name a remote worktree as `ENVIRONMENT::NAME` or `ENVIRONMENT::PATH`.
 If the decision still applies, it prints the decision and stops the send,

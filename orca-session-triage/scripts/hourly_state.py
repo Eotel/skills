@@ -1332,12 +1332,17 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
         counted = remaining_asks
         unanswered = [(at, item) for at, item, proof in counted if not proof or keys.get(item["id"])]
         decision = suppressions.get(identity)
-        prompt_at = prompt_question_at(row)
+        prompt_at = (row.get("prompt_waiting") or {}).get("asked_at")
+        question_at = prompt_question_at(row)
+        hide_older = decision is not None and no_handoff_applies(decision, row)
+        newer_prompt = decision is not None and hide_older and not no_handoff_applies(decision, row, question_at)
+        newer_registered = ([item for item in shared_pending if not no_handoff_applies(decision, row, item.get("asked_at"))]
+                            if decision and hide_older else [])
         if unanswered:
             oldest = min(unanswered, key=itemgetter(0))
             first_new = (next((item for item in sorted(unanswered, key=itemgetter(0))
                                if not no_handoff_applies(decision, row, item[1].get("ts"))), None)
-                         if decision and no_handoff_applies(decision, row) else None)
+                         if decision and hide_older else None)
             for asked_at, ask in unanswered:
                 if (asked_at, ask) not in (oldest, first_new) and not keys.get(ask["id"]):
                     continue
@@ -1354,18 +1359,15 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
                             "question_numbers": [number for number, _ in remaining],
                             "claimed": (claim.view() if (claim := (claimed or {}).get(ask["id"])) else None)},
                     "candidates": [answer_view(answer) for answer in answer_evidence.related_to(ask, answers)[-3:]]}))
-            if not (decision and first_new is None and no_handoff_applies(decision, row)
-                    and not no_handoff_applies(decision, row, prompt_at)):
+            if first_new is not None or not (newer_registered or newer_prompt):
                 continue
         if shared_pending or progress_question:
-            item = min(shared_pending, key=lambda item: item.get("asked_at") or "") if shared_pending else {}
-            if decision and no_handoff_applies(decision, row, item.get("asked_at")):
-                item = next((item for item in shared_pending
-                             if not no_handoff_applies(decision, row, item.get("asked_at"))), {})
+            current = newer_registered or ([] if newer_prompt else shared_pending)
+            item = min(current, key=lambda item: item.get("asked_at") or "", default={})
             since_text = item.get("asked_at") or prompt_at or final["at"]
             since = scan_sessions.parse_time(since_text) or now
             found.append((since, {**view, "state": "unanswered", "since": since_text or since.isoformat(),
-                                   "question_at": since_text,
+                                   "question_at": item.get("asked_at") or question_at or final["at"],
                                    "id": item.get("id"), "question": excerpt(item.get("question")) or view["question"],
                                    "reissued": withdrawn_by(question_ask(item, entries), entries) if item else []}))
             continue
@@ -1412,7 +1414,7 @@ def stale_asks(rows: list[dict], entries: list[dict], open_ids: frozenset[str],
         choices = [report_view(item) for at, item in lane if item.get("kind") == "info" and began and at >= began
                    and CHOICE.search(str(item.get("text") or ""))]
         found.append((since, {**view, "state": "unasked", "since": prompt_at or final["at"] or since.isoformat(),
-                              "question_at": prompt_at or final["at"],
+                              "question_at": question_at or final["at"],
                               "candidates": [answer_view(answer) for answer in asked_directly[-3:]],
                               "choices_in_info": choices}))
     listed = {key for _, item in found for key in item.get("decisions", [])}
@@ -1475,7 +1477,9 @@ def no_handoff_applies(decision: lead_decisions.Decision, row: dict, *question_t
     decided = scan_sessions.parse_time(decision.decided_at)
     final = scan_sessions.final_message(row)
     spoke = scan_sessions.parse_time(final["at"])
+    waiting = row.get("prompt_waiting") or (row.get("claude") or {}).get("pending_questions")
     return (decided is not None and not (final["text"] and spoke is None)
+            and not (waiting and scan_sessions.parse_time(prompt_question_at(row)) is None)
             and (spoke is None or spoke <= decided)
             and not any((at := scan_sessions.parse_time(value)) and at > decided for value in question_times))
 

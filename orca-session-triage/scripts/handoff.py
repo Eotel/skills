@@ -1468,7 +1468,11 @@ def blocked_worktree_handoffs(body: str, keys: list[str], decisions: Mapping[str
                 except hourly_state.READ_ERRORS as error:
                     print(f"作業場名を照合できません（{path.name}）: {error}", file=sys.stderr)
                     local_paths = set()
-            named = {candidate for candidate in local_paths if candidate.name == path.name} == {path}
+            matches = {candidate for candidate in local_paths if candidate.name == path.name}
+            if len(matches) > 1:
+                print(f"同名の作業場が複数あるため {path.name} を照合できません。リポジトリ名かパスで指定してください。",
+                      file=sys.stderr)
+            named = matches == {path}
         else:
             named = False
         if not named:

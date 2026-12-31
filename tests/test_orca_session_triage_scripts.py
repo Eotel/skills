@@ -9986,8 +9986,11 @@ class HourlyStateTests(unittest.TestCase):
                                   "--final-message-file", body, "--question-file", body)
         _, pending = self.call("pending", "--from", str(scan))
         self.assertEqual([item["question"] for item in pending["questions"]], ["New question"])
-        self.call("withdraw", "--id", registered["id"], "--reason-file", body)
         older = {"id": "ask-older", "kind": "ask", "repo": "w", "worktree": "lane", "ts": before, "text": "Earlier ask"}
+        write_jsonl(inbox, [older])
+        _, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertEqual([item["question"] for item in stale if item["state"] != "no_handoff"], ["New question"])
+        self.call("withdraw", "--id", registered["id"], "--reason-file", body)
         newer = {**older, "id": "ask-newer", "ts": after, "text": "Newer ask"}
         write_jsonl(inbox, [older, newer])
         _, stale = self.call("stale-asks", "--from", str(scan))
@@ -10004,6 +10007,11 @@ class HourlyStateTests(unittest.TestCase):
         self.assertTrue(any(item["state"] != "no_handoff" for item in stale))
 
         row["claude"] = {"final_text": "Old question", "final_at": before}
+        row["prompt_waiting"] = {"question": "Approval pending"}
+        scan.write_text(json.dumps([row]))
+        _, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertEqual([item["question"] for item in stale if item["state"] != "no_handoff"], ["Approval pending"])
+        del row["prompt_waiting"]
         scan.write_text(json.dumps([row]))
         self.assertTrue(any(item["state"] == "no_handoff" for item in self.call("stale-asks", "--from", str(scan))[1]))
         with redirect_stdout(io.StringIO()):
@@ -10012,6 +10020,21 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         _, stale = self.call("stale-asks", "--from", str(scan))
         self.assertFalse(any(item["state"] == "no_handoff" for item in stale))
+
+    def test_stale_asks_keeps_the_presented_timestamp_for_a_transcript_question(self) -> None:
+        path, before, after = "/w/lane", "2026-12-29T01:00:00Z", "2026-12-29T03:00:00Z"
+        (self.root / "inbox.jsonl").touch()
+        scan = self.root / "scan.json"
+        scan.write_text(json.dumps([{"path": path, "class": "waiting", "claude": {
+            "final_text": "Opening message", "final_at": before, "pending_question_at": after,
+            "pending_questions": [{"questions": [{"question": "Which option?"}]}],
+        }}]))
+        body = self.source("question.txt", "Which option?")
+        self.call("presented", "--key", f"row:{path}", "--owner", path, "--since", before,
+                  "--from", str(scan), "--text-file", body)
+        code, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertEqual(code, 0)
+        self.assertEqual([item["state"] for item in stale], [hourly_state.PRESENTED])
 
     def test_pending_does_not_assign_an_unowned_question_to_a_remote_worktree(self) -> None:
         self.call("presented", "--key", "ask:lane::wait", "--text-file", self.source("question.txt", "Which option?"),
