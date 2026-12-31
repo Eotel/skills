@@ -72,6 +72,45 @@ class AdoptionLedgerTests(unittest.TestCase):
         self.assertEqual(len(item["executions"]), 2)
         self.assertEqual(len(self.events.read_text().splitlines()), 6)
 
+    def test_effect_review_follows_the_implemented_adoption(self) -> None:
+        proposal_id = self.proposal()
+        plan = {"review_on": "2026-12-31", "metric": "Repeat failures per run",
+                "comparison": "Equivalent runs that already passed"}
+        decision = {"proposal_id": proposal_id, "decision": "adopt", "actor": "board"}
+        adopted = self.run_ledger(["decide"], {**decision, "effect_plan": plan})
+        self.assertEqual(adopted.returncode, 0, adopted.stderr)
+        adoption_id = json.loads(adopted.stdout)["id"]
+        due = ["effect-due", "--as-of", "2026-12-31"]
+        self.assertEqual(json.loads(self.run_ledger(due).stdout)["items"], [])
+        implementation = self.run_ledger(["record"], {"proposal_id": proposal_id, "decision_id": adoption_id,
+            "outcome": "applied", "actor": "worker", "result": "commit abc"})
+        self.assertEqual(implementation.returncode, 0, implementation.stderr)
+        self.assertEqual(json.loads(self.run_ledger(["effect-due", "--as-of", "2026-12-30"]).stdout)["items"], [])
+        item, = json.loads(self.run_ledger(due).stdout)["items"]
+        self.assertEqual((item["proposal_id"], item["decision_id"], item["effect_plan"]), (proposal_id, adoption_id, plan))
+
+        review = {"proposal_id": proposal_id, "decision_id": adoption_id, "effect": "inconclusive",
+                  "basis": "Only one comparable run", "observed_from": "2026-12-31",
+                  "observed_to": "2026-12-31", "observations": 1}
+        invalid = self.run_ledger(["record-effect"], {**review, "observations": True})
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        saved = self.run_ledger(["record-effect"], review)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(json.loads(self.run_ledger(due).stdout)["items"], [])
+        item, = json.loads(self.run_ledger(["list", "--json"]).stdout)["items"]
+        self.assertEqual(item["status"], "adopted")
+        self.assertEqual(item["current_execution"]["outcome"], "applied")
+        self.assertEqual(item["effect_reviews"], [json.loads(saved.stdout)])
+
+        self.assertEqual(self.run_ledger(["decide"], {**decision, "decision": "revoke"}).returncode, 0)
+        readopted = self.run_ledger(["decide"], {**decision, "effect_plan": plan})
+        self.assertEqual(readopted.returncode, 0, readopted.stderr)
+        self.assertEqual(self.run_ledger(["record-effect"], review).returncode, 1)
+        applied = self.run_ledger(["record"], {"proposal_id": proposal_id, "decision_id": json.loads(readopted.stdout)["id"],
+            "outcome": "applied", "actor": "worker", "result": "commit def"})
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(len(json.loads(self.run_ledger(due).stdout)["items"]), 1)
+
     def test_expected_adoption_id_protects_a_newer_adoption_across_cli_processes(self) -> None:
         proposal_id = self.proposal(str(uuid.uuid4()).upper())
         body = {"proposal_id": proposal_id, "actor": "Eotel"}

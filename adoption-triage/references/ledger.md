@@ -13,3 +13,53 @@
 提案は `scripts/ledger.py propose` に JSON を標準入力で渡す。同じ案の別の会話記録から得た根拠は `support` に渡す。採否は `decide`、実施の結果は `record` に JSON を渡す。`record` には実施開始時に `list --json` で取得した、対象の `adopt` または `revoke` の `id` を `decision_id` として必ず渡す。実施中に別の判断が入っても、結果を元の判断に結び付けるためである。これらの行には直前に確認した案件のイベントを `after_id` として記録し、Mac 間の時計がずれても採否と実施を順に読む。`list --json` は現状を返す。`owner <案の ID>…`（8 文字以上の頭でよい）は、案ごとに状態・担当・指示書・実施を 1 行で出す。担当は、最後の採用の判断の下の `applied` と振り返りの worker 以外の `handed_off` のうち最後の行の `actor`、指示書は最後の担当の `handed_off` の `result` にある「指示書 …」。`--json` は同じ中身を返す。`collect` は読めた Mac の写しだけを更新し、配布または収集に失敗した Mac と終了コードを返す。記録がまだない Mac は空の写しにする。`--events` と `--imports` で一時領域を指定できる。一時領域で `collect` するときは、写し用の `--config` も渡す。既定の hosts.json は本物の Mac を指すので、`collect` は既定以外の `--events`・`--imports` と既定の hosts.json の組み合わせを断る。写しの記録が本物の Mac に配られると、本物の記録にその行が無いため、以後の配布を各 Mac の `receive` が断る。詳しい引数は `--help` で確かめる。
 
 同じ `id` の行は各写しで重複してよいが、内容が違えば読み取りを拒否する。収集済みの履歴は行の順序も含めて変更を拒否し、並行した収集は Mac ごとにロックして更新する。採否の操作は履歴を上書きしない。`revoke` は取り消しの判断を記録する。 `decide --expected-adoption-id ID` は現在の採用の decision ID を書き込みロック内で照合する。指定時の `reject` と `hold` は、該当する採用の `revoke` と新しい決定を一度に追記し、結果に `revoked: true` を含める。取り消しの実施結果を `record` するときは、この応答の `after_id` にある `revoke` の ID を指定する。ID が一致しなければ追記しない。実際の変更の取り消しは変更元の担当処理が行い、`record` で結果を残す。
+## Effect reviews
+
+For an adoption with an outcome to measure, include an `effect_plan` in the
+JSON given to `ledger.py decide`. Specify the review date, metric and
+comparable successful cases. This is optional for existing adoption callers.
+
+```json
+{
+  "decision": "adopt",
+  "proposal_id": "12345678-1234-1234-1234-123456789abc",
+  "actor": "board",
+  "effect_plan": {
+    "review_on": "2027-01-15",
+    "metric": "Proportion of comparable runs requiring a retry",
+    "comparison": "Successful runs with the same inputs and verification steps"
+  }
+}
+```
+
+`ledger.py effect-due` returns implemented, still-adopted proposals with an
+unreviewed plan due today or earlier. Use `--as-of YYYY-MM-DD` for a specific
+cutoff. Each entry includes the adoption decision ID and implementation date.
+Use the plan to compare cases and interpret the evidence, including the
+denominator. Record the result through `ledger.py record-effect` with the
+proposal ID and decision ID from the list.
+
+```json
+{
+  "proposal_id": "12345678-1234-1234-1234-123456789abc",
+  "decision_id": "87654321-4321-4321-4321-cba987654321",
+  "effect": "inconclusive",
+  "basis": "One comparable run passed; there were too few observations to estimate a change.",
+  "observed_from": "2027-01-10",
+  "observed_to": "2027-01-15",
+  "observations": 1
+}
+```
+
+The `effect` values are `effective`, `ineffective` and `inconclusive`.
+Record `inconclusive` if there are too few observations, including zero.
+An observation closes the scheduled review and remains in `effect_reviews`
+in `list --json`. Additional observations for the same active adoption are
+append-only. A new adoption has its own decision ID and can have its own plan.
+Effect reviews leave adoption and execution status intact.
+
+The adoption event carries `effect_plan`. An effect review is appended as an
+`evidence` event with the adoption's `decision_id`, an `observation` and an
+empty proposal evidence list. Earlier readers preserve the event when syncing
+and keep the history intact. The new reader exposes its observation in
+`effect_reviews`. Existing adoptions require no migration or effect plan.
