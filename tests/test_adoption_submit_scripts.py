@@ -58,8 +58,10 @@ class AdoptionSubmitTest(unittest.TestCase):
         claude, codex = str(uuid.uuid4()), str(uuid.uuid4())
         self.stop("claude", claude)
         self.assertFalse(self.outbox.exists())
-        direct = self.save(candidate("manual", "review"), "submit")
+        plan = {"after_days": 7, "metric": "Duplicate tickets per release", "comparison": "Normal releases"}
+        direct = self.save({**candidate("manual", "review"), "effect_plan": plan}, "submit")
         self.assertEqual(direct["status"], "registered")
+        self.assertEqual(ledger.read_rows(self.events)[0]["effect_plan"], plan)
         self.save(candidate("claude", claude, "claude/repair"), "stage")
         self.save(candidate("codex", codex, "codex/repair"), "stage")
         self.stop("claude", claude)

@@ -283,6 +283,7 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
                                                  "--today", "2026-12-04", "due"]), 0)
         self.orca = executable(Path(self.tmp.name) / "broken-orca", "import sys\nsys.exit(3)\n")
         self.assertEqual(self.run_cli("--today", "2026-12-04", "due")[0], 0)
+        self.assertEqual(self.run_cli("sources", DAY.isoformat())[0], 2)
 
     def test_due_starts_review_for_effects_without_unreviewed_transcripts(self) -> None:
         ledger = self.home / ".agents/skills/adoption-triage/scripts/ledger.py"
@@ -292,7 +293,6 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
                    "print('{\"items\":[{}]}')\n")
         code, out = self.run_cli("--today", "2026-12-04", "due", "--since", "2026-12-04")
         self.assertEqual((code, out.strip()), (0, "effect reviews due: 1"))
-        self.assertEqual(self.run_cli("sources", DAY.isoformat())[0], 2)
 
 
 class EvidenceDateTests(unittest.TestCase):

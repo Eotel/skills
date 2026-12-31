@@ -103,6 +103,10 @@ read only those and record the whole list again.
 
 ### Review adoption effects
 
+Include `effect_plan` on new proposals submitted in the daily review. Name
+the metric, comparable successful cases, and how many days after implementation
+the review needs. Record the period needed for the observations.
+
 On each daily review, run `adoption-triage/scripts/ledger.py effect-due` using
 the same ledger as the adoption board. Review the due entries even if no
 transcript date is due. Use the planned metric and comparable successful
@@ -110,7 +114,8 @@ examples to compare the period before and after the change. Check for recurrence
 of the original failure, regressions in normal cases and unnecessary blocks
 outside the intended scope. Record the effect, evidence,
 observation dates and number of comparable observations using
-`ledger.py record-effect`. Include the counts and unresolved evidence in
+`ledger.py record-effect`. For an inconclusive result, schedule the next review
+or record why observation should end. Include the counts and unresolved evidence in
 the daily report. See
 [Effect reviews](../../adoption-triage/references/ledger.md#effect-reviews)
 and [Choosing a remedy](../../adoption-triage/references/choosing-a-remedy.md).

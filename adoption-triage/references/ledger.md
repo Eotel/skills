@@ -15,28 +15,26 @@
 同じ `id` の行は各写しで重複してよいが、内容が違えば読み取りを拒否する。収集済みの履歴は行の順序も含めて変更を拒否し、並行した収集は Mac ごとにロックして更新する。採否の操作は履歴を上書きしない。`revoke` は取り消しの判断を記録する。 `decide --expected-adoption-id ID` は現在の採用の decision ID を書き込みロック内で照合する。指定時の `reject` と `hold` は、該当する採用の `revoke` と新しい決定を一度に追記し、結果に `revoked: true` を含める。取り消しの実施結果を `record` するときは、この応答の `after_id` にある `revoke` の ID を指定する。ID が一致しなければ追記しない。実際の変更の取り消しは変更元の担当処理が行い、`record` で結果を残す。
 ## Effect reviews
 
-For an adoption with an outcome to measure, include an `effect_plan` in the
-JSON given to `ledger.py decide`. Specify the review date, metric and
-comparable successful cases. This is optional for existing adoption callers.
+Include an `effect_plan` when proposing a change whose impact can be measured.
+Use `ledger.py propose` or [submit an evidenced proposal](submission.md).
+Specify the number of days to observe after implementation, a metric and
+comparable successful cases. Proposals created before this workflow need no
+migration. For an existing proposal without a plan, the person adopting it
+can supply the same object with `ledger.py decide`.
 
 ```json
 {
-  "decision": "adopt",
-  "proposal_id": "12345678-1234-1234-1234-123456789abc",
-  "actor": "board",
-  "effect_plan": {
-    "review_on": "2027-01-15",
-    "metric": "Proportion of comparable runs requiring a retry",
-    "comparison": "Successful runs with the same inputs and verification steps"
-  }
+  "after_days": 7,
+  "metric": "Proportion of comparable runs requiring a retry",
+  "comparison": "Successful runs with the same inputs and verification steps"
 }
 ```
 
-`ledger.py effect-due` returns implemented, still-adopted proposals with an
-unreviewed plan due today or earlier. Use `--as-of YYYY-MM-DD` for a specific
-cutoff. Each entry includes the adoption decision ID and implementation date.
-Use the plan to compare cases and interpret the evidence, including the
-denominator. Record the result through `ledger.py record-effect` with the
+`ledger.py effect-due` lists implemented, still-adopted proposals whose next
+review is due. The first date is calculated from the implementation date in JST.
+Use `--as-of YYYY-MM-DD` to specify a cutoff. Each entry includes the review date,
+the adoption decision ID and the implementation timestamp. Use the plan to
+compare cases and interpret the counts. Give `ledger.py record-effect` the
 proposal ID and decision ID from the list.
 
 ```json
@@ -46,20 +44,22 @@ proposal ID and decision ID from the list.
   "effect": "inconclusive",
   "basis": "One comparable run passed; there were too few observations to estimate a change.",
   "observed_from": "2027-01-10",
-  "observed_to": "2027-01-15",
-  "observations": 1
+  "observed_to": "2027-01-17",
+  "observations": 1,
+  "next_review_on": "2027-01-24"
 }
 ```
 
-The `effect` values are `effective`, `ineffective` and `inconclusive`.
-Record `inconclusive` if there are too few observations, including zero.
-An observation closes the scheduled review and remains in `effect_reviews`
-in `list --json`. Additional observations for the same active adoption are
-append-only. A new adoption has its own decision ID and can have its own plan.
-Effect reviews leave adoption and execution status intact.
+The `effect` values are `effective`, `ineffective` and `inconclusive`. Record
+`inconclusive` if there are too few observations, including zero. Set
+`next_review_on` to a date after the observation period so the review returns
+on that date. If further observations are impractical, supply a `close_reason`
+in place of the next date. An effective or ineffective result ends the review
+and takes neither field.
 
-The adoption event carries `effect_plan`. An effect review is appended as an
-`evidence` event with the adoption's `decision_id`, an `observation` and an
-empty proposal evidence list. Earlier readers preserve the event when syncing
-and keep the history intact. The new reader exposes its observation in
-`effect_reviews`. Existing adoptions require no migration or effect plan.
+The observation remains in `effect_reviews` in `list --json`. A new adoption has
+its own decision ID and review history. Effect reviews leave adoption and
+execution status intact. The proposal or adoption event carries `effect_plan`.
+An effect review uses an `evidence` event with the adoption's `decision_id`, an
+`observation` and an empty proposal evidence list. Earlier readers preserve
+the event when syncing.
