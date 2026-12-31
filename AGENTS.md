@@ -16,5 +16,5 @@ Use the Python standard library for skill scripts. Exercise real Git behavior
 in temporary directories and mock external CLIs at the boundary. Document
 commands by their executable path.
 
-After a new skill merges, declare its directory in the distribution manifest
-linked from the README.
+After a new skill merges, add its directory to the distribution manifest for
+each target that needs it. See the [installation guidance](README.md#install).
