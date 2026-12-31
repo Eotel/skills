@@ -123,8 +123,17 @@ class AdoptionLedgerTests(unittest.TestCase):
         self.assertEqual(item["status"], "adopted")
         self.assertEqual(item["current_execution"]["outcome"], "applied")
         self.assertEqual(item["effect_reviews"], [json.loads(saved.stdout), json.loads(closed.stdout)])
+        self.assertEqual(item["supporting_events"], [])
 
-        self.assertEqual(self.run_ledger(["decide"], {**decision, "decision": "revoke"}).returncode, 0)
+        revoked = self.run_ledger(["decide"], {**decision, "decision": "revoke"})
+        self.assertEqual(revoked.returncode, 0, revoked.stderr)
+        valid_events = self.events.read_text()
+        invalid_review = {**json.loads(saved.stdout), "id": str(uuid.uuid4()), "decision_id": json.loads(revoked.stdout)["id"]}
+        self.events.write_text(valid_events + json.dumps(invalid_review) + "\n")
+        invalid_replay = self.run_ledger(["list", "--json"])
+        self.assertNotEqual(invalid_replay.returncode, 0)
+        self.assertIn("effect review without a planned adoption", invalid_replay.stderr)
+        self.events.write_text(valid_events)
         readopted = self.run_ledger(["decide"], decision)
         self.assertEqual(readopted.returncode, 0, readopted.stderr)
         self.assertEqual(self.run_ledger(["record-effect"], {**review, "next_review_on": "2027-01-25"}).returncode, 1)

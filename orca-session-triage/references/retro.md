@@ -107,7 +107,7 @@ Include `effect_plan` on new proposals submitted in the daily review. Name
 the metric, comparable successful cases, and how many days after implementation
 the review needs. Record the period needed for the observations.
 
-On each daily review, run `adoption-triage/scripts/ledger.py effect-due` using
+On each daily review, run `~/.agents/skills/adoption-triage/scripts/ledger.py effect-due` using
 the same ledger as the adoption board. Review the due entries even if no
 transcript date is due. Use the planned metric and comparable successful
 examples to compare the period before and after the change. Check for recurrence

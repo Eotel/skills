@@ -251,7 +251,9 @@ def due_effect_count(today: date) -> int:
     ledger = Path(configured or "~/.agents/skills/adoption-triage/scripts/ledger.py").expanduser()
     if not configured and not ledger.exists():
         return 0
-    result = subprocess.run([sys.executable, str(ledger), "effect-due", "--as-of", today.isoformat()],
+    paths = [part for key, flag in (("ADOPTION_TRIAGE_EVENTS", "--events"), ("ADOPTION_TRIAGE_IMPORTS", "--imports"))
+             if (value := os.environ.get(key)) for part in (flag, str(Path(value).expanduser()))]
+    result = subprocess.run([sys.executable, str(ledger), *paths, "effect-due", "--as-of", today.isoformat()],
                             capture_output=True, text=True, timeout=20)
     if result.returncode:
         raise ValueError(f"effect-due: {result.stderr.strip() or f'exit {result.returncode}'}")

@@ -322,14 +322,16 @@ def project(rows: list[Event]) -> list[Proposal]:
             item = proposals[proposal_id]
             if "observation" in row:
                 if not any(decision["id"] == row["decision_id"]
+                           and decision["decision"] == "adopt"
                            and (decision.get("effect_plan") or item.get("effect_plan"))
                            for decision in item["decisions"]):
                     raise ValueError(f"effect review without a planned adoption: {proposal_id}")
                 item["effect_reviews"].append(row)
-            for value in row["evidence"]:
-                if value not in item["evidence"]:
-                    item["evidence"].append(value)
-            item["supporting_events"].append(row)
+            else:
+                for value in row["evidence"]:
+                    if value not in item["evidence"]:
+                        item["evidence"].append(value)
+                item["supporting_events"].append(row)
             item["latest_event_id"] = row["id"]
         elif row["type"] == "decision":
             if proposal_id not in proposals:
