@@ -9,6 +9,7 @@ When the failed attempt and the verified correction are available during work, c
 | `worktree` | Worktree or project name. |
 | `fact`, `proposal`, `reason` | Failed behavior, proposed change, and why it prevents a recurrence. |
 | `priority`, `target` | `high`, `normal`, or `low`, and the component that owns the change. |
+| `effect_plan` | For a measurable change, supply `after_days` (whole days after implementation), `metric`, and `comparison` (similar successful cases). See [Effect reviews](ledger.md#effect-reviews). |
 | `failure`, `resolution` | Distinct short source references with a location or event ID. References may come from different clients. |
 
 `submit` persists the draft before attempting the ledger write. `registered` confirms a new ledger entry and `existing` confirms the same key is already present. `delivery_failed` leaves the draft queued and exits 1. Use `stage FILE` if delivery should wait for Stop or recovery. Drafts belong to the ledger beside the outbox, so keep the same ledger paths across the commands. The Board reads local proposals through its usual ledger view. Other Macs receive proposals through the Board's existing collection.

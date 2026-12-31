@@ -139,7 +139,8 @@ import json, sys
 review = json.load(open({str(self.reviews)!r})).get(sys.argv[2], {{}})
 print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "missing": review.get("missing", [])}}))
 """)
-        environment = {key: value for key, value in os.environ.items() if key != "CODEX_HOME"}
+        excluded = {"CODEX_HOME", "ADOPTION_TRIAGE_SCRIPT", "ADOPTION_TRIAGE_EVENTS", "ADOPTION_TRIAGE_IMPORTS"}
+        environment = {key: value for key, value in os.environ.items() if key not in excluded}
         environment["HOME"] = str(self.home)
         patcher = patch.dict(os.environ, environment, clear=True)
         patcher.start()
@@ -284,6 +285,27 @@ print(json.dumps({{"date": sys.argv[2], "sources": review.get("sources", []), "m
         self.orca = executable(Path(self.tmp.name) / "broken-orca", "import sys\nsys.exit(3)\n")
         self.assertEqual(self.run_cli("--today", "2026-12-04", "due")[0], 0)
         self.assertEqual(self.run_cli("sources", DAY.isoformat())[0], 2)
+
+    def test_due_starts_review_for_effects_without_unreviewed_transcripts(self) -> None:
+        ledger = self.home / ".agents/skills/adoption-triage/scripts/ledger.py"
+        ledger.parent.mkdir(parents=True)
+        executable(ledger, "import sys\n"
+                   "assert sys.argv[1:] == ['effect-due', '--as-of', '2026-12-04']\n"
+                   "print('{\"items\":[{}]}')\n")
+        code, out = self.run_cli("--today", "2026-12-04", "due", "--since", "2026-12-04")
+        self.assertEqual((code, out.strip()), (0, "effect reviews due: 1"))
+
+    def test_due_uses_the_configured_ledger_and_storage_paths(self) -> None:
+        ledger = self.home / "custom-ledger.py"
+        events = self.home / "custom.jsonl"
+        imports = self.home / "custom-imports"
+        expected = ["--events", str(events), "--imports", str(imports), "effect-due", "--as-of", "2026-12-04"]
+        executable(ledger, f"import sys\nassert sys.argv[1:] == {expected!r}\n"
+                   "print('{\"items\":[{}]}')\n")
+        with patch.dict(os.environ, {"ADOPTION_TRIAGE_SCRIPT": str(ledger), "ADOPTION_TRIAGE_EVENTS": str(events),
+                                     "ADOPTION_TRIAGE_IMPORTS": str(imports)}):
+            code, out = self.run_cli("--today", "2026-12-04", "due", "--since", "2026-12-04")
+        self.assertEqual((code, out.strip()), (0, "effect reviews due: 1"))
 
 
 class EvidenceDateTests(unittest.TestCase):

@@ -49,7 +49,9 @@ scheduled hourly run and lead session of each due JST date. Its precheck,
 `scripts/retro_sources.py due`, prints the dates before today, from
 2026-12-02 on, that still have an unreviewed source. The run does not receive
 that output: run `due` again first, and review the dates it prints, oldest
-first. Record only dates before today, whose records are final. When `due` or
+first. It also reports when an effect review is due, even on a day with no
+transcripts to review. Record transcript coverage only for dates before today,
+whose records are final. When `due` or
 `sources` prints an error, send it with `triage-notify --kind info` and go on
 with the dates that can be read.
 
@@ -86,8 +88,37 @@ with the dates that can be read.
    missing source, any `running` run left for a later review, and any
    delivery error.
 
+For contracted work, use `inbox --since ISO --work-results` on the controller
+to find self-reported results for the period. Search the reported host's
+conversation history for the `attempt_id`, using the reported worktree and
+the date to locate the transcript. Verify the first decision that diverged
+from what was expected, the human intervention and the outcome. Separate
+confirmed facts, hypotheses and open questions, and cite transcript locations.
+If the transcript is unavailable, treat the report as unverified.
+Use the record to improve the workflow. Leave out personal and customer
+information and avoid attributing performance to individuals.
+
 A date reviewed before it ended is due again for the runs that came later;
 read only those and record the whole list again.
+
+### Review adoption effects
+
+Include `effect_plan` on new proposals submitted in the daily review. Name
+the metric, comparable successful cases, and how many days after implementation
+the review needs. Record the period needed for the observations.
+
+On each daily review, run `~/.agents/skills/adoption-triage/scripts/ledger.py effect-due` using
+the same ledger as the adoption board. Review the due entries even if no
+transcript date is due. Use the planned metric and comparable successful
+examples to compare the period before and after the change. Check for recurrence
+of the original failure, regressions in normal cases and unnecessary blocks
+outside the intended scope. Record the effect, evidence,
+observation dates and number of comparable observations using
+`ledger.py record-effect`. For an inconclusive result, schedule the next review
+or record why observation should end. Include the counts and unresolved evidence in
+the daily report. See
+[Effect reviews](../../adoption-triage/references/ledger.md#effect-reviews)
+and [Choosing a remedy](../../adoption-triage/references/choosing-a-remedy.md).
 
 ## Existing decision execution
 

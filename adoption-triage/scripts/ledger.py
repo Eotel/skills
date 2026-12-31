@@ -17,7 +17,24 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from typing import Literal, TypeGuard, TypedDict
+from typing import Literal, NotRequired, TypeGuard, TypedDict
+from zoneinfo import ZoneInfo
+
+
+class EffectPlan(TypedDict):
+    after_days: int
+    metric: str
+    comparison: str
+
+
+class Observation(TypedDict):
+    effect: str
+    basis: str
+    observed_from: str
+    observed_to: str
+    observations: int
+    next_review_on: NotRequired[str]
+    close_reason: NotRequired[str]
 
 
 class Event(TypedDict, total=False):
@@ -45,6 +62,8 @@ class Event(TypedDict, total=False):
     undo: str
     decision_id: str
     outcome: str
+    effect_plan: EffectPlan
+    observation: Observation
     closed: list[Event]
     confirmed: list[Event]
     revoked: bool
@@ -61,6 +80,7 @@ class Proposal(Event):
     supporting_events: list[Event]
     decisions: list[Event]
     executions: list[Event]
+    effect_reviews: list[Event]
     latest_event_id: str
     current_execution: Event | None
     merged_into: list[str]
@@ -90,6 +110,18 @@ def is_event(value: object) -> TypeGuard[Event]:
                 or len(key) > 160 or not SUBMISSION_KEY.fullmatch(key)
                 or submission_id(key) != value["proposal_id"] or any(relation in value for relation in RELATIONS)):
             return False
+    try:
+        if "effect_plan" in value:
+            if value["type"] != "proposal" and (value["type"] != "decision" or value.get("decision") != "adopt"):
+                return False
+            validate_effect_plan(value["effect_plan"])
+        if "observation" in value:
+            if value["type"] != "evidence" or value.get("evidence") != []:
+                return False
+            required_text(value.get("decision_id"), "decision_id", 80)
+            validate_observation(value["observation"])
+    except ValueError:
+        return False
     return value.get("target") is None or isinstance(value["target"], str)
 
 
@@ -100,6 +132,9 @@ SUBMISSION_KEY = re.compile(r"[a-z0-9]+(?:[-/][a-z0-9]+)*")
 DECISIONS = {"adopt", "reject", "hold", "revoke"}
 # handed_off: the worker left an adopted change to a lane, which records applied when it ships.
 OUTCOMES = {"applied", "reverted", "failed", "handed_off"}
+EFFECTS = ("effective", "ineffective", "inconclusive")
+OBSERVATION_FIELDS = {"effect", "basis", "observed_from", "observed_to", "observations"}
+JST = ZoneInfo("Asia/Tokyo")
 # The retrospective worker: its handed_off only says the proposal waits for a lane (references/ledger.md).
 RETRO = "triage-retro"
 RETRO_TOOL_TARGET = re.compile(r"triage-retro:skill:[^:]*:(?:script|upstream)(?:$|[\s(（])")
@@ -124,6 +159,53 @@ def optional_text(value: object, name: str, limit: int = 4000) -> str | None:
     if value is None:
         return None
     return required_text(value, name, limit)
+
+
+def iso_date(value: object, name: str) -> str:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return dt.date.fromisoformat(value).isoformat()
+    raise ValueError(f"{name} must be a date in YYYY-MM-DD format")
+
+
+def validate_effect_plan(value: object) -> EffectPlan:
+    if not isinstance(value, dict) or set(value) != {"after_days", "metric", "comparison"}:
+        raise ValueError("effect_plan needs after_days, metric, and comparison")
+    days = value["after_days"]
+    if type(days) is not int or not 1 <= days <= 3650:
+        raise ValueError("after_days must be an integer from 1 through 3650")
+    return {"after_days": days,
+            "metric": required_text(value["metric"], "metric"),
+            "comparison": required_text(value["comparison"], "comparison")}
+
+
+def validate_observation(value: object) -> Observation:
+    if not isinstance(value, dict) or not OBSERVATION_FIELDS <= value.keys() <= Observation.__annotations__.keys():
+        raise ValueError("effect observation needs effect, basis, observed_from, observed_to, and observations")
+    effect = value["effect"]
+    if effect not in EFFECTS:
+        raise ValueError("effect must be effective, ineffective, or inconclusive")
+    start = iso_date(value["observed_from"], "observed_from")
+    end = iso_date(value["observed_to"], "observed_to")
+    if start > end:
+        raise ValueError("observed_from must be on or before observed_to")
+    count = value["observations"]
+    if type(count) is not int or count < 0 or count == 0 and effect != "inconclusive":
+        raise ValueError("observations must be a nonnegative count; zero observations require inconclusive")
+    observation: Observation = {"effect": effect, "basis": required_text(value["basis"], "basis"),
+                                "observed_from": start, "observed_to": end, "observations": count}
+    follow_up = value.keys() & {"next_review_on", "close_reason"}
+    if effect == "inconclusive" and len(follow_up) != 1:
+        raise ValueError("inconclusive requires either next_review_on or close_reason")
+    if effect != "inconclusive" and follow_up:
+        raise ValueError("next_review_on and close_reason are only for inconclusive reviews")
+    if "next_review_on" in follow_up:
+        next_date = iso_date(value["next_review_on"], "next_review_on")
+        if next_date <= end:
+            raise ValueError("next_review_on must be after observed_to")
+        observation["next_review_on"] = next_date
+    if "close_reason" in follow_up:
+        observation["close_reason"] = required_text(value["close_reason"], "close_reason")
+    return observation
 
 
 def timestamp(value: str) -> dt.datetime:
@@ -215,7 +297,7 @@ def project(rows: list[Event]) -> list[Proposal]:
                                       "rejected_at": None, "held_at": None, "revoked_at": None,
                                       "implemented_at": None, "reverted_at": None,
                                       "evidence": list(row.get("evidence", [])),
-                                      "supporting_events": [], "decisions": [], "executions": [],
+                                      "supporting_events": [], "decisions": [], "executions": [], "effect_reviews": [],
                                       "latest_event_id": row["id"], "current_execution": None,
                                       "merges": list(row.get("merges", [])),
                                       "retires": list(row.get("retires", [])),
@@ -238,10 +320,18 @@ def project(rows: list[Event]) -> list[Proposal]:
             if proposal_id not in proposals:
                 raise ValueError(f"evidence without proposal: {proposal_id}")
             item = proposals[proposal_id]
-            for value in row["evidence"]:
-                if value not in item["evidence"]:
-                    item["evidence"].append(value)
-            item["supporting_events"].append(row)
+            if "observation" in row:
+                if not any(decision["id"] == row["decision_id"]
+                           and decision["decision"] == "adopt"
+                           and (decision.get("effect_plan") or item.get("effect_plan"))
+                           for decision in item["decisions"]):
+                    raise ValueError(f"effect review without a planned adoption: {proposal_id}")
+                item["effect_reviews"].append(row)
+            else:
+                for value in row["evidence"]:
+                    if value not in item["evidence"]:
+                        item["evidence"].append(value)
+                item["supporting_events"].append(row)
             item["latest_event_id"] = row["id"]
         elif row["type"] == "decision":
             if proposal_id not in proposals:
@@ -298,6 +388,32 @@ def project(rows: list[Event]) -> list[Proposal]:
         item["status"] not in ("pending", "held"),
         {"high": 0, "normal": 1, "low": 2}[item["priority"]],
         -timestamp(item["ts"]).timestamp()))
+
+
+def next_review_date(item: Proposal, adoption: Event, plan: EffectPlan, implemented_at: str) -> str | None:
+    latest = next((row["observation"] for row in reversed(item["effect_reviews"])
+                   if row["decision_id"] == adoption["id"]), None)
+    if latest is not None:
+        return latest.get("next_review_on")
+    implemented_on = timestamp(implemented_at).astimezone(JST).date()
+    return (implemented_on + dt.timedelta(days=plan["after_days"])).isoformat()
+
+
+def effect_due(items: list[Proposal], as_of: str) -> list[dict[str, str | EffectPlan]]:
+    due = []
+    for item in items:
+        if item["status"] != "adopted" or not (implemented_at := item["implemented_at"]):
+            continue
+        adoption = item["decisions"][-1]
+        if not (plan := adoption.get("effect_plan") or item.get("effect_plan")):
+            continue
+        review_on = next_review_date(item, adoption, plan, implemented_at)
+        if review_on is not None and review_on <= as_of:
+            due.append((review_on, item["proposal_id"], {
+                "proposal_id": item["proposal_id"], "proposal": item["proposal"], "decision_id": adoption["id"],
+                "implemented_at": implemented_at, "review_on": review_on, "effect_plan": plan,
+            }))
+    return [row for _, _, row in sorted(due, key=lambda entry: entry[:2])]
 
 
 def nothing_to_apply(item: Proposal) -> bool:
@@ -404,7 +520,7 @@ def validate_proposal(body: object) -> Event:
     if not isinstance(body, dict):
         raise ValueError("proposal must be a JSON object")
     allowed = {"proposal_id", "source", "fact", "proposal", "reason", "recommendation",
-               "priority", "evidence", "target", *RELATIONS}
+               "priority", "evidence", "target", "effect_plan", *RELATIONS}
     if set(body) - allowed:
         raise ValueError("unknown proposal field")
     source = body.get("source")
@@ -428,6 +544,8 @@ def validate_proposal(body: object) -> Event:
     target = optional_text(body.get("target"), "target", 500)
     row: Event = {**body, **envelope("proposal", proposal_id), "source": source,
            "evidence": evidence, "target": target}
+    if "effect_plan" in body:
+        row["effect_plan"] = validate_effect_plan(body["effect_plan"])
     for relation in RELATIONS:
         targets = body.get(relation)
         if targets is None:
@@ -445,7 +563,7 @@ def validate_proposal(body: object) -> Event:
 
 
 def validate_decision(body: object) -> Event:
-    if not isinstance(body, dict) or set(body) - {"proposal_id", "decision", "actor", "reason", "result", "undo"}:
+    if not isinstance(body, dict) or set(body) - {"proposal_id", "decision", "actor", "reason", "result", "undo", "effect_plan"}:
         raise ValueError("invalid decision object")
     proposal_id = required_text(body.get("proposal_id"), "proposal_id", 80)
     uuid.UUID(proposal_id)
@@ -458,7 +576,22 @@ def validate_decision(body: object) -> Event:
         value = optional_text(body.get(key), key)
         if value is not None:
             row[key] = value
+    if "effect_plan" in body:
+        if decision != "adopt":
+            raise ValueError("effect_plan is only allowed on adoption")
+        row["effect_plan"] = validate_effect_plan(body["effect_plan"])
     return row
+
+
+def validate_effect_review(body: object) -> Event:
+    if not isinstance(body, dict) or not {"proposal_id", "decision_id"} <= body.keys():
+        raise ValueError("invalid effect review object")
+    proposal_id = required_text(body["proposal_id"], "proposal_id", 80)
+    decision_id = required_text(body["decision_id"], "decision_id", 80)
+    uuid.UUID(proposal_id)
+    uuid.UUID(decision_id)
+    observation = validate_observation({key: value for key, value in body.items() if key not in {"proposal_id", "decision_id"}})
+    return {**envelope("evidence", proposal_id), "decision_id": decision_id, "observation": observation, "evidence": []}
 
 
 def validate_execution(body: object) -> Event:
@@ -567,6 +700,12 @@ def append(events: Path, imports: Path, row: Event, *, expected_adoption_id: str
         else:
             if proposal_id not in known:
                 raise ValueError(f"proposal not found: {proposal_id}")
+            if "observation" in row:
+                item = known[proposal_id]
+                if (item["status"] != "adopted" or not item["implemented_at"]
+                        or item["decisions"][-1]["id"] != row["decision_id"]
+                        or not (item["decisions"][-1].get("effect_plan") or item.get("effect_plan"))):
+                    raise ValueError("effect review requires the current implemented adoption and its effect plan")
         if row["type"] != "proposal":
             row["after_id"] = revocation["id"] if revocation else known[proposal_id]["latest_event_id"]
         adopted = row["type"] == "decision" and row["decision"] == "adopt"
@@ -729,11 +868,19 @@ def main() -> int:
     parser.add_argument("--imports", type=Path, default=DEFAULT_IMPORTS)
     parser.add_argument("--decision-config", type=Path, default=DEFAULT_HOSTS)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("propose", help="append one proposal from stdin JSON")
-    deciding = commands.add_parser("decide", help="append a decision from stdin JSON")
+    commands.add_parser("propose", help="append one proposal from stdin JSON",
+                        description="A proposal may include effect_plan: after_days, metric, comparison.")
+    deciding = commands.add_parser("decide", help="append a decision from stdin JSON",
+                                   description="A decision to adopt may supply effect_plan (after_days, metric, comparison) when the proposal lacks one.")
     deciding.add_argument("--expected-adoption-id",
                           help="require this current adoption; revoke it before a reject or hold")
     commands.add_parser("record", help="append one execution result from stdin JSON")
+    commands.add_parser("record-effect", help="append an effect review from stdin JSON",
+                        description="Fields: proposal_id, decision_id, effect (effective/ineffective/inconclusive), "
+                                    "basis, observed_from and observed_to (YYYY-MM-DD), observations (integer). "
+                                    "For inconclusive include next_review_on (YYYY-MM-DD) or close_reason.")
+    effects = commands.add_parser("effect-due", help="list implemented adoptions with a due effect review as JSON")
+    effects.add_argument("--as-of", default=dt.datetime.now(JST).date().isoformat(), help="cutoff date (YYYY-MM-DD, default: today in JST)")
     commands.add_parser("support", help="append more source evidence to a proposal from stdin JSON")
     listing = commands.add_parser("list", help="read current proposals",
                                    description="Without --json, print one proposal per line: "
@@ -771,6 +918,12 @@ def main() -> int:
             print(json.dumps(row, ensure_ascii=False))
         elif args.command == "record":
             print(json.dumps(append(args.events, args.imports, validate_execution(json.load(sys.stdin))), ensure_ascii=False))
+        elif args.command == "record-effect":
+            row = append(args.events, args.imports, validate_effect_review(json.load(sys.stdin)))
+            print(json.dumps(row, ensure_ascii=False))
+        elif args.command == "effect-due":
+            items = effect_due(project(all_rows(args.events, args.imports)), iso_date(args.as_of, "as_of"))
+            print(json.dumps({"items": items}, ensure_ascii=False))
         elif args.command == "support":
             print(json.dumps(append(args.events, args.imports, validate_evidence(json.load(sys.stdin))), ensure_ascii=False))
         elif args.command == "list":

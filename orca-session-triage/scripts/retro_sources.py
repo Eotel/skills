@@ -14,7 +14,8 @@ after it finishes records it.
 
 `due` prints each date of the last `--days` days before today, from `--since`
 on, that still has an unreviewed source and exits 0, or exits 1 when none is
-due, so it serves as the daily review automation's precheck. When it cannot
+due. An effect review due in the adoption ledger also starts the daily review.
+When it cannot
 read the sources it also exits 0, since Orca records a failed precheck only as
 a skipped run: the review starts and reports the error.
 """
@@ -245,6 +246,20 @@ def default_adoption_submit() -> str:
     return str(base / "adoption-submit")
 
 
+def due_effect_count(today: date) -> int:
+    configured = os.environ.get("ADOPTION_TRIAGE_SCRIPT")
+    ledger = Path(configured or "~/.agents/skills/adoption-triage/scripts/ledger.py").expanduser()
+    if not configured and not ledger.exists():
+        return 0
+    paths = [part for key, flag in (("ADOPTION_TRIAGE_EVENTS", "--events"), ("ADOPTION_TRIAGE_IMPORTS", "--imports"))
+             if (value := os.environ.get(key)) for part in (flag, str(Path(value).expanduser()))]
+    result = subprocess.run([sys.executable, str(ledger), *paths, "effect-due", "--as-of", today.isoformat()],
+                            capture_output=True, text=True, timeout=20)
+    if result.returncode:
+        raise ValueError(f"effect-due: {result.stderr.strip() or f'exit {result.returncode}'}")
+    return len(json.loads(result.stdout)["items"])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--orca", default=os.environ.get("ORCA_CLI_COMMAND") or "orca",
@@ -281,9 +296,12 @@ def main(argv: list[str] | None = None) -> int:
             if pending := day.unreviewed:
                 found = True
                 print(f"{day.date}: {len(pending)} of {len(day.sources)} sources unreviewed")
-        if not found:
+        effects = due_effect_count(args.today)
+        if effects:
+            print(f"effect reviews due: {effects}")
+        if not found and not effects:
             print(f"no date from {first} to yesterday has an unreviewed source")
-        return 0 if found else 1
+        return 0 if found or effects else 1
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"retro-sources: {error}", file=sys.stderr)
         return 0 if args.command == "due" else 2

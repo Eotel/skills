@@ -42,7 +42,7 @@ class Candidate:
     def read(cls, value: object, day: date) -> Candidate:
         fields = {"key", "provider", "session", "worktree", "fact", "proposal", "reason",
                   "priority", "target", "failure", "resolution"}
-        if not isinstance(value, dict) or value.keys() != fields:
+        if not isinstance(value, dict) or not fields <= value.keys() <= fields | {"effect_plan"}:
             raise ValueError(f"candidate requires: {', '.join(sorted(fields))}")
         key = ledger.required_text(value["key"], "key", 160)
         provider = value["provider"]
@@ -60,6 +60,8 @@ class Candidate:
         body.update(proposal_id=ledger.submission_id(key), recommendation="adopt",
                     source={"session": session, "worktree": value["worktree"]},
                     evidence=[failure, resolution])
+        if "effect_plan" in value:
+            body["effect_plan"] = ledger.validate_effect_plan(value["effect_plan"])
         ledger.validate_proposal(body)
         return cls(key, provider, session, day, body)
 
