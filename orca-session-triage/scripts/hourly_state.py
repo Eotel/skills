@@ -628,6 +628,7 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
                 listed = {report["id"] for report in reports}
                 item.update(ask=candidate.get("ask"), asking=candidate.get("asking", []),
                             final_at=candidate.get("final_at"), related_issues=candidate.get("related_issues", []),
+                            question_at=candidate.get("question_at") or item["since"],
                             waiting_reports=reports + [report for report in candidate.get("waiting_reports") or []
                                                        if report["id"] not in listed])
                 item.update({field: candidate[field] for field in ("waits_on", "next_step") if candidate.get(field)})

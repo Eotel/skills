@@ -10036,6 +10036,13 @@ class HourlyStateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([item["state"] for item in stale], [hourly_state.PRESENTED])
 
+        write_jsonl(self.root / "decisions.jsonl", [{"id": "decision", "decision": f"no-handoff:{path}",
+                                                   "answer": "Exclude older questions", "decided_at": "2026-12-29T02:00:00Z"}])
+        code, stale = self.call("stale-asks", "--from", str(scan))
+        self.assertEqual(code, 0)
+        self.assertEqual([item["state"] for item in stale], [hourly_state.PRESENTED])
+        self.assertEqual(stale[0]["question_at"], after)
+
     def test_pending_does_not_assign_an_unowned_question_to_a_remote_worktree(self) -> None:
         self.call("presented", "--key", "ask:lane::wait", "--text-file", self.source("question.txt", "Which option?"),
                   "--since", "2026-12-29T01:00:00Z")
