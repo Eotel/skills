@@ -88,6 +88,7 @@ import hourly_runtime
 import hourly_state
 import json_output
 import lead_decisions
+import handoff_pr_answers
 import scan_sessions
 import triage_providers
 import triage_roles
@@ -1572,6 +1573,8 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     if blockers:
         print("handoff: 未送信", *blockers, sep="\n", file=sys.stderr)
         return 1
+    if pr_answers := list(handoff_pr_answers.send_notes(body, [*before, *after])):
+        print("handoff: PR の更新より新しい定時の引き継ぎへの回答", *pr_answers, sep="\n", file=sys.stderr)
     reports = late_reports(after)
     facts = ["—— 送る直前に道具が足した事実 ——",
              f"走査の開始後に届いた報告: {len(reports)} 件" + ("" if reports else "（なし）"), *reports]
@@ -1733,7 +1736,9 @@ def main(argv: list[str] | None = None) -> int:
                                help="only --grep events at or after this ISO time or most recent local HH:MM")
     send_command = commands.add_parser("send", parents=[kept, lead],
                                        help="add the reports and lead state of the moment and the run's signature, "
-                                            "then send")
+                                            "then send",
+                                       description="本文の PR の更新より新しい指揮の回答があれば、回答と記録コマンドを"
+                                                   "標準エラーに表示します。番号だけの回答は候補として表示します。")
     send_command.add_argument("--body-file", type=Path, required=True, help="UTF-8 file with the handoff the run wrote")
     send_command.add_argument("--since", type=int,
                               help="the initial inbox read's NEXT_OFFSET (default: this pane's saved hourly read)")

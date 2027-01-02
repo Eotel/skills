@@ -931,6 +931,8 @@ Stop hook は同じ定時の回の `customer-reply-candidates.json` を照合す
 指揮がいる場合は、判断や担当への指示をまとめて `triage-notify --kind ask --waits-on 指揮`
 で引き継ぐ。ask と tracker 差分を引き継ぐ場合は `handoff.py send --delivery` を使用する。
 `handoff.py send` は、本文が「連絡済」への変更を求める課題の担当者の役割を backlog-watch の `handoff_status.py` で照合する。開発者の番の課題と、役割か状態を確認できない課題が残っていれば送信しない。
+
+引き継ぎ本文の PR を GitHub の URL または `owner/repo#番号` で指定すると、`handoff.py send` は PR の更新より新しい指揮の回答を時刻と ask ID とともに標準エラーに表示する。リポジトリを特定できた回答には記録コマンドを表示する。対象の Asana 項目と回答ファイルを指定して記録する。番号だけの回答は候補として表示する。この照合で送信は中断しない。
 `handoff.py lead-state` で指揮の未回答の質問、未配信の入力、
 API エラーを確認し、指揮が停止中なら定時のタブから担当へ直接送信できる。
 その場合は同じ内容を `triage-notify --kind info` で指揮に通知する。
