@@ -207,7 +207,7 @@ def candidate_answers(inbox: Path, path: Path, orca: str,
     local_host = os.environ.get("TRIAGE_HOST") or socket.gethostname()
     exportable = {ask.report["id"] for ask in history if ask.report.get("host") == local_host}
     saved: dict[str, list[dict]] = {}
-    for record in answer_history:
+    for record in inbox_read.effective_answer_entries(answer_history):
         if wanted and record.get("how") == inbox_read.TRANSCRIPT_ANSWER:
             ask_id = record["id"].partition(":")[0]
             if ask_id in wanted and ask_id in exportable:

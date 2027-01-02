@@ -3082,8 +3082,8 @@ def row_final_at(row: dict) -> str | None:
 def ask_answers(path: Path, *, include_sources: bool = False) -> dict[str, dict]:
     """Answers for the scan, with the current explicit wording and the latest relay time."""
     try:
-        records = list(inbox_read.answer_entries(path))
-        current = inbox_read.answer_records(path)
+        records = inbox_read.effective_answer_entries(inbox_read.answer_entries(path))
+        current = inbox_read.current_answers(records)
         explicit = {key: item for key, item in current.items() if item.get("how") in inbox_read.HOURLY_ANSWERS}
     except (OSError, UnicodeDecodeError):
         return {}

@@ -15388,27 +15388,31 @@ class InboxReadTests(unittest.TestCase):
             root = Path(folder)
             inbox, answers = root / "inbox.jsonl", root / "answers.jsonl"
             stamp = "2026-11-19T00:12:00Z"
+            manual = "aaaaaaaa-1111"
             write_jsonl(inbox, [{"id": key, "kind": "ask", "ts": stamp, "text": "確認しますか？"}
-                                for key in ("manual", "delivered")])
+                                for key in (manual, "delivered")])
             write_jsonl(answers, [{"id": "delivered", "how": "send", "ts": stamp, "note": "確認済みです。"}])
             env = {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_ANSWERS": str(answers),
                    "TRIAGE_ASK_CLAIMS": str(root / "claims.jsonl"),
                    "ORCA_CLI_COMMAND": "missing-orca-for-offline-tests"}
             with patch.dict(os.environ, env), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                self.assertEqual(inbox_read.main(["answered", "manual", "--note", "誤った記録"]), 0)
+                self.assertEqual(inbox_read.main(["answered", manual, "--note", "誤った記録"]), 0)
                 before = answers.read_bytes()
-                self.assertEqual(inbox_read.main(["answered", "manual", "--undo", " "]), 2)
+                self.assertEqual(inbox_read.main(["answered", manual, "--undo", " "]), 2)
                 self.assertEqual(inbox_read.main(["answered", "delivered", "--undo", "誤記録"]), 1)
                 self.assertEqual(answers.read_bytes(), before)
-                self.assertEqual(inbox_read.main(["answered", "manual", "--undo", "別の質問と取り違えた"]), 0)
+                self.assertEqual(inbox_read.main(["answered", manual, "--undo", "別の質問と取り違えた"]), 0)
                 after = answers.read_bytes()
-                self.assertEqual(inbox_read.main(["answered", "manual", "--undo", "再実行"]), 1)
+                self.assertEqual(inbox_read.main(["answered", manual, "--undo", "再実行"]), 1)
                 self.assertEqual(answers.read_bytes(), after)
                 with redirect_stdout(io.StringIO()) as pending:
                     self.assertEqual(inbox_read.main(["open-asks", "--json"]), 0)
             self.assertTrue(after.startswith(before))
             self.assertIn("別の質問と取り違えた", after.decode())
-            self.assertEqual([row["id"] for row in json.loads(pending.getvalue())], ["manual"])
+            self.assertEqual([row["id"] for row in json.loads(pending.getvalue())], [manual])
+            self.assertNotIn(manual, scan.ask_answers(answers))
+            self.assertEqual(handoff.overtaken(manual, [{"kind": "ask", "id": manual}], [],
+                                               inbox_read.Sender("fixture", "fixture-host"), "", answers), [])
 
     def test_read_id_and_open_asks_name_the_reports_the_same_lane_sent_after_an_ask(self) -> None:
         # 12/04 18:04: the lead asked ask cac22109 (waiting for a re-review) after the same lane's 17:55 ask

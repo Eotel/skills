@@ -259,7 +259,7 @@ def overtaken(body: str, before: list[dict], after: list[dict], sender: inbox_re
              and len(item["id"]) >= 8 and re.search(rf"(?<![0-9a-f]){re.escape(item['id'][:8])}", body)}
     read_at = read_time(before)
     source = inbox_read.answer_sender()
-    records = list(inbox_read.answer_entries(answers))
+    records = inbox_read.effective_answer_entries(inbox_read.answer_entries(answers))
     own_deliveries = {record["id"] for record in records
                       if inbox_read.same_answer_session(record.get("sender"), source)
                       and record.get("how") in answer_evidence.DELIVERED}

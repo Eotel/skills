@@ -20,7 +20,8 @@ keeps done, waited info, reminders and 伺い中 up to that long. A new ask, boa
 uses the short interval. It is 600 with `--exit-on-event`,
 whose line wakes the tab, and 0 otherwise. One watch reads a cursor at a time.
 
-Being read and being answered differ. `answered` records an ask (or one of its
+Being read and being answered differ. `answered <id>` reports the current answer
+status and exits 2. With `--note <reason>` it marks an ask (or one of its
 questions, `<ask id>:<n>`) as answered in ~/.cache/orca-briefs/ask-answers.jsonl
 ($TRIAGE_ASK_ANSWERS), as `send --decision --ask` does; `open-asks` lists the asks
 not answered yet, oldest first, after recording answered each board adoption notice
@@ -30,6 +31,7 @@ already has a lane for, and `questions` prints their structured questions
 `answered --before` marks only the asks an answer proves answered, every open question
 of them (answer_evidence.py: the lead's decisions, AskUserQuestion answers, delivered
 answers), and names the rest with the related answers to check, without marking them.
+`answered <id> --undo <reason>` records the reversal of a manual mark.
 Each new answer record includes sender.worktree (the source path) and sender.session
 (the conversation ID, or null when unknown), for both send and `answered`.
 
@@ -2050,8 +2052,7 @@ def main(argv: list[str] | None = None) -> int:
     lane_answers = actions.add_parser("lane-answers", help="report transcript evidence for the specified local asks")
     lane_answers.add_argument("ids", nargs="+", metavar="ASK_ID")
     lane_answers.add_argument("--candidates", action="store_true", help="return all inputs for controller delivery matching")
-    answered = actions.add_parser("answered", help="record asks as answered without sending (answered elsewhere, "
-                                                   "or no longer asked); send --decision --ask records its own")
+    answered = actions.add_parser("answered", help="check answer status, mark with --note, or undo a manual mark")
     answered.add_argument("ids", nargs="?", help="comma-separated ask ids, or <ask id>:<question number>")
     answered.add_argument("--before", help="instead, every open ask asked before this ISO time")
     answered.add_argument("--note", default="", help="why, kept with the record")
