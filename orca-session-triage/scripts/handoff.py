@@ -1573,8 +1573,12 @@ def send(args: argparse.Namespace, deliver: Deliver, sender: inbox_read.Sender) 
     if blockers:
         print("handoff: 未送信", *blockers, sep="\n", file=sys.stderr)
         return 1
-    if pr_answers := list(handoff_pr_answers.send_notes(body, [*before, *after])):
-        print("handoff: PR の更新より新しい定時の引き継ぎへの回答", *pr_answers, sep="\n", file=sys.stderr)
+    try:
+        if pr_answers := list(handoff_pr_answers.send_notes(body, [*before, *after], lead=args.lead_worktree,
+                                                            hourly=str(workspace()), state_file=args.state_file)):
+            print("handoff: PR の更新より新しい定時の引き継ぎへの回答", *pr_answers, sep="\n", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, TypeError, LookupError) as error:
+        print(f"handoff: PR の回答を照合できません: {error}", file=sys.stderr)
     reports = late_reports(after)
     facts = ["—— 送る直前に道具が足した事実 ——",
              f"走査の開始後に届いた報告: {len(reports)} 件" + ("" if reports else "（なし）"), *reports]
