@@ -525,6 +525,8 @@ def inbox_entries(inbox: Path, *, through: int = -1) -> list[dict]:
 
 
 DELIVERY_ANSWERS = frozenset(("send", "send --decision"))
+MANUAL_ANSWER = "inbox_read.py answered"
+ANSWER_UNDO = "inbox_read.py undo-answered"
 HOURLY_ANSWER = "hourly_state.py answered"
 HOURLY_CORRECTION = "hourly_state.py corrected"
 LANE_ANSWER = "triage-notify --answered"
@@ -555,9 +557,26 @@ def answer_records(path: Path) -> dict[str, dict]:
     return current_answers(answer_entries(path))
 
 
+def reversible_mark(record: Mapping[str, object]) -> bool:
+    return record.get("how") == MANUAL_ANSWER and not record.get("decision_ids")
+
+
+def effective_answer_entries(records: Iterable[dict]) -> list[dict]:
+    remaining = []
+    undone: set[str] = set()
+    for record in reversed(list(records)):
+        key = record["id"]
+        if record.get("how") == ANSWER_UNDO:
+            undone.add(key)
+        elif key not in undone or not reversible_mark(record):
+            remaining.append(record)
+    remaining.reverse()
+    return remaining
+
+
 def current_answers(records: Iterable[dict]) -> dict[str, dict]:
     found: dict[str, dict] = {}
-    for record in records:
+    for record in effective_answer_entries(records):
         previous = found.get(record["id"])
         how = record.get("how")
         if (previous is None or how == HOURLY_CORRECTION
@@ -951,10 +970,10 @@ def record_inbox_answers(args: argparse.Namespace, ids: list[str], entries: list
             decisions[row.decision] = row
     if not required and not decisions:
         if ids:
-            record_answers(answers_path(), ids, "inbox_read.py answered", args.note)
+            record_answers(answers_path(), ids, MANUAL_ANSWER, args.note)
         return
     try:
-        answer_sync.record(ids, args.note, "inbox_read.py answered", decisions=decisions, handoff=handoff,
+        answer_sync.record(ids, args.note, MANUAL_ANSWER, decisions=decisions, handoff=handoff,
                            state_file=args.state_file, decisions_file=args.decisions_file,
                            handed_off_file=args.handed_off_file)
     except answer_sync.MissingHandoffAnswers as error:
@@ -973,6 +992,20 @@ def record_inbox_answers(args: argparse.Namespace, ids: list[str], entries: list
             retry.extend(["--note", args.note])
         retry.extend(["--decision-file", template.name])
         raise ValueError(f"{error}\n{template.name} の answer を記入してください。\n{shlex.join(retry)}") from error
+
+
+def print_answer_status(ids: list[str], entries: list[dict], answers: Mapping[str, dict]) -> None:
+    asks = {item["id"]: item for item in entries if item.get("kind") == "ask" and item.get("id")}
+    for key in ids:
+        ask_id, _, part = key.partition(":")
+        numbers = [int(part)] if part else list(range(1, len(questions_of(asks[ask_id])) + 1))
+        records = answer_parts(ask_id, numbers, answers)
+        if len(records) < (len(numbers) or 1):
+            print(f"{key} 未回答")
+        for record in {row["id"]: row for row in records}.values():
+            body = record.get("note") or record.get("sent_text") or "本文なし"
+            print(f"{key} 回答記録 {record.get('ts') or '-'} {record.get('how') or '-'}\n{body}")
+    print("記録する場合は " + shlex.join(["inbox_read.py", "answered", ",".join(ids), "--note", "理由"]))
 
 
 @dataclass(frozen=True)
@@ -1092,6 +1125,12 @@ def record_answers(path: Path, ids: list[str], how: str, note: str = "", *, at: 
     note_by_id.update(notes or {})
     with path.resolve().with_suffix(".append.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if how == ANSWER_UNDO:
+            answers = answer_records(path)
+            for key in ids:
+                whole = answers.get(key.partition(":")[0])
+                if not reversible_mark(answers.get(key, {})) or (whole and not reversible_mark(whole)):
+                    raise ValueError(f"{key}: 取り消せるのは inbox_read.py answered の手動記録だけです")
         required = set(require_unanswered)
         if required:
             closed = answered_ids(path)
@@ -2016,6 +2055,7 @@ def main(argv: list[str] | None = None) -> int:
     answered.add_argument("ids", nargs="?", help="comma-separated ask ids, or <ask id>:<question number>")
     answered.add_argument("--before", help="instead, every open ask asked before this ISO time")
     answered.add_argument("--note", default="", help="why, kept with the record")
+    answered.add_argument("--undo", metavar="REASON", help="undo a manual mark and append the reason to its history")
     answered.add_argument("--decision", action="append", default=[], metavar="KEY=ANSWER",
                           help="answer each decision of a keyed handoff explicitly; repeat per key")
     answered.add_argument("--decision-file", type=Path, action="append", default=[], metavar="FILE",
@@ -2104,6 +2144,21 @@ def main(argv: list[str] | None = None) -> int:
             records = candidates if args.candidates else lane_input.unambiguous_answers(candidates)
             print(json.dumps(records, ensure_ascii=False))
             return 0
+        if args.action == "answered" and args.undo is not None:
+            if not args.ids or not args.undo.strip() or args.note or args.decision or args.decision_file:
+                print("inbox-read: --undo には ID と理由を指定してください。回答の記録とは同時に実行できません",
+                      file=sys.stderr)
+                return 2
+            ids = checked_answer_ids(args.ids, inbox_entries(inbox))
+            record_answers(answers_path(), list(dict.fromkeys(ids)), ANSWER_UNDO, args.undo.strip())
+            print(f"undone: {', '.join(dict.fromkeys(ids))}")
+            return 0
+        if (args.action == "answered" and args.ids is not None
+                and not (args.note.strip() or args.decision or args.decision_file)):
+            entries = inbox_entries(inbox)
+            ids = checked_answer_ids(args.ids, entries)
+            print_answer_status(ids, entries, answer_records(answers_path()))
+            return 2
         if args.action in ("open-asks", "questions", "answered", "claim"):
             orca = getattr(args, "orca", None) or os.environ.get("ORCA_CLI_COMMAND", "orca")
             if args.action != "claim":

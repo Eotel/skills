@@ -100,6 +100,11 @@ way (on another Mac, by the user in the lane, or no longer asked), and
 reads it). It first records answered each board adoption notice whose proposals
 already have a lane in the ledger, naming the lane on stderr; `~/.agents/skills/adoption-triage/scripts/ledger.py owner
 <proposal id>` shows a proposal's lane, brief, and whether it is done.
+With an ID and no answer options, `answered` prints the current status and
+exits with code 2. To reopen an ask that was marked by mistake, use
+`scripts/inbox_read.py answered <id> --undo <reason>`. It appends the reason to
+the history. Answers submitted through the board or a terminal and recorded
+handoff decisions are protected.
 For the lead, `open-asks --undelivered` lists confirmed Board delivery failures
 with the exact answer and either a `send --ask … --decision-from-board` command
 or instructions to record a new answer.
@@ -244,7 +249,7 @@ For Backlog posting confirmations, submit the approval and supplement exactly
 as printed by `inbox_read.py questions`. Both can share a Claude Code question
 screen with other asks. A replacement confirmation or withdrawal closes the
 previous confirmation. After the screen records both answers, the inbox
-closes the ask automatically. `inbox_read.py answered <ID>` also acknowledges
+closes the ask automatically. `inbox_read.py answered <ID> --note <why>` also acknowledges
 the recorded pair without adding a new answer.
 For other replies, have the lane record the answer with
 `triage-notify --answered <id>[:<n>]` as the hook reason indicates.

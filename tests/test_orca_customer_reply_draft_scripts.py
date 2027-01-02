@@ -38,15 +38,54 @@ def draft(data: dict) -> dict:
             "closing": "添付資料をご確認ください。"}
 
 
-def queue(directory: Path, previous: dict | None = None) -> dict:
+def queue(directory: Path, previous: dict | None = None, *, request_id: str = "comment-12") -> dict:
     return customer_reply_queue.build_document(
         pane=None, now=NOW, run_dir=directory.name, previous=previous,
-        rows=[{"key": f"DEMO-{n}", "kind": "返信", "request_id": "comment-12", "request_at": REQUEST_AT}
+        rows=[{"key": f"DEMO-{n}", "kind": "返信", "request_id": request_id, "request_at": REQUEST_AT}
               for n in range(1, 4)],
     )
 
 
 class CustomerReplyDraftTests(unittest.TestCase):
+    waiting = {"kind": "waiting", "reason": "添付資料の検査結果を待っています。",
+               "next_owner": "repo/lane-1", "interim_report": "検査の結果を確認してから連絡します。"}
+
+    def decided_wait(self, path: Path) -> dict:
+        path.write_text(json.dumps(queue(path.parent)), encoding="utf-8")
+        customer_reply_queue.record_artifact(path, "DEMO-1", self.waiting, now=NOW)
+        return customer_reply_queue.record_answer(
+            path, "DEMO-1", {"text": "結果を待ってから返信してください。", "executor": "repo/lane-1"}, now=NOW)
+
+    def test_regeneration_keeps_the_decided_wait_in_the_next_run(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            previous = self.decided_wait(directory / "queue.json")
+            current = queue(directory / "current", previous)
+            customer_reply_draft.prepare(current, directory / "current", lambda item, _: snapshot(item["key"]))
+            artifact = current["queue"][0]["artifact"]
+            self.assertEqual({field: artifact[field] for field in self.waiting}, self.waiting)
+            self.assertIsNone(current["queue"][0]["presentation"])
+
+    def test_a_new_request_or_changed_answer_rechecks_the_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            path = directory / "queue.json"
+            previous = self.decided_wait(path)
+            changed = customer_reply_queue.record_answer(
+                path, "DEMO-1", {"text": "別の資料を確認してください。", "executor": "repo/lane-1"}, now=NOW)
+            self.assertIsNone(changed["queue"][0]["artifact"])
+            for suffix, document in (("request", queue(directory / "request", previous, request_id="comment-13")),
+                                     ("answer", queue(directory / "answer", changed))):
+                with self.subTest(changed=suffix):
+                    def read(item: dict, _deadline: float) -> dict:
+                        return {**snapshot(item["key"]), "request_id": item["request_id"]}
+
+                    customer_reply_draft.prepare(document, directory / suffix, read)
+                    item = document["queue"][0]
+                    self.assertEqual(item["generation"]["status"], "waiting")
+                    self.assertNotEqual(item["artifact"]["reason"], self.waiting["reason"])
+                    self.assertIsNone(item["presentation"])
+
     def test_fixed_inputs_reuse_success_and_retry_only_failures(self) -> None:
         def generate(data: dict, _path: Path, _timeout: float) -> dict:
             if data["key"] == "DEMO-2" and not generated_once:

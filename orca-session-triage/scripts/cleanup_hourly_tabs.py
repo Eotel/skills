@@ -41,6 +41,11 @@ QUESTION = re.compile(r"[?？]|ください|お願いします|ご判断|ご回�
                       r"(?:です|ます|でしょう|よろしい|します)か|"
                       r"\b(?:please|let me know|should I|would you)\b", re.IGNORECASE)
 DECISION_PENDING = re.compile(r"決めていただく必要|(?:判断|承認|回答)が必要|要判断|要承認")
+BOARD_NOTICE = re.compile(
+    r"新しい質問は登録していません[。．.]\s*"
+    r"(?:(?:既存の|回答待ちの|未回答の)?(?:質問|伺い)(?:は|については)\s*)?"
+    r"(?:\[ボード\]\(https?://[^\s)]+\)|ボード)(?:で|を)\s*(?:ご?確認ください|確認してください)[。．.]?"
+)
 ENDED_RUNS = frozenset(("completed", "dispatch_failed"))
 
 
@@ -533,7 +538,10 @@ def main(argv: list[str] | None = None) -> int:
             final_text, _, final_at, used_selector = latest_exchange(transcript, provider)
             when = scan_sessions.parse_time(final_at)
             old = " [前日以前]" if when and when.astimezone().date() < datetime.now().astimezone().date() else ""
-            final = final_text or ""
+            final = (final_text or "").strip()
+            paragraphs = re.split(r"\n\s*\n", final)
+            if BOARD_NOTICE.fullmatch(paragraphs[-1]):
+                final = "\n\n".join(paragraphs[:-1])
             carried = requests(final)
             if not used_selector:
                 ending = re.split(r"\n\s*\n", final.strip())[-1]

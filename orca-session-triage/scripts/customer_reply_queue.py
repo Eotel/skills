@@ -1289,10 +1289,17 @@ def record_answer(
             raise ValueError(f"{key}: 回答の時刻（{answered_at}）が顧客の依頼より前です。"
                              "新しい依頼への回答を三浦さんに確認してください")
         executor = (answer.get("executor") or "").strip()
-        target["miura_answer"] = {"text": answer["text"].strip(), "answered_at": answered_at,
+        text = answer["text"].strip()
+        previous = miura_answer_of(target)
+        changed = previous is not None and previous["text"] != text
+        target["miura_answer"] = {"text": text, "answered_at": answered_at,
                                   "executor": executor, "recorded_at": stamp}
         artifact = target.get("artifact")
-        if isinstance(artifact, dict) and (settled := owned_after_answer(target, artifact)) != artifact:
+        if changed and ((target.get("last_validated") or {}).get("artifact") or {}).get("kind") == "waiting":
+            target.pop("last_validated", None)
+        if changed and isinstance(artifact, dict) and artifact.get("kind") == "waiting":
+            target.update(artifact=None, presentation=None)
+        elif isinstance(artifact, dict) and (settled := owned_after_answer(target, artifact)) != artifact:
             target["artifact"] = {**settled, "recorded_at": stamp}
             target["presentation"] = None
         target["updated_at"] = stamp
