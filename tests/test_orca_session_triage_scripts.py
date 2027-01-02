@@ -896,6 +896,14 @@ def judging(table: dict[str, dict]) -> Callable[[str], dict]:
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_saved_finished_verdict_respects_the_keep_note(self) -> None:
+        row = {"class": "stalled", "verdict": {"class": "finished"}, "comment": "残す"}
+        self.assertIsNotNone(scan.removal_blocker(row))
+
+    def test_explicit_removal_approval_resolves_the_keep_note(self) -> None:
+        row = {"class": "finished", "comment": "残す", "removal_decision": {"approve": True}}
+        self.assertIsNone(scan.removal_blocker(row))
+
     def test_silent_finished_row_keeps_its_verdict_until_the_note_or_pr_changes(self) -> None:
         row = {"class": "finished", "comment": "残す"}
         key = scan.read_key(row)

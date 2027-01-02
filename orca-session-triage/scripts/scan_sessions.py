@@ -3813,8 +3813,6 @@ def removal_answer_approves(decision: Mapping) -> bool:
 def removal_blocker(row: dict) -> str | None:
     if row.get("main"):
         return "メインチェックアウト"
-    if row.get("class") == "finished" and (note := keep_note(row.get("comment"))):
-        return "Orca comment asks to keep it: " + note
     if blockers := row.get("cleanup_blockers"):
         return "。".join(blockers)
     if blocker := row.get("automation_blocker"):
@@ -3826,6 +3824,9 @@ def removal_blocker(row: dict) -> str | None:
             return "同時刻の削除回答で後始末の指定が異なるため保持"
         if not removal_approved(row):
             return f"removal decision {answer['decided_at']} {answer['answer']}"
+    elif ((row.get("verdict") or {}).get("class") or row.get("class")) == "finished":
+        if note := keep_note(row.get("comment")):
+            return "Orca comment asks to keep it: " + note
     return None
 
 
