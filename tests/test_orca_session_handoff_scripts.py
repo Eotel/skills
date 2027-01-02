@@ -99,6 +99,45 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(self.sent.exists())
         self.assertFalse(self.handed_off.exists())
 
+    def test_send_lists_recent_pr_answers_and_sends_the_handoff(self) -> None:
+        self.body.write_text("https://github.com/example/one/pull/12 と example/two#12 を確認する。\n")
+        asked = {"kind": "ask", "worktree": "triage", "ts": "2026-12-01T02:00:00Z"}
+        answer = {"ts": "2026-12-01T12:00:00+09:00", "how": "inbox_read.py answered",
+                  "sender": {"worktree": "/fixture/orca/custom-lead"}}
+        texts = {"qualified": "example/one#12 は確認済み。", "ambiguous": "#12 は保留。",
+                 "different-number": "#123 は確認済み。"}
+        self.inbox.write_text("".join(json.dumps({**asked, "id": key}) + "\n" for key in texts))
+        records = [{**answer, "id": "qualified", "how": []},
+                   {**answer, "id": "qualified"},
+                   {**answer, "id": "qualified", "note": "訂正前の回答 example/one#12"},
+                   *({**answer, "id": key, "note": note} for key, note in texts.items())]
+        (self.root / "ask-answers.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        gh = self.root / "gh"
+        gh.write_text(
+            f"#!{sys.executable}\nimport json, re, sys\n"
+            "repo = re.search(r'name: \"(.*?)\"', sys.argv[-1])[1]\n"
+            "at = '2026-12-01T02:30:00Z' if repo == 'one' else '2026-12-01T03:30:00Z'\n"
+            "print(json.dumps({'data': {'repository': {'pr_12': {'updatedAt': at}}}}))\n")
+        gh.chmod(0o755)
+        (self.root / "hourly-state.json").write_text(json.dumps({
+            "version": 1, "left": {}, "questions": {}, "handoffs": {},
+            "lead": {"worktree": "/fixture/orca/custom-lead"},
+        }))
+        for lead_option in (("--lead-worktree", "/fixture/orca/custom-lead"), ()):
+            with self.subTest(lead_option=lead_option):
+                result = self.run_tool("--since", "0", "--force", *lead_option,
+                                       env={"PATH": f"{self.root}:{os.environ['PATH']}", "ORCA_TRIAGE_ROLES": ""})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(self.sent.exists())
+                self.assertIn("ask qualified", result.stderr)
+                self.assertIn("asana:<項目>:example/one#12", result.stderr)
+                self.assertIn("--value '<値>'", result.stderr)
+                self.assertNotIn("訂正前の回答", result.stderr)
+                self.assertIn("回答候補（", result.stderr)
+                self.assertIn("ask ambiguous", result.stderr)
+                self.assertNotIn("example/two#12", result.stderr)
+                self.assertNotIn("different-number", result.stderr)
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "Application Support"

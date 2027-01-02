@@ -541,7 +541,8 @@ def answer_entries(path: Path) -> Iterator[dict]:
             record = json.loads(line)
         except ValueError:
             continue
-        if isinstance(record, dict) and isinstance(record.get("id"), str):
+        if (isinstance(record, dict) and isinstance(record.get("id"), str)
+                and (record.get("how") is None or isinstance(record["how"], str))):
             yield record
 
 
