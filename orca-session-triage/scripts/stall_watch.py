@@ -1115,13 +1115,13 @@ def load_records(now: datetime, rows: Sequence[Mapping]) -> Records:
                        str(item.get("handle") or ""), len(questions), choices, str(item.get("repo") or ""),
                        str(item.get("host") or "")))
     given: dict[str, list[Answer]] = {}
-    for item in read_jsonl(answers):
-        at = parse(item.get("ts"))
-        if at and at <= now and item.get("id"):
-            sender = item.get("sender")
-            worktree = str(sender.get("worktree") or "") if isinstance(sender, dict) else ""
-            given.setdefault(str(item["id"]), []).append(
-                Answer(at, str(item.get("how") or ""), str(item.get("note") or ""), worktree))
+    history = [{**item, "at": at} for item in read_jsonl(answers)
+               if (at := parse(item.get("ts"))) and at <= now and isinstance(item.get("id"), str)]
+    for item in inbox_read.effective_answer_entries(history):
+        sender = item.get("sender")
+        worktree = str(sender.get("worktree") or "") if isinstance(sender, dict) else ""
+        given.setdefault(item["id"], []).append(
+            Answer(item["at"], str(item.get("how") or ""), str(item.get("note") or ""), worktree))
     sends: dict[str, list[datetime]] = {}
     due: set[str] = set()
     agent_done: dict[str, datetime] = {}
@@ -1505,8 +1505,9 @@ def ask_text(signals: Sequence[Signal]) -> str:
     lines += ["起こす・立て直す: 合図の「立て直し」のとおり send <作業場> --ask <この ask の id> \"…\"。"
               "中断を再開するときは、表示したタブの handle を送信先に指定します。新しい担当に渡したら"
               " inbox_read.py answered <この ask の id> --note \"立て直し: <元の作業場> → <新しい作業場>\"（orca-session-triage の"
-              " references/next-step.md の Recovering a stopped lane）。閉じる・待つ: inbox_read.py answered <この ask の id>"
-              " --note \"理由\"。", "合図の記録: ~/.cache/orca-session-triage/work-checks.json"]
+              " references/next-step.md の Recovering a stopped lane）。"
+              "閉じる・待つ: inbox_read.py answered <この ask の id> --note \"理由\"。",
+              "合図の記録: ~/.cache/orca-session-triage/work-checks.json"]
     return "\n".join(lines)
 
 

@@ -687,8 +687,10 @@ def whole_answer(ask: dict, numbers: Iterable[int], answers: Mapping[str, dict])
 
 
 def answer_candidate(record: dict) -> dict:
+    body = record.get("note") or record.get("sent_text")
+    label = f"受信箱で回答済み（{inbox_read.answer_note(record)}）"
     return {"source": record["id"], "at": scan_sessions.jst_timestamp(record.get("ts")),
-            "text": f"受信箱で回答済み（{inbox_read.answer_note(record)}）"}
+            "text": f"{label}: {body}" if body else label}
 
 
 def live_prompt(row: dict) -> bool:
@@ -771,8 +773,13 @@ def presented_resolutions(items: list[dict], data: dict, projects: Path, state_f
                           rows: Iterable[dict] = ()) -> None:
     presented = [item for item in items if item.get("state") == PRESENTED]
     asks = {entry["id"]: entry for entry in entries if entry.get("kind") == "ask" and entry.get("id")}
+    refs_by_key = {
+        key: (lead_decisions.answer_key_ref(key, asks) if key.startswith("answer:")
+              else ask_state.reference(key, entries) if PREFIXED_ASK.fullmatch(f"ask:{key}") or key in asks else None)
+        for item in presented if (key := item["id"])
+    }
     answers = inbox_read.answer_records(inbox_read.answers_path()) if any(
-        item["id"].startswith(("answer:", "row:")) for item in presented) else {}
+        key.startswith("row:") or ref for key, ref in refs_by_key.items()) else {}
     scanned = {f"row:{scan_sessions.row_identity(row)}": row for row in rows}
     selected: dict[str, list[lead_decisions.PullRequest]] = {}
     by_repo: dict[str, set[int]] = {}
@@ -806,9 +813,12 @@ def presented_resolutions(items: list[dict], data: dict, projects: Path, state_f
                       for ref, state in resolved if state and state.state in CLOSED_STATES]
         if len(candidates) != len(refs):
             candidates = []
-        if answers and (reference := lead_decisions.answer_key_ref(key, asks)):
+        if answers and (reference := refs_by_key[key]):
             ask_id, parts = reference
-            candidates.extend(map(answer_candidate, whole_answer(asks[ask_id], parts, answers)))
+            if all(0 < number <= len(inbox_read.questions_of(asks[ask_id])) for number in parts):
+                records = whole_answer(asks[ask_id], parts, answers)
+                if all(record.get("how") != "triage-notify --withdraws" for record in records):
+                    candidates.extend(map(answer_candidate, records))
         if key.startswith("row:"):
             candidates.extend(row_wait_candidates(key, data["presented"][key], scanned.get(key), entries, asks, answers))
         text = data["presented"][key]["text"]
@@ -2022,6 +2032,10 @@ def record_answer(data: dict, answering: Answering, *, skip_recorded: bool = Fal
                   delivered_after_post: frozenset[str] = frozenset(), entries: list[dict] | None = None) -> dict:
     key = answering.id if answering.id is not None else asked_under(data, str(answering.decision))
     if key not in data["questions"]:
+        presented_key = presentation_key(key)
+        if presented_key in data["presented"]:
+            raise ValueError("use " + shlex.join(["presented-close", "--key", presented_key,
+                                                 "--evidence-file", "evidence.txt"]))
         raise ValueError(f"unknown question id: {key}")
     question = data["questions"][key]
     if question.get("withdrawn_at"):

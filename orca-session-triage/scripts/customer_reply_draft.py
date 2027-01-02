@@ -282,12 +282,16 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
         artifact = item.get("artifact")
         manual = isinstance(artifact, dict) and artifact.get("recorded_by") != queue.GENERATED_DRAFT_AUTHOR
         manual_draft = manual and artifact.get("kind") == "reply_draft"
+        decided_wait = (isinstance(artifact, dict) and artifact.get("kind") == "waiting"
+                        and artifact.get("carried_from") and queue.miura_answer_of(item) is not None)
         try:
             if key in prepared:
                 data, input_path, digest = prepared[key]
                 if manual_draft and (not data["evidence"] or not data["recipient"] or digest == cached.get("input_digest")):
                     state["status"] = "retained"
                 elif manual and artifact.get("input_digest") == digest:
+                    state["status"] = "retained"
+                elif decided_wait and (not data["evidence"] or not data["recipient"]):
                     state["status"] = "retained"
                 elif digest == cached.get("input_digest") and cached.get("artifact"):
                     artifact = dict(cached["artifact"])
@@ -319,7 +323,8 @@ def prepare(document: dict[str, Any], directory: Path, read: SnapshotReader = re
             state["artifact_digest"] = digest
             if artifact["kind"] == "reply_draft":
                 state["human_check"] = HUMAN_CHECK
-        elif isinstance(artifact, dict) and artifact.get("recorded_by") == queue.GENERATED_DRAFT_AUTHOR:
+        elif (not decided_wait and isinstance(artifact, dict)
+              and artifact.get("recorded_by") == queue.GENERATED_DRAFT_AUTHOR):
             artifact = None
         item.update(generation=state, artifact=artifact, status="pending")
     result = {"model": MODEL, "effort": EFFORT, "codex_limit": MAX_CODEX_CALLS,

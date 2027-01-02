@@ -95,7 +95,7 @@ def read(entries: Iterable[dict] | None = None, *, lead: str | None = None, hour
         state_file = state_file or Path(os.environ.get("TRIAGE_HOURLY_STATE") or hourly_state.DEFAULT_STATE)
         lead_path = lead or (roles["lead"].workspace if "lead" in roles else
                              hourly_state.appointed_lead(hourly_state.read(state_file.expanduser())))
-        records = list(inbox_read.answer_entries(inbox_read.answers_path()))
+        records = inbox_read.effective_answer_entries(inbox_read.answer_entries(inbox_read.answers_path()))
     except FileNotFoundError:
         return indexed
     except (OSError, ValueError, RuntimeError) as error:

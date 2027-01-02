@@ -11526,6 +11526,30 @@ class HourlyStateTests(unittest.TestCase):
             [proof] = item["resolution_candidates"]
             self.assertIn("受信箱で回答済み（11/19 09:12・send）", proof["text"])
 
+    def test_plain_presented_ask_ids_show_manual_and_archived_resolution_candidates(self) -> None:
+        at = "2026-11-19T00:00:00Z"
+        cases = (("abc12345-0000", "orca-board archive", "確認を終えたので整理"),
+                 ("def12345-0000", "inbox_read.py answered", "別のタブで確認済み"))
+        write_jsonl(self.root / "inbox.jsonl", [
+            {"id": key, "kind": "ask", "ts": at, "worktree": "lane", "text": "実行しますか？"}
+            for key, _, _ in cases])
+        source = self.source("item.txt", "実行しますか？")
+        for key, _, _ in cases:
+            self.assertEqual(self.call("presented", "--key", key, "--text-file", source, "--since", at)[0], 0)
+        write_jsonl(self.root / "answers.jsonl", [
+            {"id": key, "ts": "2026-11-19T00:12:00Z", "how": how, "note": note}
+            for key, how, note in cases])
+        code, pending = self.call("pending")
+        self.assertEqual(code, 0)
+        items = {item["id"]: item for item in pending["presented"]}
+        for key, _, note in cases:
+            self.assertIn(note, items[key].get("resolution_candidates", [{}])[0].get("text", ""))
+            self.assertIn(f"presented-close --key {key}", items[key]["close_command"])
+            code, _, error = self.run_main("answered", "--id", key, "--answer-file", source)
+            self.assertEqual(code, 1)
+            self.assertIn(f"presented-close --key {key}", error)
+            self.assertIsNone(hourly_state.read(self.state)["presented"][key]["closed_at"])
+
     def test_stale_asks_marks_an_ask_the_lead_spoke_past_without_its_transcripts_naming_it(self) -> None:
         saved = self.root / "scan.json"
         saved.write_text(json.dumps([{"path": f"/w/{name}", "repo": "app", "class": "waiting", "claude": {
@@ -14123,10 +14147,16 @@ class HourlyTabCleanupTests(unittest.TestCase):
                     self.assertIn(f"unsent draft: draft_text='まだ送っていない文', composer_empty={empty}", blockers)
 
     def test_detached_scheduled_tabs_match_recorded_panes_and_transcripts(self) -> None:
+        notice = "新しい質問は登録していません。回答待ちの質問はボードで確認してください。"
         for run_pane, run_status in (("old:leaf", "completed"), (None, "completed"),
                                      ("old:leaf", "dispatch_failed"), (None, "dispatch_failed")):
-            for final in ("作業を終えました。", "どちらの案にしますか？",
-                          "差分を確認しました。\n\n進めるかどうかは三浦さんに決めていただく必要があります。"):
+            for final, should_carry in (
+                ("作業を終えました。", False),
+                ("どちらの案にしますか？", True),
+                ("差分を確認しました。\n\n進めるかどうかは三浦さんに決めていただく必要があります。", True),
+                (notice, False),
+                (notice + " この案で進めますか？", True),
+            ):
                 with self.subTest(run_pane=run_pane, final=final), tempfile.TemporaryDirectory() as root:
                     home = Path(root)
                     transcript = home / "profile/projects/-w-triage/session-1.jsonl"
@@ -14181,11 +14211,13 @@ class HourlyTabCleanupTests(unittest.TestCase):
                         ["test-orca", "terminal", "close", "--terminal", "old-handle", "--json"]])
                     lines = out.getvalue().splitlines()
                     ending = final.rsplit("\n\n", 1)[-1]
-                    carried = [f"carry: old-handle: 2026-10-26T09:02:00Z [前日以前]: {ending}"] if final != "作業を終えました。" else []
+                    carried = [f"carry: old-handle: 2026-10-26T09:02:00Z [前日以前]: {ending}"] if should_carry else []
                     self.assertEqual(lines[:len(carried)], carried)
                     if carried:
                         [presented] = hourly_state.read(home / "state.json")["presented"].values()
                         self.assertEqual(presented["text"], ending)
+                    else:
+                        self.assertFalse(hourly_state.read(home / "state.json")["presented"])
                     self.assertIn("closed: old-handle", lines[len(carried)])
                     self.assertIn(f"run {run_status}", lines[len(carried)])
                     due = datetime.fromtimestamp(1793005140).strftime("%m/%d %H:%M")
@@ -15260,7 +15292,7 @@ class InboxReadTests(unittest.TestCase):
             first = json.loads(run("questions"))
             rest = json.loads(run("questions", "--after", first["next_after"]))
             # The lead answers the batch, then asks for the one after it.
-            run("answered", ",".join(item["id"] for item in first["items"]))
+            run("answered", ",".join(item["id"] for item in first["items"]), "--note", "確認済み")
             after_answered = json.loads(run("questions", "--after", first["next_after"]))
 
         self.assertEqual([item["id"] for item in first["items"]], ["r1:1", "r1:3", "r1:4", "r3:1"])
@@ -15317,8 +15349,8 @@ class InboxReadTests(unittest.TestCase):
             listed = json.loads(run("open-asks", "--json")[1])
             run("answered", "late,early:1", "--note", "send --decision で答えた")
             partly = json.loads(run("open-asks", "--json")[1])
-            run("answered", "early:2")
-            by_prefix = run("answered", "c8f79c0f")
+            run("answered", "early:2", "--note", "Q2 を確認済み")
+            by_prefix = run("answered", "c8f79c0f", "--note", "確認済み")
             unknown = run("answered", "done1")
             recorded = [json.loads(line)["id"] for line in (Path(root) / "answers.jsonl").read_text().splitlines()]
 
@@ -15332,6 +15364,55 @@ class InboxReadTests(unittest.TestCase):
             self.assertEqual(run("open-asks")[1], "")
             self.assertEqual(unknown[0], 1)
             self.assertIn("done1", unknown[2])
+
+    def test_answered_without_a_reason_only_reports_current_status(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inbox, answers = root / "inbox.jsonl", root / "answers.jsonl"
+            stamp = "2026-11-19T00:12:00Z"
+            write_jsonl(inbox, [{"id": key, "kind": "ask", "ts": stamp, "text": "確認しますか？"}
+                                for key in ("first", "second")])
+            write_jsonl(answers, [{"id": "second", "how": "send", "ts": stamp, "note": "確認済みです。"}])
+            before = answers.read_bytes()
+            with patch.dict(os.environ, {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_ANSWERS": str(answers),
+                                         "ORCA_CLI_COMMAND": "missing-orca-for-offline-tests"}), \
+                    redirect_stdout(io.StringIO()) as out:
+                code = inbox_read.main(["answered", "first,second"])
+            self.assertEqual(answers.read_bytes(), before)
+            self.assertEqual(code, 2)
+            for text in ("first", "未回答", "second", stamp, "確認済みです。", "--note"):
+                self.assertIn(text, out.getvalue())
+
+    def test_undo_answered_reopens_only_a_manual_mark(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inbox, answers = root / "inbox.jsonl", root / "answers.jsonl"
+            stamp = "2026-11-19T00:12:00Z"
+            manual = "aaaaaaaa-1111"
+            write_jsonl(inbox, [{"id": key, "kind": "ask", "ts": stamp, "text": "確認しますか？"}
+                                for key in (manual, "delivered")])
+            write_jsonl(answers, [{"id": "delivered", "how": "send", "ts": stamp, "note": "確認済みです。"}])
+            env = {"TRIAGE_INBOX": str(inbox), "TRIAGE_ASK_ANSWERS": str(answers),
+                   "TRIAGE_ASK_CLAIMS": str(root / "claims.jsonl"),
+                   "ORCA_CLI_COMMAND": "missing-orca-for-offline-tests"}
+            with patch.dict(os.environ, env), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(inbox_read.main(["answered", manual, "--note", "誤った記録"]), 0)
+                before = answers.read_bytes()
+                self.assertEqual(inbox_read.main(["answered", manual, "--undo", " "]), 2)
+                self.assertEqual(inbox_read.main(["answered", "delivered", "--undo", "誤記録"]), 1)
+                self.assertEqual(answers.read_bytes(), before)
+                self.assertEqual(inbox_read.main(["answered", manual, "--undo", "別の質問と取り違えた"]), 0)
+                after = answers.read_bytes()
+                self.assertEqual(inbox_read.main(["answered", manual, "--undo", "再実行"]), 1)
+                self.assertEqual(answers.read_bytes(), after)
+                with redirect_stdout(io.StringIO()) as pending:
+                    self.assertEqual(inbox_read.main(["open-asks", "--json"]), 0)
+            self.assertTrue(after.startswith(before))
+            self.assertIn("別の質問と取り違えた", after.decode())
+            self.assertEqual([row["id"] for row in json.loads(pending.getvalue())], [manual])
+            self.assertNotIn(manual, scan.ask_answers(answers))
+            self.assertEqual(handoff.overtaken(manual, [{"kind": "ask", "id": manual}], [],
+                                               inbox_read.Sender("fixture", "fixture-host"), "", answers), [])
 
     def test_read_id_and_open_asks_name_the_reports_the_same_lane_sent_after_an_ask(self) -> None:
         # 12/04 18:04: the lead asked ask cac22109 (waiting for a re-review) after the same lane's 17:55 ask
@@ -15545,7 +15626,7 @@ class InboxReadTests(unittest.TestCase):
 
             first = watch()
             with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()):
-                inbox_read.main(["answered", "a1"])
+                inbox_read.main(["answered", "a1", "--note", "確認済み"])
             with inbox.open("a") as stream:
                 stream.write(json.dumps({"id": "d2", "ts": now, "kind": "done", "host": "h", "worktree": "z",
                                          "text": "次の完了"}, ensure_ascii=False) + "\n")

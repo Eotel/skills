@@ -824,7 +824,7 @@ echo '{"automations":[{"workspaceId":"repo::/w/hourly","id":"a1","prompt":"/orca
 
     def test_an_answered_backlog_pair_can_be_acknowledged_without_replacing_its_receipts(self) -> None:
         [approval, supplement] = self.backlog_pair_with_followup()
-        pending = self.run_tool("inbox_read.py", "answered", self.ASK)
+        pending = self.run_tool("inbox_read.py", "answered", self.ASK, "--note", "別のタブで答えた")
         self.assertNotEqual(pending.returncode, 0)
         self.assertFalse(self.answers.exists())
 
@@ -836,7 +836,10 @@ echo '{"automations":[{"workspaceId":"repo::/w/hourly","id":"a1","prompt":"/orca
         self.assertEqual((post.returncode, post.stdout), (0, ""), post.stderr)
         receipts = self.answers.read_bytes()
 
-        acknowledged = self.run_tool("inbox_read.py", "answered", self.ASK)
+        checked = self.run_tool("inbox_read.py", "answered", self.ASK)
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        self.assertIn("この内容で投稿を許可", checked.stdout)
+        acknowledged = self.run_tool("inbox_read.py", "answered", self.ASK, "--note", "別のタブで答えた")
         self.assertEqual(acknowledged.returncode, 0, acknowledged.stderr)
         self.assertEqual(self.answers.read_bytes(), receipts)
         pending_after = self.run_tool("inbox_read.py", "open-asks", "--json", "--orca", "false")
@@ -1599,7 +1602,8 @@ assert writer is not None and writer.wait(timeout=10) == 0
         text = "\n".join((*keys, "—— 送る直前に道具が足した事実 ——"))
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text, "ts": self.AT}])
         self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in keys])
-        return ["answered", self.ASK, "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
+        return ["answered", self.ASK, "--note", "別のタブで答えた", "--decisions-file", str(self.log),
+                "--handed-off-file", str(self.handed),
                 "--state-file", str(self.state), "--handoffs-dir", str(self.root / "handoffs")]
 
     def test_decision_file_syncs_at_the_decision_time_only_to_earlier_questions(self) -> None:
@@ -1652,6 +1656,11 @@ assert writer is not None and writer.wait(timeout=10) == 0
         self.write_lines(file, [
             {"decision": first, "answer": "{answered_at} 残す", "decided_at": "2026-11-14T09:03:00Z"},
             {"decision": second, "answer": "{answered_at} 保留", "decided_at": "2026-11-14T09:15:00Z"}])
+        state_before = self.state.read_bytes()
+        queried = self.run_tool("inbox_read.py", *args[:2], *args[4:])
+        self.assertEqual(queried.returncode, 2, queried.stderr)
+        self.assertEqual(self.state.read_bytes(), state_before)
+        self.assertFalse(self.log.exists())
         for extra in (["--decision-file", str(file)], []):
             result = self.run_tool("inbox_read.py", *args, *extra)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -2136,10 +2145,15 @@ assert writer is not None and writer.wait(timeout=10) == 0
                 reason = json.loads(guarded.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
                 self.assertIn("worker の回答「A」", reason)
                 self.assertFalse(self.answers.read_text().strip())
+                self.write_lines(self.answers, [
+                    {"id": self.ASK, "ts": "2026-11-14T09:01:00Z", "how": "inbox_read.py answered"},
+                    {"id": self.ASK, "ts": "2026-11-14T09:02:00Z", "how": "inbox_read.py undo-answered"},
+                ])
+                undone_history = self.answers.read_bytes()
                 first_export = self.run_tool("inbox_read.py", "lane-answers", self.ASK, "--candidates")
                 self.assertEqual(first_export.returncode, 0, first_export.stderr)
                 self.assertEqual(json.loads(first_export.stdout)[f"{self.ASK}:1"][0]["note"], "A")
-                self.assertFalse(self.answers.read_text().strip())
+                self.assertEqual(self.answers.read_bytes(), undone_history)
                 transcript.write_text("")
                 self.write_lines(self.inbox, [ask, {"kind": "done", "id": "another-worktree-report",
                                                     "worktree": "another-worktree", "ts": self.AT}])
@@ -2153,7 +2167,7 @@ assert writer is not None and writer.wait(timeout=10) == 0
                 guarded = self.hook()
                 reason = json.loads(guarded.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
                 self.assertIn("worker の回答「A」", reason)
-                self.assertEqual(json.loads(self.answers.read_text())["how"], "lane transcript")
+                self.assertEqual(json.loads(self.answers.read_text().splitlines()[-1])["how"], "lane transcript")
                 transcript.write_text("")
                 relayed = self.run_tool("inbox_read.py", "lane-answers", self.ASK, "--candidates")
                 self.assertEqual(relayed.returncode, 0, relayed.stderr)

@@ -330,7 +330,7 @@ def record(ids: list[str], answer: str, how: str, *, at: str | None = None,
             recorded = inbox_read.answer_records(log)
             histories: dict[str, list[dict]] = {}
             marks: dict[str, list[dict]] = {}
-            for entry in inbox_read.answer_entries(log):
+            for entry in inbox_read.effective_answer_entries(inbox_read.answer_entries(log)):
                 if entry.get("how") in inbox_read.DELIVERY_ANSWERS:
                     histories.setdefault(entry["id"], []).append(entry)
                 elif handoff and entry.get("how") == how and entry["id"] in ids:

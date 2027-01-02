@@ -100,6 +100,11 @@ way (on another Mac, by the user in the lane, or no longer asked), and
 reads it). It first records answered each board adoption notice whose proposals
 already have a lane in the ledger, naming the lane on stderr; `~/.agents/skills/adoption-triage/scripts/ledger.py owner
 <proposal id>` shows a proposal's lane, brief, and whether it is done.
+With an ID and no answer options, `answered` prints the current status and
+exits with code 2. To reopen an ask that was marked by mistake, use
+`scripts/inbox_read.py answered <id> --undo <reason>`. It appends the reason to
+the history. Answers submitted through the board or a terminal and recorded
+handoff decisions are protected.
 For the lead, `open-asks --undelivered` lists confirmed Board delivery failures
 with the exact answer and either a `send --ask … --decision-from-board` command
 or instructions to record a new answer.
@@ -182,8 +187,8 @@ each hourly question whose `covers` names that ask and each known
 questions they cover; a whole-ask question waits for every part. A correction to one part
 updates that part even after the whole ask was delivered. The inbox keeps delivery history
 and reuses the recorded wording and time when the same session relays it.
-For a handoff with decision keys, `scripts/inbox_read.py answered` counts
-explicit decisions recorded after the handoff. Supply the remaining keys with
+For a handoff with decision keys, `scripts/inbox_read.py answered <id> --note <why>`
+counts explicit decisions recorded after the handoff. Supply the remaining keys with
 `--decision KEY=ANSWER` or `--decision-file FILE` in the JSON Lines format of
 `scripts/lead_decisions.py record-many`. If any are missing, the command prints
 a template path and retry commands without recording answers.
@@ -244,8 +249,7 @@ For Backlog posting confirmations, submit the approval and supplement exactly
 as printed by `inbox_read.py questions`. Both can share a Claude Code question
 screen with other asks. A replacement confirmation or withdrawal closes the
 previous confirmation. After the screen records both answers, the inbox
-closes the ask automatically. `inbox_read.py answered <ID>` also acknowledges
-the recorded pair without adding a new answer.
+closes the ask automatically. Use `inbox_read.py read --id <ID>` to inspect both recorded answers.
 For other replies, have the lane record the answer with
 `triage-notify --answered <id>[:<n>]` as the hook reason indicates.
 Its own claim and the current tab's question record permit the call. Keep the
