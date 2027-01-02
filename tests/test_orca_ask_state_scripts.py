@@ -824,7 +824,7 @@ echo '{"automations":[{"workspaceId":"repo::/w/hourly","id":"a1","prompt":"/orca
 
     def test_an_answered_backlog_pair_can_be_acknowledged_without_replacing_its_receipts(self) -> None:
         [approval, supplement] = self.backlog_pair_with_followup()
-        pending = self.run_tool("inbox_read.py", "answered", self.ASK)
+        pending = self.run_tool("inbox_read.py", "answered", self.ASK, "--note", "別のタブで答えた")
         self.assertNotEqual(pending.returncode, 0)
         self.assertFalse(self.answers.exists())
 
@@ -836,7 +836,7 @@ echo '{"automations":[{"workspaceId":"repo::/w/hourly","id":"a1","prompt":"/orca
         self.assertEqual((post.returncode, post.stdout), (0, ""), post.stderr)
         receipts = self.answers.read_bytes()
 
-        acknowledged = self.run_tool("inbox_read.py", "answered", self.ASK)
+        acknowledged = self.run_tool("inbox_read.py", "answered", self.ASK, "--note", "別のタブで答えた")
         self.assertEqual(acknowledged.returncode, 0, acknowledged.stderr)
         self.assertEqual(self.answers.read_bytes(), receipts)
         pending_after = self.run_tool("inbox_read.py", "open-asks", "--json", "--orca", "false")
@@ -1599,7 +1599,8 @@ assert writer is not None and writer.wait(timeout=10) == 0
         text = "\n".join((*keys, "—— 送る直前に道具が足した事実 ——"))
         self.write_lines(self.inbox, [{"id": self.ASK, "kind": "ask", "text": text, "ts": self.AT}])
         self.write_lines(self.handed, [{"decision": key, "handed_off_at": self.AT} for key in keys])
-        return ["answered", self.ASK, "--decisions-file", str(self.log), "--handed-off-file", str(self.handed),
+        return ["answered", self.ASK, "--note", "別のタブで答えた", "--decisions-file", str(self.log),
+                "--handed-off-file", str(self.handed),
                 "--state-file", str(self.state), "--handoffs-dir", str(self.root / "handoffs")]
 
     def test_decision_file_syncs_at_the_decision_time_only_to_earlier_questions(self) -> None:
