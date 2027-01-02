@@ -896,6 +896,25 @@ def judging(table: dict[str, dict]) -> Callable[[str], dict]:
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_saved_finished_verdict_respects_the_keep_note(self) -> None:
+        row = {"class": "stalled", "verdict": {"class": "finished"}, "comment": "残す"}
+        self.assertIsNotNone(scan.removal_blocker(row))
+
+    def test_explicit_removal_approval_resolves_the_keep_note(self) -> None:
+        row = {"class": "finished", "comment": "残す", "removal_decision": {"approve": True}}
+        self.assertIsNone(scan.removal_blocker(row))
+
+    def test_silent_finished_row_keeps_its_verdict_until_the_note_or_pr_changes(self) -> None:
+        row = {"class": "finished", "comment": "残す"}
+        key = scan.read_key(row)
+        self.assertIsNotNone(key)
+        self.assertNotEqual(key, scan.read_key({**row, "comment": "調査済み"}))
+        self.assertIsNotNone(scan.removal_blocker(row))
+        self.assertIsNone(scan.removal_blocker({"class": "finished"}))
+        self.assertIsNone(scan.read_key({}))
+        self.assertIsNotNone(scan.read_key({"pr": {"number": 1}}))
+        self.assertNotEqual(scan.read_key({"pr": {"number": 1}}), scan.read_key({"pr": {"number": 2}}))
+
     def test_idle_shell_in_registered_main_checkout_is_a_close_candidate(self) -> None:
         path = "/var/folders/example/tmp.bench/repos/checkout"
         rows = scan.build_inventory([worktree(path, main=True)],
@@ -10003,6 +10022,13 @@ class HandoffProposalTests(unittest.TestCase):
 
 
 class HourlyStateTests(unittest.TestCase):
+    def test_fractional_wait_matches_only_the_same_key_within_one_second(self) -> None:
+        row = {"id": "row:/w/a", "row": "/w/a", "state": "unasked", "question": "確認",
+               "since": "2026-12-16T07:51:20Z"}
+        for key, stamp, count in (("row:/w/a", "20.172", 1), ("row:/w/a", "21", 2), ("row:/w/b", "20.172", 2)):
+            item = {**row, "id": key, "state": hourly_state.PRESENTED, "since": f"2026-12-16T07:51:{stamp}Z"}
+            self.assertEqual(len(hourly_state.merge_presentations([row], [item], [])), count)
+
     def test_no_handoff_excludes_waits_until_the_worktree_speaks_again(self) -> None:
         path = "/w/lane"
         before, decision_at, after = ("2026-12-29T01:00:00+00:00", "2026-12-29T02:00:00+00:00",

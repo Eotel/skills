@@ -603,8 +603,8 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
         text = normalized(item["question"])
         for candidate in kept:
             first, second = map(scan_sessions.parse_time, (item["since"], candidate["since"]))
-            same_wait = (candidate["state"] == "unasked" and item["id"] == candidate["id"]
-                         and first is not None and first == second)
+            near = bool(first and second and abs((first - second).total_seconds()) < 1)
+            same_wait = candidate["state"] == "unasked" and item["id"] == candidate["id"] and near
             ask = candidate.get("ask") or {}
             same_scope = bool(scope and scope["id"] == ask.get("id")
                               and scope["question_numbers"] == ask.get("question_numbers"))
@@ -614,7 +614,6 @@ def merge_presentations(rows: list[dict], presented: list[dict], entries: list[d
             ask_matches = bool(ref and ask.get("id") == ref[0]
                                and (not ref[1] or ref[1] == candidate_numbers))
             other = normalized(candidate["question"])
-            near = bool(first and second and abs((first - second).total_seconds()) < 1)
             overlap = SequenceMatcher(None, text, other, autojunk=False).find_longest_match().size if near else 0
             same_subject = (len(other) >= 8 and other == text) or (
                 overlap >= 12 and overlap * 5 >= min(len(text), len(other)) * 4

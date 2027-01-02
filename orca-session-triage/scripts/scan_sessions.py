@@ -3236,7 +3236,7 @@ def newest_report(row: dict) -> dict | None:
 
 def read_key(row: dict) -> str | None:
     """What a careful read saw: final message, PR, human activity, tree, inbox reports, permission prompt,
-    Orca comment, and the decided proposals its verdict waits on (`waits_decided`). None without a message.
+    Orca comment, and the decided proposals its verdict waits on (`waits_decided`). None without a message, comment or PR.
 
     A timeless message uses a text digest. An inbox answer changes the key,
     and a verdict holds only while the key is unchanged.
@@ -3244,9 +3244,10 @@ def read_key(row: dict) -> str | None:
     final_at = row_final_at(row)
     if final_at is None:
         text = final_message(row)["text"]
-        if not text.strip():
+        if text.strip():
+            final_at = "text:" + hashlib.sha256(text.encode()).hexdigest()[:16]
+        elif not (row.get("comment") or row.get("pr")):
             return None
-        final_at = "text:" + hashlib.sha256(text.encode()).hexdigest()[:16]
     pr, git = row.get("pr") or {}, row.get("git") or {}
     inbox = [[report["at"], report["answered"]["at"]] if report.get("answered") else report["at"]
              for _, report in sorted((row.get("inbox") or {}).items())]
@@ -3823,6 +3824,9 @@ def removal_blocker(row: dict) -> str | None:
             return "同時刻の削除回答で後始末の指定が異なるため保持"
         if not removal_approved(row):
             return f"removal decision {answer['decided_at']} {answer['answer']}"
+    elif ((row.get("verdict") or {}).get("class") or row.get("class")) == "finished":
+        if note := keep_note(row.get("comment")):
+            return "Orca comment asks to keep it: " + note
     return None
 
 
